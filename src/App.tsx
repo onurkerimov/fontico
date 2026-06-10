@@ -76,6 +76,10 @@ type ShapeMatch = {
   to: ShapePart
 }
 
+type CompoundGlyphInterpolator = {
+  interpolate: (amount: number) => string
+}
+
 const samples = ['A', 'B', 'C', 'O', 'n', 'g']
 const supportedExtensions = new Set(['ttf', 'otf', 'woff'])
 const canvasSize = 1000
@@ -422,15 +426,24 @@ function matchShapeParts(fromParts: ShapePart[], toParts: ShapePart[]) {
   return matches
 }
 
-function interpolateCompoundGlyph(from: NormalizedGlyph, to: NormalizedGlyph, amount: number) {
-  const t = amount / 100
+function buildCompoundGlyphInterpolator(from: NormalizedGlyph, to: NormalizedGlyph): CompoundGlyphInterpolator {
   const outerMatches = matchShapeParts(from.outers, to.outers)
   const holeMatches = matchShapeParts(from.holes, to.holes)
+  const outerInterpolators = outerMatches.map((match) =>
+    interpolate(match.from.d, match.to.d, { maxSegmentLength: 10 }),
+  )
+  const holeInterpolators = holeMatches.map((match) =>
+    interpolate(match.from.d, match.to.d, { maxSegmentLength: 10 }),
+  )
 
-  const outerPaths = outerMatches.map((match) => interpolate(match.from.d, match.to.d, { maxSegmentLength: 8 })(t))
-  const holePaths = holeMatches.map((match) => interpolate(match.from.d, match.to.d, { maxSegmentLength: 8 })(t))
-
-  return [...outerPaths, ...holePaths].join(' ')
+  return {
+    interpolate: (amount: number) => {
+      const t = amount / 100
+      const outerPaths = outerInterpolators.map((interpolator) => interpolator(t))
+      const holePaths = holeInterpolators.map((interpolator) => interpolator(t))
+      return [...outerPaths, ...holePaths].join(' ')
+    },
+  }
 }
 
 function UploadBox({
@@ -598,16 +611,20 @@ function App() {
     }),
     [normalizedA, normalizedB],
   )
-
-  const morph = useMemo(() => {
+  const morphInterpolator = useMemo(() => {
     if (!normalizedA || !normalizedB) return null
 
     try {
-      return interpolateCompoundGlyph(normalizedA, normalizedB, amount)
+      return buildCompoundGlyphInterpolator(normalizedA, normalizedB)
     } catch {
       return null
     }
-  }, [amount, normalizedA, normalizedB])
+  }, [normalizedA, normalizedB])
+
+  const morph = useMemo(() => {
+    if (!morphInterpolator) return null
+    return morphInterpolator.interpolate(amount)
+  }, [amount, morphInterpolator])
 
   const warnings = useMemo(() => {
     const next = [...messages]

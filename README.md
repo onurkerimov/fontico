@@ -11,6 +11,8 @@ Custom font uploads are still available for local TTF, OTF, and WOFF files.
 - **Union contours**: default mode. Touching or overlapping outer contours are boolean-unioned before morphing, while contained counters are preserved as holes. This helps when a glyph is encoded as several subpaths in one font and fewer subpaths in another.
 - **Raw paths**: sends the extracted glyph paths directly to the morphing step. This is useful for comparison and debugging.
 
+Holes are matched separately from outer shapes. When multiple holes exist, Fontico pairs them by center position and relative area. If one side has an extra hole, the unmatched hole morphs from or into a tiny ghost counter so it can appear or disappear smoothly.
+
 ## Google Fonts Flow
 
 The app ships with a curated Google Fonts list and fetches parseable TTF files from the public `google/fonts` repository. This avoids requiring a Google Fonts Developer API key and avoids the WOFF2 parsing limitation of the CSS API.

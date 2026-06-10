@@ -9,7 +9,7 @@
 - Recreated the selected Typographic Lab layout with three persistent preview areas.
 - Added Google Fonts as the primary flow with default loaded selections.
 - Kept functional custom upload parsing for TTF, OTF, and WOFF through `opentype.js`.
-- Implemented glyph SVG path extraction, boolean contour union normalization through `paper`, visual interpolation through `flubber`, slider control, swap/reset actions, and SVG export.
+- Implemented glyph SVG path extraction, boolean contour union normalization through `paper`, separate outer/hole interpolation through `flubber`, slider control, swap/reset actions, and SVG export.
 - Fixed the empty-state icon scaling issue found in the first browser capture.
 - Verified desktop layout, Google Font selection state, interpolated SVG path existence, and console health in the in-app browser.
 - Verified production build with `pnpm build`.
@@ -29,8 +29,8 @@ state: Google Fonts default state, Inter to Playfair Display, 50% interpolation
 
 full-view comparison evidence: `/Users/onurkerimov/Documents/fontico/qa-comparison-desktop.png`
 
-focused region comparison evidence: browser screenshot capture timed out after the Google Fonts morph was added. DOM verification recorded `status: Ready`, `selectedA: Inter - Sans`, `selectedB: Playfair Display - Serif`, `morphExists: true`, `bodyHeight: 1024`, `viewportHeight: 1024`, and no console warnings/errors. Glyph `g` was tested with Inter to Playfair Display: raw contours were `2 / 4`, Union contours normalized them to `2 / 2`, and Raw paths restored the `2 / 4` diagnostic.
+focused region comparison evidence: browser screenshot capture timed out after the Google Fonts morph was added. DOM verification recorded `status: Ready`, `selectedA: Inter - Sans`, `selectedB: Playfair Display - Serif`, `morphExists: true`, `bodyHeight: 1024`, `viewportHeight: 1024`, and no console warnings/errors. Glyph `g` was tested with Inter to Playfair Display: raw contours were `2 / 4`, Union contours normalized them to `2 / 2`, holes were `1 / 1`, the morph path had two subpaths, and `fill-rule="evenodd"` was present. Glyph `B` was tested as a multiple-hole case: normalized contours were `3 / 2`, holes were `2 / 1`, and the morph path contained three subpaths, confirming unmatched holes use a ghost counter.
 
-patches made since previous QA pass: scoped SVG sizing so Lucide empty-state icons no longer inherit preview-canvas dimensions; added Google Fonts selectors; preloaded default Google Fonts; added Union contours and Raw paths preprocessing modes; tightened panel spacing and canvas sizing so the full desktop tool fits in 1440 x 1024.
+patches made since previous QA pass: scoped SVG sizing so Lucide empty-state icons no longer inherit preview-canvas dimensions; added Google Fonts selectors; preloaded default Google Fonts; added Union contours and Raw paths preprocessing modes; added separate outer/hole matching with ghost holes; tightened panel spacing and canvas sizing so the full desktop tool fits in 1440 x 1024.
 
 final result: passed
