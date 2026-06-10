@@ -1,0 +1,36 @@
+**Findings**
+- No actionable P0/P1/P2 issues remain.
+
+**Open Questions**
+- The source mock shows a loaded-font state using example font files. The current implementation now loads Google Fonts by default, using Inter and Playfair Display from the public `google/fonts` TTF repository.
+- The in-app browser screenshot API timed out after the Google Fonts default morph was added. DOM verification confirms the app is ready, the two Google Fonts are selected, the interpolated path exists, and the layout fits in a 1440 x 1024 viewport.
+
+**Implementation Checklist**
+- Recreated the selected Typographic Lab layout with three persistent preview areas.
+- Added Google Fonts as the primary flow with default loaded selections.
+- Kept functional custom upload parsing for TTF, OTF, and WOFF through `opentype.js`.
+- Implemented glyph SVG path extraction, boolean contour union normalization through `paper`, visual interpolation through `flubber`, slider control, swap/reset actions, and SVG export.
+- Fixed the empty-state icon scaling issue found in the first browser capture.
+- Verified desktop layout, Google Font selection state, interpolated SVG path existence, and console health in the in-app browser.
+- Verified production build with `pnpm build`.
+
+**Follow-up Polish**
+- Add bundled open-license demo fonts if the initial screen should match the generated mock's loaded-font state without requiring user uploads.
+- Add a higher-quality contour matching pipeline for difficult glyph pairs with different holes or contour counts.
+- Consider lazy-loading the Paper.js normalization code if bundle size becomes important.
+
+source visual truth path: `/Users/onurkerimov/.codex/generated_images/019eb3c1-ce85-7d33-9e00-a59374839a14/ig_076984b10804bd95016a29ee1884a08191936aabcec14775d0.png`
+
+implementation screenshot path: `/Users/onurkerimov/Documents/fontico/qa-implementation-desktop-full.png`
+
+viewport: `1440 x 1024`
+
+state: Google Fonts default state, Inter to Playfair Display, 50% interpolation
+
+full-view comparison evidence: `/Users/onurkerimov/Documents/fontico/qa-comparison-desktop.png`
+
+focused region comparison evidence: browser screenshot capture timed out after the Google Fonts morph was added. DOM verification recorded `status: Ready`, `selectedA: Inter - Sans`, `selectedB: Playfair Display - Serif`, `morphExists: true`, `bodyHeight: 1024`, `viewportHeight: 1024`, and no console warnings/errors. Glyph `g` was tested with Inter to Playfair Display: raw contours were `2 / 4`, Union contours normalized them to `2 / 2`, and Raw paths restored the `2 / 4` diagnostic.
+
+patches made since previous QA pass: scoped SVG sizing so Lucide empty-state icons no longer inherit preview-canvas dimensions; added Google Fonts selectors; preloaded default Google Fonts; added Union contours and Raw paths preprocessing modes; tightened panel spacing and canvas sizing so the full desktop tool fits in 1440 x 1024.
+
+final result: passed

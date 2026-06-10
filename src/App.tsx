@@ -1,0 +1,907 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import flubber from 'flubber'
+import paper from 'paper'
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  Cloud,
+  FileText,
+  Info,
+  RefreshCcw,
+  Search,
+  Settings,
+  Shuffle,
+  Upload,
+  X,
+  ZoomIn,
+} from 'lucide-react'
+import * as opentype from 'opentype.js'
+import './App.css'
+
+const { interpolate, splitPathString } = flubber
+
+type FontSlot = 'A' | 'B'
+type MorphMode = 'union' | 'raw'
+
+type LoadedFont = {
+  id: string
+  fileName: string
+  format: string
+  source: 'google' | 'upload'
+  font: opentype.Font
+}
+
+type GoogleFontOption = {
+  id: string
+  family: string
+  category: string
+  directory: string
+  fileName: string
+}
+
+type GlyphPath = {
+  d: string
+  commandCount: number
+  contourCount: number
+  missing: boolean
+  bounds: { x1: number; y1: number; x2: number; y2: number }
+}
+
+type PathCommand = {
+  type: string
+  x?: number
+  y?: number
+  x1?: number
+  y1?: number
+  x2?: number
+  y2?: number
+}
+
+type ShapePart = {
+  d: string
+  area: number
+  center: paper.Point
+}
+
+type NormalizedGlyph = {
+  d: string
+  outers: ShapePart[]
+  holes: ShapePart[]
+  contourCount: number
+  holeCount: number
+}
+
+type ShapeMatch = {
+  from: ShapePart
+  to: ShapePart
+}
+
+const samples = ['A', 'B', 'C', 'O', 'n', 'g']
+const supportedExtensions = new Set(['ttf', 'otf', 'woff'])
+const canvasSize = 1000
+const glyphBox = 760
+const googleFonts: GoogleFontOption[] = [
+  { id: 'inter', family: 'Inter', category: 'Sans', directory: 'inter', fileName: 'Inter[opsz,wght].ttf' },
+  { id: 'roboto', family: 'Roboto', category: 'Sans', directory: 'roboto', fileName: 'Roboto[wdth,wght].ttf' },
+  { id: 'open-sans', family: 'Open Sans', category: 'Sans', directory: 'opensans', fileName: 'OpenSans[wdth,wght].ttf' },
+  { id: 'source-sans-3', family: 'Source Sans 3', category: 'Sans', directory: 'sourcesans3', fileName: 'SourceSans3[wght].ttf' },
+  { id: 'work-sans', family: 'Work Sans', category: 'Sans', directory: 'worksans', fileName: 'WorkSans[wght].ttf' },
+  { id: 'montserrat', family: 'Montserrat', category: 'Sans', directory: 'montserrat', fileName: 'Montserrat[wght].ttf' },
+  { id: 'raleway', family: 'Raleway', category: 'Sans', directory: 'raleway', fileName: 'Raleway[wght].ttf' },
+  { id: 'nunito', family: 'Nunito', category: 'Sans', directory: 'nunito', fileName: 'Nunito[wght].ttf' },
+  { id: 'karla', family: 'Karla', category: 'Sans', directory: 'karla', fileName: 'Karla[wght].ttf' },
+  { id: 'lora', family: 'Lora', category: 'Serif', directory: 'lora', fileName: 'Lora[wght].ttf' },
+  { id: 'merriweather', family: 'Merriweather', category: 'Serif', directory: 'merriweather', fileName: 'Merriweather[opsz,wdth,wght].ttf' },
+  { id: 'playfair-display', family: 'Playfair Display', category: 'Serif', directory: 'playfairdisplay', fileName: 'PlayfairDisplay[wght].ttf' },
+  { id: 'source-serif-4', family: 'Source Serif 4', category: 'Serif', directory: 'sourceserif4', fileName: 'SourceSerif4[opsz,wght].ttf' },
+  { id: 'bitter', family: 'Bitter', category: 'Serif', directory: 'bitter', fileName: 'Bitter[wght].ttf' },
+  { id: 'crimson-pro', family: 'Crimson Pro', category: 'Serif', directory: 'crimsonpro', fileName: 'CrimsonPro[wght].ttf' },
+  { id: 'dm-serif-display', family: 'DM Serif Display', category: 'Display', directory: 'dmserifdisplay', fileName: 'DMSerifDisplay-Regular.ttf' },
+  { id: 'oswald', family: 'Oswald', category: 'Display', directory: 'oswald', fileName: 'Oswald[wght].ttf' },
+  { id: 'space-mono', family: 'Space Mono', category: 'Mono', directory: 'spacemono', fileName: 'SpaceMono-Regular.ttf' },
+]
+
+function getName(font: opentype.Font, key: string, fallback = 'Unknown') {
+  const names = font.names as unknown as Record<string, Record<string, string> | undefined>
+  return names[key]?.en || Object.values(names[key] || {})[0] || fallback
+}
+
+function getFontMeta(loaded: LoadedFont | null) {
+  if (!loaded) {
+    return [
+      ['Family', '-'],
+      ['Style', '-'],
+      ['Format', '-'],
+      ['Version', '-'],
+      ['Glyphs', '-'],
+      ['Units Per Em', '-'],
+      ['Ascender', '-'],
+      ['Descender', '-'],
+      ['x-Height', '-'],
+      ['Designer', '-'],
+    ]
+  }
+
+  const font = loaded.font
+  const tables = font.tables as Record<string, Record<string, unknown> | undefined>
+  const os2 = tables.os2
+
+  return [
+    ['Family', getName(font, 'fontFamily')],
+    ['Style', getName(font, 'fontSubfamily', 'Regular')],
+    ['Format', loaded.format.toUpperCase()],
+    ['Version', getName(font, 'version')],
+    ['Glyphs', String(font.glyphs.length)],
+    ['Units Per Em', String(font.unitsPerEm)],
+    ['Ascender', String(font.ascender)],
+    ['Descender', String(font.descender)],
+    ['x-Height', String(os2?.sxHeight ?? '-')],
+    ['Designer', getName(font, 'designer', '-')],
+  ]
+}
+
+function fileFormat(fileName: string) {
+  return fileName.split('.').pop()?.toLowerCase() || ''
+}
+
+function googleFontUrl(option: GoogleFontOption) {
+  return `https://raw.githubusercontent.com/google/fonts/main/ofl/${option.directory}/${encodeURIComponent(option.fileName)}`
+}
+
+function formatNumber(value: number) {
+  return Number.isInteger(value) ? String(value) : value.toFixed(2)
+}
+
+function commandBounds(commands: PathCommand[]) {
+  const xs: number[] = []
+  const ys: number[] = []
+
+  commands.forEach((command) => {
+    ;(['x', 'x1', 'x2'] as const).forEach((key) => {
+      if (typeof command[key] === 'number') xs.push(command[key])
+    })
+    ;(['y', 'y1', 'y2'] as const).forEach((key) => {
+      if (typeof command[key] === 'number') ys.push(command[key])
+    })
+  })
+
+  if (!xs.length || !ys.length) {
+    return { x1: 0, y1: 0, x2: canvasSize, y2: canvasSize }
+  }
+
+  return {
+    x1: Math.min(...xs),
+    y1: Math.min(...ys),
+    x2: Math.max(...xs),
+    y2: Math.max(...ys),
+  }
+}
+
+function transformPoint(
+  x: number | undefined,
+  y: number | undefined,
+  scale: number,
+  tx: number,
+  ty: number,
+) {
+  return {
+    x: formatNumber((x ?? 0) * scale + tx),
+    y: formatNumber((y ?? 0) * scale + ty),
+  }
+}
+
+function buildPathData(commands: PathCommand[], bounds: GlyphPath['bounds']) {
+  const width = Math.max(bounds.x2 - bounds.x1, 1)
+  const height = Math.max(bounds.y2 - bounds.y1, 1)
+  const scale = Math.min(glyphBox / width, glyphBox / height)
+  const tx = (canvasSize - width * scale) / 2 - bounds.x1 * scale
+  const ty = (canvasSize - height * scale) / 2 - bounds.y1 * scale
+
+  return commands
+    .map((command) => {
+      if (command.type === 'M' || command.type === 'L') {
+        const point = transformPoint(command.x, command.y, scale, tx, ty)
+        return `${command.type}${point.x} ${point.y}`
+      }
+
+      if (command.type === 'C') {
+        const p1 = transformPoint(command.x1, command.y1, scale, tx, ty)
+        const p2 = transformPoint(command.x2, command.y2, scale, tx, ty)
+        const p = transformPoint(command.x, command.y, scale, tx, ty)
+        return `C${p1.x} ${p1.y} ${p2.x} ${p2.y} ${p.x} ${p.y}`
+      }
+
+      if (command.type === 'Q') {
+        const p1 = transformPoint(command.x1, command.y1, scale, tx, ty)
+        const p = transformPoint(command.x, command.y, scale, tx, ty)
+        return `Q${p1.x} ${p1.y} ${p.x} ${p.y}`
+      }
+
+      return 'Z'
+    })
+    .join(' ')
+}
+
+function glyphPath(loaded: LoadedFont | null, glyph: string): GlyphPath | null {
+  if (!loaded || !glyph) return null
+
+  const char = [...glyph][0]
+  const fontGlyph = loaded.font.charToGlyph(char)
+  const missing = fontGlyph.index === 0 && char !== '\u0000'
+  const path = loaded.font.getPath(char, 0, 0, loaded.font.unitsPerEm)
+  const commands = path.commands as PathCommand[]
+  const bounds = commandBounds(commands)
+  const d = buildPathData(commands, bounds)
+
+  return {
+    d,
+    bounds,
+    missing,
+    commandCount: commands.length,
+    contourCount: commands.filter((command) => command.type === 'M').length,
+  }
+}
+
+function circlePath(center: paper.Point, radius: number) {
+  const k = radius * 0.5522847498
+  const cx = center.x
+  const cy = center.y
+
+  return [
+    `M${formatNumber(cx - radius)} ${formatNumber(cy)}`,
+    `C${formatNumber(cx - radius)} ${formatNumber(cy - k)} ${formatNumber(cx - k)} ${formatNumber(cy - radius)} ${formatNumber(cx)} ${formatNumber(cy - radius)}`,
+    `C${formatNumber(cx + k)} ${formatNumber(cy - radius)} ${formatNumber(cx + radius)} ${formatNumber(cy - k)} ${formatNumber(cx + radius)} ${formatNumber(cy)}`,
+    `C${formatNumber(cx + radius)} ${formatNumber(cy + k)} ${formatNumber(cx + k)} ${formatNumber(cy + radius)} ${formatNumber(cx)} ${formatNumber(cy + radius)}`,
+    `C${formatNumber(cx - k)} ${formatNumber(cy + radius)} ${formatNumber(cx - radius)} ${formatNumber(cy + k)} ${formatNumber(cx - radius)} ${formatNumber(cy)}`,
+    'Z',
+  ].join(' ')
+}
+
+function createPart(path: paper.PathItem): ShapePart {
+  const pathWithArea = path as paper.PathItem & { area: number }
+
+  return {
+    d: path.pathData,
+    area: Math.abs(pathWithArea.area),
+    center: path.bounds.center.clone(),
+  }
+}
+
+function childrenFromItem(item: paper.PathItem) {
+  if ('children' in item && item.children?.length) {
+    return [...item.children] as paper.PathItem[]
+  }
+
+  return splitPathString(item.pathData)
+    .map((pathData) => new paper.CompoundPath(pathData))
+    .flatMap((path) => (path.children?.length ? [...path.children] : [path])) as paper.PathItem[]
+}
+
+function classifyParts(paths: paper.Path[]) {
+  const contours = paths.map((path, index) => ({
+    index,
+    path,
+    absArea: Math.abs(path.area),
+    center: path.bounds.center.clone(),
+  }))
+
+  const outers: paper.Path[] = []
+  const holes: paper.Path[] = []
+
+  for (const contour of contours) {
+    const containerDepth = contours.filter((other) => {
+      return (
+        other.index !== contour.index &&
+        other.absArea > contour.absArea &&
+        other.path.contains(contour.center)
+      )
+    }).length
+
+    if (containerDepth % 2 === 0) {
+      outers.push(contour.path)
+    } else {
+      holes.push(contour.path)
+    }
+  }
+
+  return { outers, holes }
+}
+
+function normalizeGlyph(pathData: string, mode: MorphMode): NormalizedGlyph {
+  const scope = new paper.PaperScope()
+  scope.setup(new scope.Size(canvasSize, canvasSize))
+
+  try {
+    const compound = new scope.CompoundPath(pathData)
+    const children = [...compound.children] as paper.Path[]
+
+    if (!children.length) {
+      const fallback = new scope.Path(pathData)
+      const fallbackPart = createPart(fallback)
+      return {
+        d: fallbackPart.d,
+        outers: [fallbackPart],
+        holes: [],
+        contourCount: 1,
+        holeCount: 0,
+      }
+    }
+
+    const { outers: rawOuters, holes: rawHoles } = classifyParts(
+      children.map((child) => child.clone({ insert: false }) as paper.Path),
+    )
+
+    if (!rawOuters.length) {
+      return {
+        d: pathData,
+        outers: [createPart(children[0])],
+        holes: [],
+        contourCount: children.length,
+        holeCount: 0,
+      }
+    }
+
+    let outerItems: paper.PathItem[] = rawOuters
+
+    if (mode === 'union') {
+      let unioned = rawOuters[0].clone({ insert: false }) as paper.PathItem
+
+      for (const contour of rawOuters.slice(1)) {
+        unioned = unioned.unite(contour, { insert: false })
+      }
+
+      outerItems = childrenFromItem(unioned)
+    }
+
+    const outerParts = outerItems.map(createPart)
+    const holeParts = rawHoles
+      .filter((hole) => outerItems.some((outer) => outer.contains(hole.bounds.center)))
+      .map(createPart)
+
+    return {
+      d: [...outerParts, ...holeParts].map((part) => part.d).join(' '),
+      outers: outerParts,
+      holes: holeParts,
+      contourCount: outerParts.length + holeParts.length,
+      holeCount: holeParts.length,
+    }
+  } catch {
+    const fallbackCenter = new paper.Point(canvasSize / 2, canvasSize / 2)
+    const fallbackPart = { d: pathData || circlePath(fallbackCenter, 2), area: 1, center: fallbackCenter }
+    return {
+      d: fallbackPart.d,
+      outers: [fallbackPart],
+      holes: [],
+      contourCount: 1,
+      holeCount: 0,
+    }
+  } finally {
+    scope.project.remove()
+  }
+}
+
+function matchShapeParts(fromParts: ShapePart[], toParts: ShapePart[]) {
+  const matches: ShapeMatch[] = []
+  const usedFrom = new Set<number>()
+  const usedTo = new Set<number>()
+  const pairCosts = fromParts.flatMap((from, fromIndex) =>
+    toParts.map((to, toIndex) => {
+      const distance = from.center.getDistance(to.center) / canvasSize
+      const areaRatio = Math.abs(Math.log((from.area + 1) / (to.area + 1)))
+      return { fromIndex, toIndex, cost: distance + areaRatio * 0.18 }
+    }),
+  )
+
+  pairCosts.sort((a, b) => a.cost - b.cost)
+
+  for (const pair of pairCosts) {
+    if (usedFrom.has(pair.fromIndex) || usedTo.has(pair.toIndex)) continue
+    usedFrom.add(pair.fromIndex)
+    usedTo.add(pair.toIndex)
+    matches.push({ from: fromParts[pair.fromIndex], to: toParts[pair.toIndex] })
+  }
+
+  fromParts.forEach((from, fromIndex) => {
+    if (!usedFrom.has(fromIndex)) {
+      matches.push({
+        from,
+        to: { d: circlePath(from.center, 1.5), area: 1, center: from.center },
+      })
+    }
+  })
+
+  toParts.forEach((to, toIndex) => {
+    if (!usedTo.has(toIndex)) {
+      matches.push({
+        from: { d: circlePath(to.center, 1.5), area: 1, center: to.center },
+        to,
+      })
+    }
+  })
+
+  return matches
+}
+
+function interpolateCompoundGlyph(from: NormalizedGlyph, to: NormalizedGlyph, amount: number) {
+  const t = amount / 100
+  const outerMatches = matchShapeParts(from.outers, to.outers)
+  const holeMatches = matchShapeParts(from.holes, to.holes)
+
+  const outerPaths = outerMatches.map((match) => interpolate(match.from.d, match.to.d, { maxSegmentLength: 8 })(t))
+  const holePaths = holeMatches.map((match) => interpolate(match.from.d, match.to.d, { maxSegmentLength: 8 })(t))
+
+  return [...outerPaths, ...holePaths].join(' ')
+}
+
+function UploadBox({
+  label,
+  loaded,
+  onFile,
+  onClear,
+}: {
+  label: string
+  loaded: LoadedFont | null
+  onFile: (file: File) => void
+  onClear: () => void
+}) {
+  const inputRef = useRef<HTMLInputElement>(null)
+
+  return (
+    <div className="font-upload">
+      <button
+        className="upload-button"
+        type="button"
+        onClick={() => inputRef.current?.click()}
+      >
+        <FileText size={20} />
+        <span>{loaded?.source === 'upload' ? loaded.fileName : `Upload custom ${label}`}</span>
+      </button>
+      {loaded?.source === 'upload' ? (
+        <button className="icon-button quiet" type="button" onClick={onClear}>
+          <X size={18} />
+          <span className="sr-only">Clear {label}</span>
+        </button>
+      ) : null}
+      <input
+        ref={inputRef}
+        type="file"
+        accept=".ttf,.otf,.woff,font/ttf,font/otf,font/woff"
+        onChange={(event) => {
+          const file = event.currentTarget.files?.[0]
+          if (file) onFile(file)
+          event.currentTarget.value = ''
+        }}
+      />
+    </div>
+  )
+}
+
+function FontPanel({
+  label,
+  loaded,
+  path,
+  selectedGoogleId,
+  loading,
+  onGoogleSelect,
+  onFile,
+  onClear,
+}: {
+  label: string
+  loaded: LoadedFont | null
+  path: GlyphPath | null
+  selectedGoogleId: string
+  loading: boolean
+  onGoogleSelect: (id: string) => void
+  onFile: (file: File) => void
+  onClear: () => void
+}) {
+  return (
+    <aside className="font-panel">
+      <div>
+        <p className="panel-label">Font {label}</p>
+        <label className="google-picker">
+          <span>
+            <Cloud size={17} />
+            Google Fonts
+          </span>
+          <div>
+            <Search size={18} />
+            <select
+              value={selectedGoogleId}
+              onChange={(event) => onGoogleSelect(event.target.value)}
+              aria-label={`Choose Google Font ${label}`}
+            >
+              {googleFonts.map((option) => (
+                <option key={option.id} value={option.id}>
+                  {option.family} - {option.category}
+                </option>
+              ))}
+            </select>
+          </div>
+        </label>
+        <p className="support-text primary">
+          {loading ? 'Loading Google Font...' : loaded?.source === 'google' ? loaded.fileName : 'Choose a Google Font to start quickly.'}
+        </p>
+      </div>
+
+      <div>
+        <p className="secondary-label">Custom upload</p>
+        <UploadBox
+          label={label}
+          loaded={loaded}
+          onFile={onFile}
+          onClear={onClear}
+        />
+        <p className="support-text">TTF, OTF, WOFF supported</p>
+      </div>
+
+      <dl className="meta-list">
+        {getFontMeta(loaded).map(([term, value]) => (
+          <div key={term}>
+            <dt>{term}</dt>
+            <dd>{value}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <div className="preview-block">
+        <div className="section-title">Original Glyph Preview</div>
+        <div className="mini-preview">
+          {path ? (
+            <svg viewBox={`0 0 ${canvasSize} ${canvasSize}`} aria-hidden="true">
+              <path d={path.d} fillRule="evenodd" clipRule="evenodd" />
+            </svg>
+          ) : (
+            <div className="empty-preview">
+              <Upload size={24} />
+              <span>Choose a font</span>
+            </div>
+          )}
+        </div>
+        <div className="preview-tools">
+          <ZoomIn size={18} />
+          <button type="button">-</button>
+          <span>100%</span>
+          <button type="button">+</button>
+        </div>
+      </div>
+    </aside>
+  )
+}
+
+function App() {
+  const [fontA, setFontA] = useState<LoadedFont | null>(null)
+  const [fontB, setFontB] = useState<LoadedFont | null>(null)
+  const [selectedGoogleA, setSelectedGoogleA] = useState('inter')
+  const [selectedGoogleB, setSelectedGoogleB] = useState('playfair-display')
+  const [loadingSlots, setLoadingSlots] = useState<Record<FontSlot, boolean>>({ A: false, B: false })
+  const [glyph, setGlyph] = useState('A')
+  const [amount, setAmount] = useState(50)
+  const [morphMode, setMorphMode] = useState<MorphMode>('union')
+  const [messages, setMessages] = useState<string[]>([])
+  const didLoadDefaults = useRef(false)
+
+  const pathA = useMemo(() => glyphPath(fontA, glyph), [fontA, glyph])
+  const pathB = useMemo(() => glyphPath(fontB, glyph), [fontB, glyph])
+  const normalizedA = useMemo(() => {
+    if (!pathA) return null
+    return normalizeGlyph(pathA.d, morphMode)
+  }, [morphMode, pathA])
+  const normalizedB = useMemo(() => {
+    if (!pathB) return null
+    return normalizeGlyph(pathB.d, morphMode)
+  }, [morphMode, pathB])
+  const normalizedContourCounts = useMemo(
+    () => ({
+      A: normalizedA?.contourCount ?? null,
+      B: normalizedB?.contourCount ?? null,
+    }),
+    [normalizedA, normalizedB],
+  )
+
+  const morph = useMemo(() => {
+    if (!normalizedA || !normalizedB) return null
+
+    try {
+      return interpolateCompoundGlyph(normalizedA, normalizedB, amount)
+    } catch {
+      return null
+    }
+  }, [amount, normalizedA, normalizedB])
+
+  const warnings = useMemo(() => {
+    const next = [...messages]
+
+    if (!fontA || !fontB) {
+      next.push('Choose two Google Fonts or upload custom fonts to generate an interpolation.')
+    }
+
+    if (pathA?.missing || pathB?.missing) {
+      next.push('One selected font appears to be missing this glyph.')
+    }
+
+    if (pathA && pathB && pathA.contourCount !== pathB.contourCount) {
+      next.push(
+        morphMode === 'union'
+          ? 'Union contours is reducing touching subpaths before morphing.'
+          : 'Contour counts differ, so the morph is visual rather than typographically exact.',
+      )
+    }
+
+    if (fontA?.source === 'upload' || fontB?.source === 'upload') {
+      next.push('Custom uploads support TTF, OTF, and WOFF. WOFF2 is not supported.')
+    }
+
+    return [...new Set(next)].slice(0, 3)
+  }, [fontA, fontB, messages, morphMode, pathA, pathB])
+
+  useEffect(() => {
+    if (didLoadDefaults.current) return
+    didLoadDefaults.current = true
+    void loadGoogleFont('A', selectedGoogleA)
+    void loadGoogleFont('B', selectedGoogleB)
+  })
+
+  async function parseLoadedFont(
+    slot: FontSlot,
+    buffer: ArrayBuffer,
+    fileName: string,
+    format: string,
+    source: LoadedFont['source'],
+  ) {
+    const font = opentype.parse(buffer)
+    const loaded = {
+      id: `${slot}-${source}-${fileName}`,
+      fileName,
+      format,
+      source,
+      font,
+    }
+
+    if (slot === 'A') setFontA(loaded)
+    if (slot === 'B') setFontB(loaded)
+  }
+
+  async function loadGoogleFont(slot: FontSlot, id: string) {
+    const option = googleFonts.find((font) => font.id === id)
+    if (!option) return
+
+    setMessages([])
+    setLoadingSlots((current) => ({ ...current, [slot]: true }))
+    if (slot === 'A') setSelectedGoogleA(id)
+    if (slot === 'B') setSelectedGoogleB(id)
+
+    try {
+      const response = await fetch(googleFontUrl(option))
+      if (!response.ok) throw new Error(`Request failed: ${response.status}`)
+      const buffer = await response.arrayBuffer()
+      await parseLoadedFont(slot, buffer, `${option.family} (Google Fonts)`, 'ttf', 'google')
+    } catch {
+      setMessages([`Could not load ${option.family} from Google Fonts. Try another family or upload a font file.`])
+    } finally {
+      setLoadingSlots((current) => ({ ...current, [slot]: false }))
+    }
+  }
+
+  async function loadFont(slot: FontSlot, file: File) {
+    const format = fileFormat(file.name)
+    setMessages([])
+
+    if (!supportedExtensions.has(format)) {
+      setMessages([`Unsupported format: .${format || 'unknown'}. Use TTF, OTF, or WOFF.`])
+      return
+    }
+
+    try {
+      const buffer = await file.arrayBuffer()
+      await parseLoadedFont(slot, buffer, file.name, format, 'upload')
+    } catch {
+      setMessages([`Could not parse ${file.name}. Try a different TTF, OTF, or WOFF file.`])
+    }
+  }
+
+  function swapFonts() {
+    setFontA(fontB)
+    setFontB(fontA)
+  }
+
+  function reset() {
+    setGlyph('A')
+    setAmount(50)
+    setMessages([])
+  }
+
+  function exportSvg() {
+    if (!morph) {
+      setMessages(['No interpolated path is available to export yet.'])
+      return
+    }
+
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${canvasSize} ${canvasSize}"><path d="${morph}" fill="#15171c" fill-rule="evenodd" clip-rule="evenodd"/></svg>`
+    const blob = new Blob([svg], { type: 'image/svg+xml' })
+    const url = URL.createObjectURL(blob)
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `fontico-${glyph || 'glyph'}-${amount}.svg`
+    anchor.click()
+    URL.revokeObjectURL(url)
+  }
+
+  return (
+    <main className="app-shell">
+      <header className="topbar">
+        <div className="brand-group">
+          <h1>Fontico</h1>
+          <span className="status-dot" />
+          <span className="status-text">{morph ? 'Ready' : 'Waiting for fonts'}</span>
+        </div>
+
+        <div className="toolbar" aria-label="Font actions">
+          <button type="button" onClick={swapFonts}>
+            <Shuffle size={20} />
+            Swap Fonts
+          </button>
+          <button type="button" onClick={reset}>
+            <RefreshCcw size={20} />
+            Reset
+          </button>
+          <button type="button" onClick={exportSvg}>
+            <ArrowDownToLine size={20} />
+            Download SVG
+          </button>
+          <button className="icon-button" type="button">
+            <Settings size={20} />
+            <span className="sr-only">Settings</span>
+          </button>
+        </div>
+      </header>
+
+      <section className="workspace">
+        <FontPanel
+          label="A"
+          loaded={fontA}
+          path={pathA}
+          selectedGoogleId={selectedGoogleA}
+          loading={loadingSlots.A}
+          onGoogleSelect={(id) => loadGoogleFont('A', id)}
+          onFile={(file) => loadFont('A', file)}
+          onClear={() => setFontA(null)}
+        />
+
+        <section className="center-panel">
+          <div className="input-row">
+            <label className="glyph-field">
+              <span>Glyph Input</span>
+              <div>
+                <input
+                  value={glyph}
+                  maxLength={2}
+                  onChange={(event) => setGlyph([...event.target.value][0] || '')}
+                  aria-label="Glyph input"
+                />
+                <small>{glyph ? '1 / 1' : '0 / 1'}</small>
+              </div>
+            </label>
+
+            <div className="sample-group">
+              <span>Sample</span>
+              <div>
+                {samples.map((sample) => (
+                  <button
+                    className={glyph === sample ? 'active' : ''}
+                    key={sample}
+                    type="button"
+                    onClick={() => setGlyph(sample)}
+                  >
+                    {sample}
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          <p className="hint">
+            Enter a single character to preview. Letters, numbers, and common symbols work best.
+          </p>
+
+          <div className="morph-canvas">
+            <svg viewBox={`0 0 ${canvasSize} ${canvasSize}`} role="img" aria-label="Interpolated glyph preview">
+              <line className="guide" x1="0" x2={canvasSize} y1="335" y2="335" />
+              <line className="guide" x1="0" x2={canvasSize} y1="655" y2="655" />
+              <line className="guide center" x1="500" x2="500" y1="0" y2={canvasSize} />
+              {pathA ? <path className="ghost-a" d={pathA.d} /> : null}
+              {pathB ? <path className="ghost-b" d={pathB.d} /> : null}
+              {morph ? <path className="morph-path" d={morph} fillRule="evenodd" clipRule="evenodd" /> : null}
+            </svg>
+            {!morph ? (
+              <div className="canvas-empty">
+                <Upload size={28} />
+                <strong>Choose two Google Fonts to inspect the interpolation</strong>
+                <span>Custom uploads still support TTF, OTF, and WOFF.</span>
+              </div>
+            ) : null}
+          </div>
+
+          <div className="interpolation-control">
+            <div className="control-label">
+              <span>Interpolation</span>
+              <strong>{amount}%</strong>
+            </div>
+            <div className="prep-row" aria-label="Morph preprocessing">
+              <span>Preprocess</span>
+              <div>
+                <button
+                  className={morphMode === 'union' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setMorphMode('union')}
+                >
+                  Union contours
+                </button>
+                <button
+                  className={morphMode === 'raw' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setMorphMode('raw')}
+                >
+                  Raw paths
+                </button>
+              </div>
+            </div>
+            <div className="slider-row">
+              <span>0</span>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                value={amount}
+                onChange={(event) => setAmount(Number(event.target.value))}
+                style={{ '--progress': `${amount}%` } as React.CSSProperties}
+              />
+              <span>100</span>
+            </div>
+            <div className="slider-caption">
+              <span>Font A</span>
+              <span>0% = Font A</span>
+              <span>100% = Font B</span>
+              <span>Font B</span>
+            </div>
+          </div>
+        </section>
+
+        <FontPanel
+          label="B"
+          loaded={fontB}
+          path={pathB}
+          selectedGoogleId={selectedGoogleB}
+          loading={loadingSlots.B}
+          onGoogleSelect={(id) => loadGoogleFont('B', id)}
+          onFile={(file) => loadFont('B', file)}
+          onClear={() => setFontB(null)}
+        />
+      </section>
+
+      <footer className="diagnostics">
+        <div className="notice">
+          <Info size={22} />
+          <div>
+            <strong>Supported font formats: TTF, OTF, WOFF.</strong>
+            <span>Google Fonts are loaded from public TTF files; uploads remain available.</span>
+          </div>
+        </div>
+        <div className="notice warning">
+          <AlertTriangle size={22} />
+          <div>
+            <strong>{warnings[0] || 'Morphing is active.'}</strong>
+            <span>
+              A: {pathA?.contourCount ?? '-'} contours, {pathA?.commandCount ?? '-'} commands
+              {'  '} | B: {pathB?.contourCount ?? '-'} contours, {pathB?.commandCount ?? '-'} commands
+              {'  '} | normalized: {normalizedContourCounts.A ?? '-'} / {normalizedContourCounts.B ?? '-'}
+              {'  '} | holes: {normalizedA?.holeCount ?? '-'} / {normalizedB?.holeCount ?? '-'}
+            </span>
+          </div>
+        </div>
+      </footer>
+    </main>
+  )
+}
+
+export default App
