@@ -18,8 +18,8 @@
 .brand-group,
 .toolbar,
 .toolbar button,
-.google-picker span,
-.google-picker > div,
+.google-heading,
+.font-combobox-control,
 .upload-button,
 .preview-tools,
 .notice,
@@ -158,15 +158,34 @@ button {
   gap: 8px;
 }
 
-.google-picker span {
+.google-heading {
   gap: 7px;
   color: #2d3440;
   font-size: 13px;
   font-weight: 700;
 }
 
-.google-picker > div {
-  height: 46px;
+.font-category-row select {
+  width: 100%;
+  min-width: 0;
+  min-height: 36px;
+  border: 1px solid #d1d7e2;
+  border-radius: 6px;
+  outline: 0;
+  background: #ffffff;
+  color: #1f2530;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  padding: 0 8px;
+}
+
+.font-combobox {
+  position: relative;
+}
+
+.font-combobox-control {
+  height: 40px;
   gap: 10px;
   border: 1px solid #b8c7e8;
   border-radius: 6px;
@@ -175,7 +194,12 @@ button {
   color: #3d70df;
 }
 
-.google-picker select {
+.font-combobox-control:focus-within {
+  border-color: #3d7df0;
+  box-shadow: 0 0 0 2px rgba(61, 125, 240, 0.12);
+}
+
+.font-combobox-control input {
   width: 100%;
   min-width: 0;
   border: 0;
@@ -183,8 +207,87 @@ button {
   background: transparent;
   color: #1f2530;
   font: inherit;
-  font-size: 15px;
+  font-size: 14px;
+}
+
+.font-combobox-popover {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 6px);
+  left: 0;
+  width: 100%;
+  min-width: 0;
+  max-height: 310px;
+  overflow: auto;
+  border: 1px solid #c9d2e2;
+  border-radius: 6px;
+  background: #ffffff;
+  box-shadow: 0 16px 38px rgba(31, 37, 48, 0.16);
+  padding: 6px;
+}
+
+.font-combobox-group + .font-combobox-group {
+  margin-top: 6px;
+}
+
+.font-combobox-category {
+  position: sticky;
+  top: -6px;
+  z-index: 1;
+  padding: 7px 8px 5px;
+  background: #ffffff;
+  color: #557ad8;
+  font-size: 11px;
+  font-weight: 760;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.font-combobox-popover button {
+  width: 100%;
+  min-height: 38px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: #20242c;
   cursor: pointer;
+  font: inherit;
+  padding: 7px 9px;
+  text-align: left;
+}
+
+.font-combobox-popover button.active,
+.font-combobox-popover button:hover {
+  background: #edf4ff;
+}
+
+.font-combobox-popover button[aria-selected='true'] {
+  color: #255fcf;
+  font-weight: 700;
+}
+
+.font-combobox-popover button span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.font-combobox-popover button small {
+  color: #737b88;
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.font-combobox-empty {
+  padding: 14px 10px;
+  color: #737b88;
+  font-size: 13px;
+  text-align: center;
 }
 
 .font-upload {

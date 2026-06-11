@@ -17,6 +17,7 @@ import {
 } from 'lucide-react'
 import * as opentype from 'opentype.js'
 import './App.css'
+import { bundledGoogleFonts } from './google-fonts-catalog'
 
 const { interpolate, splitPathString } = flubber
 
@@ -44,8 +45,10 @@ type GoogleFontOption = {
   id: string
   family: string
   category: string
-  directory: string
-  fileName: string
+  directory?: string
+  fileName?: string
+  popularity?: number
+  subsets?: string[]
 }
 
 type GlyphPath = {
@@ -139,16 +142,17 @@ const supportedExtensions = new Set(['ttf', 'otf', 'woff'])
 const canvasSize = 1000
 const glyphBox = 760
 const customPointCount = 96
-const googleFonts: GoogleFontOption[] = [
-  { id: 'inter', family: 'Inter', category: 'Sans', directory: 'inter', fileName: 'Inter[opsz,wght].ttf' },
-  { id: 'roboto', family: 'Roboto', category: 'Sans', directory: 'roboto', fileName: 'Roboto[wdth,wght].ttf' },
-  { id: 'open-sans', family: 'Open Sans', category: 'Sans', directory: 'opensans', fileName: 'OpenSans[wdth,wght].ttf' },
-  { id: 'source-sans-3', family: 'Source Sans 3', category: 'Sans', directory: 'sourcesans3', fileName: 'SourceSans3[wght].ttf' },
-  { id: 'work-sans', family: 'Work Sans', category: 'Sans', directory: 'worksans', fileName: 'WorkSans[wght].ttf' },
-  { id: 'montserrat', family: 'Montserrat', category: 'Sans', directory: 'montserrat', fileName: 'Montserrat[wght].ttf' },
-  { id: 'raleway', family: 'Raleway', category: 'Sans', directory: 'raleway', fileName: 'Raleway[wght].ttf' },
-  { id: 'nunito', family: 'Nunito', category: 'Sans', directory: 'nunito', fileName: 'Nunito[wght].ttf' },
-  { id: 'karla', family: 'Karla', category: 'Sans', directory: 'karla', fileName: 'Karla[wght].ttf' },
+const googleFontCategoryOrder = ['Sans Serif', 'Serif', 'Display', 'Handwriting', 'Monospace']
+const fallbackGoogleFonts: GoogleFontOption[] = [
+  { id: 'inter', family: 'Inter', category: 'Sans Serif', directory: 'inter', fileName: 'Inter[opsz,wght].ttf' },
+  { id: 'roboto', family: 'Roboto', category: 'Sans Serif', directory: 'roboto', fileName: 'Roboto[wdth,wght].ttf' },
+  { id: 'open-sans', family: 'Open Sans', category: 'Sans Serif', directory: 'opensans', fileName: 'OpenSans[wdth,wght].ttf' },
+  { id: 'source-sans-3', family: 'Source Sans 3', category: 'Sans Serif', directory: 'sourcesans3', fileName: 'SourceSans3[wght].ttf' },
+  { id: 'work-sans', family: 'Work Sans', category: 'Sans Serif', directory: 'worksans', fileName: 'WorkSans[wght].ttf' },
+  { id: 'montserrat', family: 'Montserrat', category: 'Sans Serif', directory: 'montserrat', fileName: 'Montserrat[wght].ttf' },
+  { id: 'raleway', family: 'Raleway', category: 'Sans Serif', directory: 'raleway', fileName: 'Raleway[wght].ttf' },
+  { id: 'nunito', family: 'Nunito', category: 'Sans Serif', directory: 'nunito', fileName: 'Nunito[wght].ttf' },
+  { id: 'karla', family: 'Karla', category: 'Sans Serif', directory: 'karla', fileName: 'Karla[wght].ttf' },
   { id: 'lora', family: 'Lora', category: 'Serif', directory: 'lora', fileName: 'Lora[wght].ttf' },
   { id: 'merriweather', family: 'Merriweather', category: 'Serif', directory: 'merriweather', fileName: 'Merriweather[opsz,wdth,wght].ttf' },
   { id: 'playfair-display', family: 'Playfair Display', category: 'Serif', directory: 'playfairdisplay', fileName: 'PlayfairDisplay[wght].ttf' },
@@ -157,8 +161,12 @@ const googleFonts: GoogleFontOption[] = [
   { id: 'crimson-pro', family: 'Crimson Pro', category: 'Serif', directory: 'crimsonpro', fileName: 'CrimsonPro[wght].ttf' },
   { id: 'dm-serif-display', family: 'DM Serif Display', category: 'Display', directory: 'dmserifdisplay', fileName: 'DMSerifDisplay-Regular.ttf' },
   { id: 'oswald', family: 'Oswald', category: 'Display', directory: 'oswald', fileName: 'Oswald[wght].ttf' },
-  { id: 'space-mono', family: 'Space Mono', category: 'Mono', directory: 'spacemono', fileName: 'SpaceMono-Regular.ttf' },
+  { id: 'space-mono', family: 'Space Mono', category: 'Monospace', directory: 'spacemono', fileName: 'SpaceMono-Regular.ttf' },
 ]
+const bundledGoogleFontOptions: GoogleFontOption[] = bundledGoogleFonts.map((font) => ({
+  ...font,
+  subsets: [...font.subsets],
+}))
 
 function getName(font: opentype.Font, key: string, fallback = 'Unknown') {
   const names = font.names as unknown as Record<string, Record<string, string> | undefined>
@@ -203,8 +211,59 @@ function fileFormat(fileName: string) {
   return fileName.split('.').pop()?.toLowerCase() || ''
 }
 
-function googleFontUrl(option: GoogleFontOption) {
+function googleFontDirectory(family: string) {
+  return family.toLowerCase().replace(/[^a-z0-9]+/g, '')
+}
+
+function googleCategoryRank(category: string) {
+  const index = googleFontCategoryOrder.indexOf(category)
+  return index === -1 ? googleFontCategoryOrder.length : index
+}
+
+function googleFontRawUrl(option: GoogleFontOption) {
+  if (!option.directory || !option.fileName) return null
   return `https://raw.githubusercontent.com/google/fonts/main/ofl/${option.directory}/${encodeURIComponent(option.fileName)}`
+}
+
+type GitHubContentItem = {
+  name: string
+  download_url: string | null
+  type: string
+}
+
+function chooseGoogleFontFile(files: GitHubContentItem[]) {
+  const ttfFiles = files.filter((file) => file.type === 'file' && file.name.toLowerCase().endsWith('.ttf'))
+  const regularFiles = ttfFiles.filter((file) => !/italic/i.test(file.name))
+
+  return (
+    regularFiles.find((file) => file.name.includes('[')) ??
+    regularFiles.find((file) => /regular\.ttf$/i.test(file.name)) ??
+    regularFiles[0] ??
+    ttfFiles[0] ??
+    null
+  )
+}
+
+async function resolveGoogleFontFile(option: GoogleFontOption) {
+  const fallbackUrl = googleFontRawUrl(option)
+  if (fallbackUrl && option.fileName) {
+    return { url: fallbackUrl, fileName: option.fileName }
+  }
+
+  const directory = option.directory ?? googleFontDirectory(option.family)
+  const licenses = ['ofl', 'apache', 'ufl']
+
+  for (const license of licenses) {
+    const response = await fetch(`https://api.github.com/repos/google/fonts/contents/${license}/${directory}`)
+    if (!response.ok) continue
+    const files = (await response.json()) as GitHubContentItem[]
+    const fontFile = chooseGoogleFontFile(files)
+    if (fontFile?.download_url) {
+      return { url: fontFile.download_url, fileName: fontFile.name }
+    }
+  }
+
+  throw new Error(`No parseable TTF found for ${option.family}`)
 }
 
 function formatNumber(value: number) {
@@ -1341,51 +1400,231 @@ function UploadBox({
   )
 }
 
+function GoogleFontCombobox({
+  label,
+  fonts,
+  selectedId,
+  query,
+  loading,
+  onQueryChange,
+  onSelect,
+}: {
+  label: string
+  fonts: GoogleFontOption[]
+  selectedId: string
+  query: string
+  loading: boolean
+  onQueryChange: (value: string) => void
+  onSelect: (id: string) => void
+}) {
+  const [isOpen, setIsOpen] = useState(false)
+  const [activeIndex, setActiveIndex] = useState(0)
+  const inputRef = useRef<HTMLInputElement>(null)
+  const selectedFont = bundledGoogleFontOptions.find((font) => font.id === selectedId) ?? fonts.find((font) => font.id === selectedId)
+  const inputValue = isOpen || query ? query : selectedFont?.family ?? ''
+  const groupedFonts = fonts.reduce<Record<string, GoogleFontOption[]>>((groups, font) => {
+    groups[font.category] = groups[font.category] ?? []
+    groups[font.category].push(font)
+    return groups
+  }, {})
+  const groupedCategories = Object.keys(groupedFonts).sort((a, b) => {
+    const categoryDelta = googleCategoryRank(a) - googleCategoryRank(b)
+    if (categoryDelta) return categoryDelta
+    return a.localeCompare(b)
+  })
+  const activeFont = fonts[activeIndex]
+
+  function chooseFont(font: GoogleFontOption) {
+    onSelect(font.id)
+    onQueryChange('')
+    setIsOpen(false)
+    setActiveIndex(0)
+    inputRef.current?.blur()
+  }
+
+  return (
+    <div className="font-combobox">
+      <div className="font-combobox-control">
+        <Search size={17} />
+        <input
+          ref={inputRef}
+          value={inputValue}
+          onFocus={(event) => {
+            setIsOpen(true)
+            setActiveIndex(0)
+            event.currentTarget.select()
+          }}
+          onBlur={() => {
+            window.setTimeout(() => {
+              setIsOpen(false)
+              onQueryChange('')
+              setActiveIndex(0)
+            }, 120)
+          }}
+          onChange={(event) => {
+            onQueryChange(event.target.value)
+            setIsOpen(true)
+            setActiveIndex(0)
+          }}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown') {
+              event.preventDefault()
+              setIsOpen(true)
+              setActiveIndex((current) => Math.min(current + 1, Math.max(fonts.length - 1, 0)))
+            }
+
+            if (event.key === 'ArrowUp') {
+              event.preventDefault()
+              setActiveIndex((current) => Math.max(current - 1, 0))
+            }
+
+            if (event.key === 'Enter' && isOpen && activeFont) {
+              event.preventDefault()
+              chooseFont(activeFont)
+            }
+
+            if (event.key === 'Escape') {
+              setIsOpen(false)
+              onQueryChange('')
+              setActiveIndex(0)
+            }
+          }}
+          aria-activedescendant={activeFont ? `font-${label}-${activeFont.id}` : undefined}
+          aria-autocomplete="list"
+          aria-controls={`font-list-${label}`}
+          aria-expanded={isOpen}
+          aria-label={`Choose Google Font ${label}`}
+          role="combobox"
+          placeholder="Choose or type a font"
+        />
+      </div>
+      {isOpen ? (
+        <div className="font-combobox-popover" id={`font-list-${label}`} role="listbox">
+          {loading ? (
+            <div className="font-combobox-empty">Loading font...</div>
+          ) : fonts.length ? (
+            groupedCategories.map((category) => (
+              <div className="font-combobox-group" key={category}>
+                <div className="font-combobox-category">{category}</div>
+                {groupedFonts[category].map((font) => {
+                  const optionIndex = fonts.findIndex((candidate) => candidate.id === font.id)
+                  return (
+                    <button
+                      aria-selected={font.id === selectedId}
+                      className={optionIndex === activeIndex ? 'active' : ''}
+                      id={`font-${label}-${font.id}`}
+                      key={font.id}
+                      onMouseEnter={() => setActiveIndex(optionIndex)}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => chooseFont(font)}
+                      role="option"
+                      type="button"
+                    >
+                      <span>{font.family}</span>
+                      <small>{font.category}</small>
+                    </button>
+                  )
+                })}
+              </div>
+            ))
+          ) : (
+            <div className="font-combobox-empty">No matching fonts</div>
+          )}
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function FontPanel({
   label,
   loaded,
   path,
+  googleFonts,
+  categoryOptions,
+  catalogLoading,
+  catalogError,
   selectedGoogleId,
+  googleSearch,
+  googleCategory,
   loading,
   onGoogleSelect,
+  onGoogleSearch,
+  onGoogleCategory,
   onFile,
   onClear,
 }: {
   label: string
   loaded: LoadedFont | null
   path: GlyphPath | null
+  googleFonts: GoogleFontOption[]
+  categoryOptions: string[]
+  catalogLoading: boolean
+  catalogError: string | null
   selectedGoogleId: string
+  googleSearch: string
+  googleCategory: string
   loading: boolean
   onGoogleSelect: (id: string) => void
+  onGoogleSearch: (value: string) => void
+  onGoogleCategory: (value: string) => void
   onFile: (file: File) => void
   onClear: () => void
 }) {
+  const normalizedSearch = googleSearch.trim().toLowerCase()
+  const filteredFonts = googleFonts.filter((font) => {
+    const matchesSearch =
+      !normalizedSearch ||
+      font.family.toLowerCase().includes(normalizedSearch) ||
+      font.subsets?.some((subset) => subset.toLowerCase().includes(normalizedSearch))
+    const matchesCategory = googleCategory === 'all' || font.category === googleCategory
+
+    return matchesSearch && matchesCategory
+  })
+
   return (
     <aside className="font-panel">
       <div>
         <p className="panel-label">Font {label}</p>
-        <label className="google-picker">
-          <span>
+        <div className="google-picker">
+          <div className="google-heading">
             <Cloud size={17} />
             Google Fonts
-          </span>
-          <div>
-            <Search size={18} />
+          </div>
+          <div className="font-category-row">
             <select
-              value={selectedGoogleId}
-              onChange={(event) => onGoogleSelect(event.target.value)}
-              aria-label={`Choose Google Font ${label}`}
+              value={googleCategory}
+              onChange={(event) => onGoogleCategory(event.target.value)}
+              aria-label={`Filter Google Font category ${label}`}
             >
-              {googleFonts.map((option) => (
-                <option key={option.id} value={option.id}>
-                  {option.family} - {option.category}
+              <option value="all">All categories</option>
+              {categoryOptions.map((category) => (
+                <option key={category} value={category}>
+                  {category}
                 </option>
               ))}
             </select>
           </div>
-        </label>
+          <GoogleFontCombobox
+            label={label}
+            fonts={filteredFonts}
+            selectedId={selectedGoogleId}
+            query={googleSearch}
+            loading={loading}
+            onQueryChange={onGoogleSearch}
+            onSelect={onGoogleSelect}
+          />
+        </div>
         <p className="support-text primary">
-          {loading ? 'Loading Google Font...' : loaded?.source === 'google' ? loaded.fileName : 'Choose a Google Font to start quickly.'}
+          {catalogLoading
+            ? 'Loading the full Google Fonts catalog...'
+            : catalogError
+              ? catalogError
+              : loading
+                ? 'Loading Google Font...'
+                : loaded?.source === 'google'
+                  ? `${loaded.fileName} - ${filteredFonts.length} shown / ${googleFonts.length} total`
+                  : `${filteredFonts.length} shown / ${googleFonts.length} Google Fonts`}
         </p>
       </div>
 
@@ -1439,6 +1678,10 @@ function App() {
   const [fontB, setFontB] = useState<LoadedFont | null>(null)
   const [selectedGoogleA, setSelectedGoogleA] = useState('inter')
   const [selectedGoogleB, setSelectedGoogleB] = useState('playfair-display')
+  const [googleSearchA, setGoogleSearchA] = useState('')
+  const [googleSearchB, setGoogleSearchB] = useState('')
+  const [googleCategoryA, setGoogleCategoryA] = useState('all')
+  const [googleCategoryB, setGoogleCategoryB] = useState('all')
   const [loadingSlots, setLoadingSlots] = useState<Record<FontSlot, boolean>>({ A: false, B: false })
   const [textA, setTextA] = useState('Fontico')
   const [textB, setTextB] = useState('Fontico')
@@ -1451,9 +1694,20 @@ function App() {
   const [messages, setMessages] = useState<string[]>([])
   const didLoadDefaults = useRef(false)
 
+  const googleFonts = bundledGoogleFontOptions
+  const catalogLoading = false
+  const catalogError = null
   const previewScale = textScale / 100
   const previewTransform = `translate(${canvasSize / 2} ${canvasSize / 2}) scale(${previewScale}) translate(${-canvasSize / 2} ${-canvasSize / 2})`
   const scaleProgress = ((textScale - 50) / 110) * 100
+  const categoryOptions = useMemo(() => {
+    const categories = [...new Set(googleFonts.map((font) => font.category))]
+    return categories.sort((a, b) => {
+      const categoryDelta = googleCategoryRank(a) - googleCategoryRank(b)
+      if (categoryDelta) return categoryDelta
+      return a.localeCompare(b)
+    })
+  }, [googleFonts])
   const pathA = useMemo(() => textPath(fontA, textA), [fontA, textA])
   const pathB = useMemo(() => textPath(fontB, textB), [fontB, textB])
   const normalizedContourCounts = useMemo(
@@ -1533,7 +1787,7 @@ function App() {
   }
 
   async function loadGoogleFont(slot: FontSlot, id: string) {
-    const option = googleFonts.find((font) => font.id === id)
+    const option = googleFonts.find((font) => font.id === id) ?? fallbackGoogleFonts.find((font) => font.id === id)
     if (!option) return
 
     setMessages([])
@@ -1542,10 +1796,11 @@ function App() {
     if (slot === 'B') setSelectedGoogleB(id)
 
     try {
-      const response = await fetch(googleFontUrl(option))
+      const resolvedFont = await resolveGoogleFontFile(option)
+      const response = await fetch(resolvedFont.url)
       if (!response.ok) throw new Error(`Request failed: ${response.status}`)
       const buffer = await response.arrayBuffer()
-      await parseLoadedFont(slot, buffer, `${option.family} (Google Fonts)`, 'ttf', 'google')
+      await parseLoadedFont(slot, buffer, `${option.family} (${resolvedFont.fileName})`, 'ttf', 'google')
     } catch {
       setMessages([`Could not load ${option.family} from Google Fonts. Try another family or upload a font file.`])
     } finally {
@@ -1635,9 +1890,17 @@ function App() {
           label="A"
           loaded={fontA}
           path={pathA}
+          googleFonts={googleFonts}
+          categoryOptions={categoryOptions}
+          catalogLoading={catalogLoading}
+          catalogError={catalogError}
           selectedGoogleId={selectedGoogleA}
+          googleSearch={googleSearchA}
+          googleCategory={googleCategoryA}
           loading={loadingSlots.A}
           onGoogleSelect={(id) => loadGoogleFont('A', id)}
+          onGoogleSearch={setGoogleSearchA}
+          onGoogleCategory={setGoogleCategoryA}
           onFile={(file) => loadFont('A', file)}
           onClear={() => setFontA(null)}
         />
@@ -1869,9 +2132,17 @@ function App() {
           label="B"
           loaded={fontB}
           path={pathB}
+          googleFonts={googleFonts}
+          categoryOptions={categoryOptions}
+          catalogLoading={catalogLoading}
+          catalogError={catalogError}
           selectedGoogleId={selectedGoogleB}
+          googleSearch={googleSearchB}
+          googleCategory={googleCategoryB}
           loading={loadingSlots.B}
           onGoogleSelect={(id) => loadGoogleFont('B', id)}
+          onGoogleSearch={setGoogleSearchB}
+          onGoogleCategory={setGoogleCategoryB}
           onFile={(file) => loadFont('B', file)}
           onClear={() => setFontB(null)}
         />

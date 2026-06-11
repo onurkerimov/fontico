@@ -34,7 +34,9 @@ Flubber exposes useful settings like `maxSegmentLength`, plus helpers for splitt
 
 ## Google Fonts Flow
 
-The app ships with a curated Google Fonts list and fetches parseable TTF files from the public `google/fonts` repository. This avoids requiring a Google Fonts Developer API key and avoids the WOFF2 parsing limitation of the CSS API.
+The app ships with a bundled Google Fonts metadata catalog generated from `fonts.google.com/metadata/fonts`, currently covering 1,936 families. Each font panel includes search, category filtering, and grouped dropdown options for Sans Serif, Serif, Display, Handwriting, and Monospace families.
+
+When a family is selected, Fontico resolves a parseable TTF file on demand from the public `google/fonts` repository. This avoids requiring a Google Fonts Developer API key and avoids the WOFF2 parsing limitation of the CSS API.
 
 ## Supported Formats
 
