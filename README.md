@@ -17,6 +17,8 @@ The preview also has display-only controls for text size and the two ghost outli
 
 Holes are matched separately from outer shapes. When multiple holes exist, Fontico pairs them by center position and relative area. If one side has an extra hole, the unmatched hole morphs from or into a tiny ghost counter so it can appear or disappear smoothly.
 
+The live interpolated preview does not use one global `evenodd` compound path. Outer contours render as filled paths, and counters are applied with per-glyph SVG masks. That keeps real holes visible without making arbitrary overlapping/intersecting outer shapes invert into accidental holes.
+
 ## Point Mapping
 
 - **Flubber**: baseline morphing through Flubber's built-in shape matching.

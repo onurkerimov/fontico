@@ -90,8 +90,17 @@ type ShapeMatch = {
   to: ShapePart
 }
 
+type MorphGlyphFrame = {
+  fills: string[]
+  holes: string[]
+}
+
+type MorphFrame = {
+  glyphs: MorphGlyphFrame[]
+}
+
 type CompoundGlyphInterpolator = {
-  interpolate: (amount: number) => string
+  interpolate: (amount: number) => MorphGlyphFrame
   diagnostics: {
     mapper: PointMappingMode
     partCount: number
@@ -102,7 +111,7 @@ type CompoundGlyphInterpolator = {
 }
 
 type TextInterpolator = {
-  interpolate: (amount: number) => string
+  interpolate: (amount: number) => MorphFrame
   diagnostics: CompoundGlyphInterpolator['diagnostics']
 }
 
@@ -1155,6 +1164,19 @@ function ringToPath(points: SamplePoint[]) {
   ].join(' ')
 }
 
+function morphFrameHasPaths(frame: MorphFrame | null) {
+  return !!frame?.glyphs.some((glyph) => glyph.fills.length)
+}
+
+function morphFrameToSvg(frame: MorphFrame, transform: string) {
+  return frame.glyphs
+    .map((glyph, index) => {
+      if (!glyph.fills.length) return ''
+      return `<path d="${[...glyph.fills, ...glyph.holes].join(' ')}" fill="#15171c" fill-rule="evenodd" clip-rule="evenodd" transform="${transform}" data-glyph-index="${index}"/>`
+    })
+    .join('')
+}
+
 function buildPointInterpolator(from: ShapePart, to: ShapePart, pointMapping: PointMappingMode) {
   if (pointMapping === 'flubber') {
     return {
@@ -1224,7 +1246,10 @@ function buildCompoundGlyphInterpolator(
       const t = amount / 100
       const outerPaths = outerInterpolators.map((interpolator) => interpolator.interpolate(t))
       const holePaths = holeInterpolators.map((interpolator) => interpolator.interpolate(t))
-      return [...outerPaths, ...holePaths].join(' ')
+      return {
+        fills: outerPaths,
+        holes: holePaths,
+      }
     },
     diagnostics: {
       mapper: pointMapping,
@@ -1260,7 +1285,9 @@ function buildTextInterpolator(from: TextPath, to: TextPath, morphMode: MorphMod
   }
 
   return {
-    interpolate: (amount: number) => interpolators.map((interpolator) => interpolator.interpolate(amount)).join(' '),
+    interpolate: (amount: number) => ({
+      glyphs: interpolators.map((interpolator) => interpolator.interpolate(amount)),
+    }),
     diagnostics: {
       mapper: pointMapping,
       partCount: interpolators.reduce((sum, interpolator) => sum + interpolator.diagnostics.partCount, 0),
@@ -1450,6 +1477,7 @@ function App() {
     if (!morphInterpolator) return null
     return morphInterpolator.interpolate(amount)
   }, [amount, morphInterpolator])
+  const hasMorph = morphFrameHasPaths(morph)
 
   const warnings = useMemo(() => {
     const next = [...messages]
@@ -1558,12 +1586,12 @@ function App() {
   }
 
   function exportSvg() {
-    if (!morph) {
+    if (!morph || !hasMorph) {
       setMessages(['No interpolated path is available to export yet.'])
       return
     }
 
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${canvasSize} ${canvasSize}"><g transform="${previewTransform}"><path d="${morph}" fill="#15171c" fill-rule="evenodd" clip-rule="evenodd"/></g></svg>`
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${canvasSize} ${canvasSize}">${morphFrameToSvg(morph, previewTransform)}</svg>`
     const blob = new Blob([svg], { type: 'image/svg+xml' })
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
@@ -1579,7 +1607,7 @@ function App() {
         <div className="brand-group">
           <h1>Fontico</h1>
           <span className="status-dot" />
-          <span className="status-text">{morph ? 'Ready' : 'Waiting for fonts'}</span>
+          <span className="status-text">{hasMorph ? 'Ready' : 'Waiting for fonts'}</span>
         </div>
 
         <div className="toolbar" aria-label="Font actions">
@@ -1674,10 +1702,22 @@ function App() {
               <g transform={previewTransform}>
                 {showGhostA && pathA ? <path className="ghost-a" d={pathA.d} /> : null}
                 {showGhostB && pathB ? <path className="ghost-b" d={pathB.d} /> : null}
-                {morph ? <path className="morph-path" d={morph} fillRule="evenodd" clipRule="evenodd" /> : null}
+                {morph?.glyphs.map((glyph, index) => {
+                  if (!glyph.fills.length) return null
+
+                  return (
+                    <path
+                      className="morph-path"
+                      d={[...glyph.fills, ...glyph.holes].join(' ')}
+                      fillRule="evenodd"
+                      clipRule="evenodd"
+                      key={`morph-fill-${index}`}
+                    />
+                  )
+                })}
               </g>
             </svg>
-            {!morph ? (
+            {!hasMorph ? (
               <div className="canvas-empty">
                 <Upload size={28} />
                 <strong>Choose two Google Fonts to inspect the interpolation</strong>
