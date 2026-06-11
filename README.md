@@ -2,11 +2,11 @@
 
 Fontico is a browser-first font interpolation playground built with Vite, React, TypeScript, and pnpm.
 
-Users can choose two Google Fonts, enter a word or short sentence, and move a slider to preview a visual SVG path interpolation between the two text outlines. The original text remains visible on the left and right for comparison.
+Users can choose two Google Fonts, enter matching or different words/sentences, and move a slider to preview a visual SVG path interpolation between the two text outlines. The original text remains visible on the left and right for comparison.
 
 Custom font uploads are still available for local TTF, OTF, and WOFF files.
 
-Text morphing is handled per drawable character. Fontico lays out the same input text in both fonts, preserves spaces through font advances, normalizes each full text block into the preview canvas, and morphs corresponding character outlines by index.
+Text morphing is handled per drawable character. Fontico lays out each side's text in its selected font, preserves spaces through font advances, normalizes each full text block into the preview canvas, and morphs corresponding character outlines by index. If one side has extra drawable characters, those characters morph from or into a tiny ghost glyph at the matching position.
 
 The preview also has display-only controls for text size and the two ghost outlines. Scaling is applied as an SVG transform after morph geometry is computed, so changing the preview size or hiding outlines does not rebuild font paths.
 

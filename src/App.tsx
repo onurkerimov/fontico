@@ -202,6 +202,10 @@ function formatNumber(value: number) {
   return Number.isInteger(value) ? String(value) : value.toFixed(2)
 }
 
+function fileSafeText(value: string) {
+  return value.trim().replace(/[^a-z0-9]+/gi, '-').replace(/^-+|-+$/g, '').slice(0, 40) || 'text'
+}
+
 function commandBounds(commands: PathCommand[]) {
   const xs: number[] = []
   const ys: number[] = []
@@ -311,10 +315,16 @@ function textPath(loaded: LoadedFont | null, text: string): TextPath | null {
     .filter((commands) => commands.length)
     .map((commands) => {
       const d = pathDataFromCommands(commands, transform.scale, transform.tx, transform.ty)
+      const glyphBounds = commandBounds(commands)
 
       return {
         d,
-        bounds,
+        bounds: {
+          x1: glyphBounds.x1 * transform.scale + transform.tx,
+          y1: glyphBounds.y1 * transform.scale + transform.ty,
+          x2: glyphBounds.x2 * transform.scale + transform.tx,
+          y2: glyphBounds.y2 * transform.scale + transform.ty,
+        },
         missing: false,
         commandCount: commands.length,
         contourCount: commands.filter((command) => command.type === 'M').length,
@@ -330,6 +340,27 @@ function textPath(loaded: LoadedFont | null, text: string): TextPath | null {
     contourCount: allCommands.filter((command) => command.type === 'M').length,
     glyphs,
     text: chars.join(''),
+  }
+}
+
+function ghostGlyphFor(glyph: GlyphPath): GlyphPath {
+  const center = new paper.Point(
+    (glyph.bounds.x1 + glyph.bounds.x2) / 2,
+    (glyph.bounds.y1 + glyph.bounds.y2) / 2,
+  )
+  const d = circlePath(center, 1.5)
+
+  return {
+    d,
+    bounds: {
+      x1: center.x - 1.5,
+      y1: center.y - 1.5,
+      x2: center.x + 1.5,
+      y2: center.y + 1.5,
+    },
+    missing: false,
+    commandCount: 6,
+    contourCount: 1,
   }
 }
 
@@ -1206,11 +1237,20 @@ function buildCompoundGlyphInterpolator(
 }
 
 function buildTextInterpolator(from: TextPath, to: TextPath, morphMode: MorphMode, pointMapping: PointMappingMode): TextInterpolator {
-  const count = Math.min(from.glyphs.length, to.glyphs.length)
+  const count = Math.max(from.glyphs.length, to.glyphs.length)
   const interpolators = Array.from({ length: count }, (_, index) => {
+    const sourceGlyph = from.glyphs[index]
+    const targetGlyph = to.glyphs[index]
+    const fromGlyph = sourceGlyph ?? (targetGlyph ? ghostGlyphFor(targetGlyph) : null)
+    const toGlyph = targetGlyph ?? (sourceGlyph ? ghostGlyphFor(sourceGlyph) : null)
+
+    if (!fromGlyph || !toGlyph) {
+      throw new Error('No glyph available for interpolation')
+    }
+
     return buildCompoundGlyphInterpolator(
-      normalizeGlyph(from.glyphs[index].d, morphMode),
-      normalizeGlyph(to.glyphs[index].d, morphMode),
+      normalizeGlyph(fromGlyph.d, morphMode),
+      normalizeGlyph(toGlyph.d, morphMode),
       pointMapping,
     )
   })
@@ -1373,7 +1413,8 @@ function App() {
   const [selectedGoogleA, setSelectedGoogleA] = useState('inter')
   const [selectedGoogleB, setSelectedGoogleB] = useState('playfair-display')
   const [loadingSlots, setLoadingSlots] = useState<Record<FontSlot, boolean>>({ A: false, B: false })
-  const [text, setText] = useState('Fontico')
+  const [textA, setTextA] = useState('Fontico')
+  const [textB, setTextB] = useState('Fontico')
   const [amount, setAmount] = useState(50)
   const [textScale, setTextScale] = useState(100)
   const [showGhostA, setShowGhostA] = useState(true)
@@ -1386,8 +1427,8 @@ function App() {
   const previewScale = textScale / 100
   const previewTransform = `translate(${canvasSize / 2} ${canvasSize / 2}) scale(${previewScale}) translate(${-canvasSize / 2} ${-canvasSize / 2})`
   const scaleProgress = ((textScale - 50) / 110) * 100
-  const pathA = useMemo(() => textPath(fontA, text), [fontA, text])
-  const pathB = useMemo(() => textPath(fontB, text), [fontB, text])
+  const pathA = useMemo(() => textPath(fontA, textA), [fontA, textA])
+  const pathB = useMemo(() => textPath(fontB, textB), [fontB, textB])
   const normalizedContourCounts = useMemo(
     () => ({
       A: pathA?.contourCount ?? null,
@@ -1507,7 +1548,8 @@ function App() {
   }
 
   function reset() {
-    setText('Fontico')
+    setTextA('Fontico')
+    setTextB('Fontico')
     setAmount(50)
     setTextScale(100)
     setShowGhostA(true)
@@ -1526,7 +1568,7 @@ function App() {
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
     anchor.href = url
-    anchor.download = `fontico-${text.trim() || 'text'}-${amount}.svg`
+    anchor.download = `fontico-${fileSafeText(textA)}-to-${fileSafeText(textB)}-${amount}.svg`
     anchor.click()
     URL.revokeObjectURL(url)
   }
@@ -1575,15 +1617,28 @@ function App() {
         <section className="center-panel">
           <div className="input-row">
             <label className="glyph-field">
-              <span>Text Input</span>
+              <span>Font A Text</span>
               <div>
                 <input
-                  value={text}
+                  value={textA}
                   maxLength={80}
-                  onChange={(event) => setText(event.target.value)}
-                  aria-label="Text input"
+                  onChange={(event) => setTextA(event.target.value)}
+                  aria-label="Font A text input"
                 />
-                <small>{[...text].length} / 80</small>
+                <small>{[...textA].length} / 80</small>
+              </div>
+            </label>
+
+            <label className="glyph-field">
+              <span>Font B Text</span>
+              <div>
+                <input
+                  value={textB}
+                  maxLength={80}
+                  onChange={(event) => setTextB(event.target.value)}
+                  aria-label="Font B text input"
+                />
+                <small>{[...textB].length} / 80</small>
               </div>
             </label>
 
@@ -1592,10 +1647,13 @@ function App() {
               <div>
                 {samples.map((sample) => (
                   <button
-                    className={text === sample ? 'active' : ''}
+                    className={textA === sample && textB === sample ? 'active' : ''}
                     key={sample}
                     type="button"
-                    onClick={() => setText(sample)}
+                    onClick={() => {
+                      setTextA(sample)
+                      setTextB(sample)
+                    }}
                   >
                     {sample}
                   </button>
@@ -1605,7 +1663,7 @@ function App() {
           </div>
 
           <p className="hint">
-            Enter a word or short sentence. Matching is per drawable character, so both fonts receive the same text.
+            Enter matching or different text for each font. Drawable characters are paired by position; extra characters morph from or into a tiny ghost glyph.
           </p>
 
           <div className="morph-canvas">
@@ -1652,6 +1710,7 @@ function App() {
                   type="checkbox"
                   checked={showGhostA}
                   onChange={(event) => setShowGhostA(event.target.checked)}
+                  aria-label="Show Font A outline"
                 />
                 <span>Font A outline</span>
               </label>
@@ -1660,6 +1719,7 @@ function App() {
                   type="checkbox"
                   checked={showGhostB}
                   onChange={(event) => setShowGhostB(event.target.checked)}
+                  aria-label="Show Font B outline"
                 />
                 <span>Font B outline</span>
               </label>
