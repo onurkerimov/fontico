@@ -22,6 +22,7 @@ const { interpolate, splitPathString } = flubber
 
 type FontSlot = 'A' | 'B'
 type MorphMode = 'union' | 'raw'
+type PointMappingMode = 'flubber' | 'arc' | 'feature'
 
 type LoadedFont = {
   id: string
@@ -78,12 +79,39 @@ type ShapeMatch = {
 
 type CompoundGlyphInterpolator = {
   interpolate: (amount: number) => string
+  diagnostics: {
+    mapper: PointMappingMode
+    partCount: number
+    pointCount: number | null
+    anchorCount: number | null
+    averageCost: number | null
+  }
+}
+
+type SamplePoint = {
+  x: number
+  y: number
+}
+
+type SampledRing = {
+  points: SamplePoint[]
+  features: number[]
+}
+
+type RingAlignment = {
+  reversed: boolean
+  offset: number
+  cost: number
+  points: SamplePoint[]
+  fromPoints?: SamplePoint[]
+  anchors?: number
 }
 
 const samples = ['A', 'B', 'C', 'O', 'n', 'g']
 const supportedExtensions = new Set(['ttf', 'otf', 'woff'])
 const canvasSize = 1000
 const glyphBox = 760
+const customPointCount = 96
 const googleFonts: GoogleFontOption[] = [
   { id: 'inter', family: 'Inter', category: 'Sans', directory: 'inter', fileName: 'Inter[opsz,wght].ttf' },
   { id: 'roboto', family: 'Roboto', category: 'Sans', directory: 'roboto', fileName: 'Roboto[wdth,wght].ttf' },
@@ -426,22 +454,375 @@ function matchShapeParts(fromParts: ShapePart[], toParts: ShapePart[]) {
   return matches
 }
 
-function buildCompoundGlyphInterpolator(from: NormalizedGlyph, to: NormalizedGlyph): CompoundGlyphInterpolator {
+function pointDistanceSquared(a: SamplePoint, b: SamplePoint) {
+  const dx = a.x - b.x
+  const dy = a.y - b.y
+  return dx * dx + dy * dy
+}
+
+function paperItemFromPath(scope: paper.PaperScope, pathData: string): paper.PathItem {
+  const compound = new scope.CompoundPath(pathData)
+
+  if (compound.children.length === 1) {
+    return compound.children[0].clone({ insert: false }) as paper.PathItem
+  }
+
+  return compound
+}
+
+function featureScores(points: SamplePoint[]) {
+  return points.map((point, index) => {
+    const prev = points[(index - 1 + points.length) % points.length]
+    const next = points[(index + 1) % points.length]
+    const prevVector = { x: point.x - prev.x, y: point.y - prev.y }
+    const nextVector = { x: next.x - point.x, y: next.y - point.y }
+    const prevLength = Math.hypot(prevVector.x, prevVector.y) || 1
+    const nextLength = Math.hypot(nextVector.x, nextVector.y) || 1
+    const cosine = Math.max(
+      -1,
+      Math.min(1, (prevVector.x * nextVector.x + prevVector.y * nextVector.y) / (prevLength * nextLength)),
+    )
+    const corner = (1 - cosine) / 2
+    const windowSize = Math.max(2, Math.round(points.length * 0.04))
+    const neighbors = Array.from({ length: windowSize * 2 }, (_, offset) => {
+      return points[(index - windowSize + offset + points.length) % points.length]
+    })
+    const xs = neighbors.map((neighbor) => neighbor.x)
+    const ys = neighbors.map((neighbor) => neighbor.y)
+    const xRange = Math.max(...xs) - Math.min(...xs)
+    const yRange = Math.max(...ys) - Math.min(...ys)
+    const isXExtreme = point.x === Math.max(...xs) || point.x === Math.min(...xs)
+    const isYExtreme = point.y === Math.max(...ys) || point.y === Math.min(...ys)
+    const xExtreme = isXExtreme && xRange > 12 ? 0.8 : 0
+    const yExtreme = isYExtreme && yRange > 12 ? 0.8 : 0
+
+    return Math.min(2.4, corner + xExtreme + yExtreme)
+  })
+}
+
+function sampleRing(pathData: string, pointCount: number): SampledRing {
+  const scope = new paper.PaperScope()
+  scope.setup(new scope.Size(canvasSize, canvasSize))
+
+  try {
+    const item = paperItemFromPath(scope, pathData) as paper.PathItem & {
+      getPointAt: (offset: number) => paper.Point | null
+      length: number
+    }
+    const length = Math.max(item.length || 0, 1)
+    const points = Array.from({ length: pointCount }, (_, index) => {
+      const point = item.getPointAt((length * index) / pointCount) || item.bounds.center
+      return { x: point.x, y: point.y }
+    })
+
+    return { points, features: featureScores(points) }
+  } catch {
+    const center = new paper.Point(canvasSize / 2, canvasSize / 2)
+    const fallback = circlePath(center, 1.5)
+    return sampleRing(fallback, pointCount)
+  } finally {
+    scope.project.remove()
+  }
+}
+
+function alignRings(from: SampledRing, to: SampledRing): RingAlignment {
+  let best = {
+    reversed: false,
+    offset: 0,
+    cost: Number.POSITIVE_INFINITY,
+    points: to.points,
+  }
+
+  for (const reversed of [false, true]) {
+    const points = reversed ? [...to.points].reverse() : to.points
+
+    for (let offset = 0; offset < points.length; offset += 1) {
+      let cost = 0
+
+      for (let index = 0; index < from.points.length; index += 1) {
+        const targetIndex = (index + offset) % points.length
+        const distance = pointDistanceSquared(from.points[index], points[targetIndex])
+        cost += distance
+      }
+
+      if (cost < best.cost) {
+        best = {
+          reversed,
+          offset,
+          cost,
+          points: from.points.map((_, index) => points[(index + offset) % points.length]),
+        }
+      }
+    }
+  }
+
+  return best
+}
+
+function circularDistance(a: number, b: number, length: number) {
+  const direct = Math.abs(a - b)
+  return Math.min(direct, length - direct)
+}
+
+function nearestPointIndex(points: SamplePoint[], target: SamplePoint) {
+  let bestIndex = 0
+  let bestDistance = Number.POSITIVE_INFINITY
+
+  points.forEach((point, index) => {
+    const distance = pointDistanceSquared(point, target)
+    if (distance < bestDistance) {
+      bestDistance = distance
+      bestIndex = index
+    }
+  })
+
+  return bestIndex
+}
+
+function prominentAnchorIndices(ring: SampledRing) {
+  const points = ring.points
+  const extremaTargets = [
+    points.reduce((best, point) => (point.x < best.x ? point : best), points[0]),
+    points.reduce((best, point) => (point.x > best.x ? point : best), points[0]),
+    points.reduce((best, point) => (point.y < best.y ? point : best), points[0]),
+    points.reduce((best, point) => (point.y > best.y ? point : best), points[0]),
+  ]
+  const anchorSet = new Set(extremaTargets.map((target) => nearestPointIndex(points, target)))
+  const minimumGap = Math.max(4, Math.floor(points.length / 18))
+  const cornerCandidates = ring.features
+    .map((score, index) => ({ score, index }))
+    .filter(({ score }) => score >= 0.58)
+    .sort((a, b) => b.score - a.score)
+
+  for (const candidate of cornerCandidates) {
+    const farEnough = [...anchorSet].every((anchor) => {
+      return circularDistance(anchor, candidate.index, points.length) >= minimumGap
+    })
+
+    if (farEnough) {
+      anchorSet.add(candidate.index)
+    }
+
+    if (anchorSet.size >= 10) break
+  }
+
+  return [...anchorSet].sort((a, b) => a - b)
+}
+
+function anchorPairCost(
+  fromRing: SampledRing,
+  toRing: SampledRing,
+  fromAnchors: number[],
+  toAnchors: number[],
+  offset: number,
+) {
+  let cost = 0
+
+  for (let index = 0; index < fromAnchors.length; index += 1) {
+    const fromIndex = fromAnchors[index]
+    const toIndex = toAnchors[(index + offset) % toAnchors.length]
+    const distance = pointDistanceSquared(fromRing.points[fromIndex], toRing.points[toIndex])
+    const featureDelta = fromRing.features[fromIndex] - toRing.features[toIndex]
+    cost += distance + featureDelta * featureDelta * 12000
+  }
+
+  return cost
+}
+
+function bestAnchorPairs(fromRing: SampledRing, toRing: SampledRing) {
+  const fromAll = prominentAnchorIndices(fromRing)
+  const toAll = prominentAnchorIndices(toRing)
+  const count = Math.min(fromAll.length, toAll.length, 8)
+
+  if (count < 2) return null
+
+  const strongest = (ring: SampledRing, anchors: number[]) => {
+    return anchors
+      .map((index) => ({ index, score: ring.features[index] }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, count)
+      .map(({ index }) => index)
+      .sort((a, b) => a - b)
+  }
+
+  const fromAnchors = strongest(fromRing, fromAll)
+  let best = {
+    cost: Number.POSITIVE_INFINITY,
+    fromAnchors,
+    toAnchors: strongest(toRing, toAll),
+    toPoints: toRing.points,
+  }
+
+  for (const reversed of [false, true]) {
+    const targetRing = reversed
+      ? { points: [...toRing.points].reverse(), features: [...toRing.features].reverse() }
+      : toRing
+    const targetAnchors = strongest(targetRing, prominentAnchorIndices(targetRing))
+
+    for (let offset = 0; offset < targetAnchors.length; offset += 1) {
+      const cost = anchorPairCost(fromRing, targetRing, fromAnchors, targetAnchors, offset)
+      if (cost < best.cost) {
+        best = {
+          cost,
+          fromAnchors,
+          toAnchors: fromAnchors.map((_, index) => targetAnchors[(index + offset) % targetAnchors.length]),
+          toPoints: targetRing.points,
+        }
+      }
+    }
+  }
+
+  return best
+}
+
+function pointsBetween(points: SamplePoint[], start: number, end: number) {
+  const result: SamplePoint[] = []
+  let index = start
+
+  while (index !== end) {
+    result.push(points[index])
+    index = (index + 1) % points.length
+  }
+
+  return result
+}
+
+function resampleOpenPolyline(points: SamplePoint[], count: number) {
+  if (count <= 0) return []
+  if (points.length === 1) return Array.from({ length: count }, () => points[0])
+
+  const lengths = [0]
+  for (let index = 1; index < points.length; index += 1) {
+    lengths.push(lengths[index - 1] + Math.sqrt(pointDistanceSquared(points[index - 1], points[index])))
+  }
+
+  const total = lengths[lengths.length - 1] || 1
+
+  return Array.from({ length: count }, (_, sampleIndex) => {
+    const target = (total * sampleIndex) / Math.max(count - 1, 1)
+    let segment = 1
+    while (segment < lengths.length - 1 && lengths[segment] < target) segment += 1
+    const start = points[segment - 1]
+    const end = points[segment]
+    const segmentLength = Math.max(lengths[segment] - lengths[segment - 1], 1)
+    const t = (target - lengths[segment - 1]) / segmentLength
+
+    return {
+      x: start.x + (end.x - start.x) * t,
+      y: start.y + (end.y - start.y) * t,
+    }
+  })
+}
+
+function alignRingsByPointyAnchors(fromRing: SampledRing, toRing: SampledRing): RingAlignment {
+  const pairs = bestAnchorPairs(fromRing, toRing)
+  if (!pairs) return alignRings(fromRing, toRing)
+
+  const alignedFrom: SamplePoint[] = []
+  const alignedTo: SamplePoint[] = []
+
+  for (let index = 0; index < pairs.fromAnchors.length; index += 1) {
+    const nextIndex = (index + 1) % pairs.fromAnchors.length
+    const fromStart = pairs.fromAnchors[index]
+    const fromEnd = pairs.fromAnchors[nextIndex]
+    const toStart = pairs.toAnchors[index]
+    const toEnd = pairs.toAnchors[nextIndex]
+    const fromSpan = pointsBetween(fromRing.points, fromStart, fromEnd)
+    const toSpan = pointsBetween(pairs.toPoints, toStart, toEnd)
+    const segmentCount = Math.max(2, Math.round((fromSpan.length + toSpan.length) / 2))
+    const fromSegment = resampleOpenPolyline([...fromSpan, fromRing.points[fromEnd]], segmentCount)
+    const toSegment = resampleOpenPolyline([...toSpan, pairs.toPoints[toEnd]], segmentCount)
+
+    alignedFrom.push(...fromSegment.slice(0, -1))
+    alignedTo.push(...toSegment.slice(0, -1))
+  }
+
+  let cost = 0
+  for (let index = 0; index < alignedFrom.length; index += 1) {
+    cost += pointDistanceSquared(alignedFrom[index], alignedTo[index])
+  }
+
+  return {
+    reversed: false,
+    offset: 0,
+    cost,
+    fromPoints: alignedFrom,
+    points: alignedTo,
+    anchors: pairs.fromAnchors.length,
+  }
+}
+
+function ringToPath(points: SamplePoint[]) {
+  if (!points.length) return ''
+
+  return [
+    `M${formatNumber(points[0].x)} ${formatNumber(points[0].y)}`,
+    ...points.slice(1).map((point) => `L${formatNumber(point.x)} ${formatNumber(point.y)}`),
+    'Z',
+  ].join(' ')
+}
+
+function buildPointInterpolator(from: ShapePart, to: ShapePart, pointMapping: PointMappingMode) {
+  if (pointMapping === 'flubber') {
+    return {
+      cost: null,
+      interpolate: interpolate(from.d, to.d, { maxSegmentLength: 10 }),
+    }
+  }
+
+  const fromRing = sampleRing(from.d, customPointCount)
+  const toRing = sampleRing(to.d, customPointCount)
+  const aligned = pointMapping === 'feature'
+    ? alignRingsByPointyAnchors(fromRing, toRing)
+    : alignRings(fromRing, toRing)
+  const fromPoints = aligned.fromPoints ?? fromRing.points
+
+  return {
+    cost: aligned.cost / fromPoints.length,
+    anchors: aligned.anchors ?? null,
+    interpolate: (amount: number) => {
+      const points = fromPoints.map((point, index) => {
+        const target = aligned.points[index]
+        return {
+          x: point.x + (target.x - point.x) * amount,
+          y: point.y + (target.y - point.y) * amount,
+        }
+      })
+
+      return ringToPath(points)
+    },
+  }
+}
+
+function buildCompoundGlyphInterpolator(
+  from: NormalizedGlyph,
+  to: NormalizedGlyph,
+  pointMapping: PointMappingMode,
+): CompoundGlyphInterpolator {
   const outerMatches = matchShapeParts(from.outers, to.outers)
   const holeMatches = matchShapeParts(from.holes, to.holes)
-  const outerInterpolators = outerMatches.map((match) =>
-    interpolate(match.from.d, match.to.d, { maxSegmentLength: 10 }),
-  )
-  const holeInterpolators = holeMatches.map((match) =>
-    interpolate(match.from.d, match.to.d, { maxSegmentLength: 10 }),
-  )
+  const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping))
+  const holeInterpolators = holeMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping))
+  const costs = [...outerInterpolators, ...holeInterpolators]
+    .map((interpolator) => interpolator.cost)
+    .filter((cost): cost is number => typeof cost === 'number')
+  const anchors = [...outerInterpolators, ...holeInterpolators]
+    .map((interpolator) => interpolator.anchors)
+    .filter((count): count is number => typeof count === 'number')
 
   return {
     interpolate: (amount: number) => {
       const t = amount / 100
-      const outerPaths = outerInterpolators.map((interpolator) => interpolator(t))
-      const holePaths = holeInterpolators.map((interpolator) => interpolator(t))
+      const outerPaths = outerInterpolators.map((interpolator) => interpolator.interpolate(t))
+      const holePaths = holeInterpolators.map((interpolator) => interpolator.interpolate(t))
       return [...outerPaths, ...holePaths].join(' ')
+    },
+    diagnostics: {
+      mapper: pointMapping,
+      partCount: outerInterpolators.length + holeInterpolators.length,
+      pointCount: pointMapping === 'flubber' ? null : customPointCount,
+      anchorCount: anchors.length ? Math.round(anchors.reduce((sum, count) => sum + count, 0) / anchors.length) : null,
+      averageCost: costs.length ? costs.reduce((sum, cost) => sum + cost, 0) / costs.length : null,
     },
   }
 }
@@ -591,6 +972,7 @@ function App() {
   const [glyph, setGlyph] = useState('A')
   const [amount, setAmount] = useState(50)
   const [morphMode, setMorphMode] = useState<MorphMode>('union')
+  const [pointMapping, setPointMapping] = useState<PointMappingMode>('flubber')
   const [messages, setMessages] = useState<string[]>([])
   const didLoadDefaults = useRef(false)
 
@@ -615,11 +997,11 @@ function App() {
     if (!normalizedA || !normalizedB) return null
 
     try {
-      return buildCompoundGlyphInterpolator(normalizedA, normalizedB)
+      return buildCompoundGlyphInterpolator(normalizedA, normalizedB, pointMapping)
     } catch {
       return null
     }
-  }, [normalizedA, normalizedB])
+  }, [normalizedA, normalizedB, pointMapping])
 
   const morph = useMemo(() => {
     if (!morphInterpolator) return null
@@ -863,6 +1245,32 @@ function App() {
                 </button>
               </div>
             </div>
+            <div className="prep-row" aria-label="Point mapping">
+              <span>Point mapping</span>
+              <div>
+                <button
+                  className={pointMapping === 'flubber' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('flubber')}
+                >
+                  Flubber
+                </button>
+                <button
+                  className={pointMapping === 'arc' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('arc')}
+                >
+                  Arc-length
+                </button>
+                <button
+                  className={pointMapping === 'feature' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('feature')}
+                >
+                  Feature anchors
+                </button>
+              </div>
+            </div>
             <div className="slider-row">
               <span>0</span>
               <input
@@ -913,6 +1321,10 @@ function App() {
               {'  '} | B: {pathB?.contourCount ?? '-'} contours, {pathB?.commandCount ?? '-'} commands
               {'  '} | normalized: {normalizedContourCounts.A ?? '-'} / {normalizedContourCounts.B ?? '-'}
               {'  '} | holes: {normalizedA?.holeCount ?? '-'} / {normalizedB?.holeCount ?? '-'}
+              {'  '} | mapper: {morphInterpolator?.diagnostics.mapper ?? '-'}
+              {morphInterpolator?.diagnostics.pointCount ? `, ${morphInterpolator.diagnostics.pointCount} pts` : ''}
+              {morphInterpolator?.diagnostics.anchorCount ? `, ${morphInterpolator.diagnostics.anchorCount} anchors` : ''}
+              {morphInterpolator?.diagnostics.averageCost ? `, cost ${formatNumber(morphInterpolator.diagnostics.averageCost)}` : ''}
             </span>
           </div>
         </div>

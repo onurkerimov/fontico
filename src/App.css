@@ -476,7 +476,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 12px;
+  margin-bottom: 8px;
 }
 
 .prep-row > span {
@@ -493,16 +493,18 @@ button {
   border-radius: 6px;
   overflow: hidden;
   background: #ffffff;
+  max-width: 100%;
 }
 
 .prep-row button {
-  min-height: 32px;
+  min-height: 30px;
   border: 0;
   border-right: 1px solid #d6dae2;
   background: transparent;
   color: #3a414d;
-  padding: 0 12px;
+  padding: 0 10px;
   cursor: pointer;
+  white-space: nowrap;
 }
 
 .prep-row button:last-child {

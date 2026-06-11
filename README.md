@@ -13,6 +13,14 @@ Custom font uploads are still available for local TTF, OTF, and WOFF files.
 
 Holes are matched separately from outer shapes. When multiple holes exist, Fontico pairs them by center position and relative area. If one side has an extra hole, the unmatched hole morphs from or into a tiny ghost counter so it can appear or disappear smoothly.
 
+## Point Mapping
+
+- **Flubber**: baseline morphing through Flubber's built-in shape matching.
+- **Arc-length**: samples each matched contour into 96 evenly spaced points, then searches both directions and all cyclic start offsets for the lowest travel cost.
+- **Feature anchors**: detects prominent pointy/corner/extreme points on both contours, pairs those anchors first, then resamples the spans between anchors. This is intended to map typographic landmarks rather than just nearest/shortest-travel points.
+
+Flubber exposes useful settings like `maxSegmentLength`, plus helpers for splitting, combining, and separating shapes, but it does not expose a broad set of point-correspondence algorithms. Fontico keeps Flubber as the baseline because it usually behaves best, then adds custom point mappers for font-specific experimentation.
+
 ## Google Fonts Flow
 
 The app ships with a curated Google Fonts list and fetches parseable TTF files from the public `google/fonts` repository. This avoids requiring a Google Fonts Developer API key and avoids the WOFF2 parsing limitation of the CSS API.
