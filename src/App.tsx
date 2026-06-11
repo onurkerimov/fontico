@@ -22,7 +22,15 @@ const { interpolate, splitPathString } = flubber
 
 type FontSlot = 'A' | 'B'
 type MorphMode = 'union' | 'raw'
-type PointMappingMode = 'flubber' | 'arc' | 'feature'
+type PointMappingMode =
+  | 'flubber'
+  | 'arc'
+  | 'feature'
+  | 'curvature'
+  | 'extrema'
+  | 'procrustes'
+  | 'dtw'
+  | 'hybrid'
 
 type LoadedFont = {
   id: string
@@ -46,6 +54,11 @@ type GlyphPath = {
   contourCount: number
   missing: boolean
   bounds: { x1: number; y1: number; x2: number; y2: number }
+}
+
+type TextPath = GlyphPath & {
+  glyphs: GlyphPath[]
+  text: string
 }
 
 type PathCommand = {
@@ -107,7 +120,7 @@ type RingAlignment = {
   anchors?: number
 }
 
-const samples = ['A', 'B', 'C', 'O', 'n', 'g']
+const samples = ['A', 'g', 'Fontico', 'Morph', 'Hello world']
 const supportedExtensions = new Set(['ttf', 'otf', 'woff'])
 const canvasSize = 1000
 const glyphBox = 760
@@ -471,18 +484,9 @@ function paperItemFromPath(scope: paper.PaperScope, pathData: string): paper.Pat
 }
 
 function featureScores(points: SamplePoint[]) {
+  const curvature = curvatureScores(points)
+
   return points.map((point, index) => {
-    const prev = points[(index - 1 + points.length) % points.length]
-    const next = points[(index + 1) % points.length]
-    const prevVector = { x: point.x - prev.x, y: point.y - prev.y }
-    const nextVector = { x: next.x - point.x, y: next.y - point.y }
-    const prevLength = Math.hypot(prevVector.x, prevVector.y) || 1
-    const nextLength = Math.hypot(nextVector.x, nextVector.y) || 1
-    const cosine = Math.max(
-      -1,
-      Math.min(1, (prevVector.x * nextVector.x + prevVector.y * nextVector.y) / (prevLength * nextLength)),
-    )
-    const corner = (1 - cosine) / 2
     const windowSize = Math.max(2, Math.round(points.length * 0.04))
     const neighbors = Array.from({ length: windowSize * 2 }, (_, offset) => {
       return points[(index - windowSize + offset + points.length) % points.length]
@@ -496,7 +500,24 @@ function featureScores(points: SamplePoint[]) {
     const xExtreme = isXExtreme && xRange > 12 ? 0.8 : 0
     const yExtreme = isYExtreme && yRange > 12 ? 0.8 : 0
 
-    return Math.min(2.4, corner + xExtreme + yExtreme)
+    return Math.min(2.4, curvature[index] + xExtreme + yExtreme)
+  })
+}
+
+function curvatureScores(points: SamplePoint[]) {
+  return points.map((point, index) => {
+    const prev = points[(index - 1 + points.length) % points.length]
+    const next = points[(index + 1) % points.length]
+    const prevVector = { x: point.x - prev.x, y: point.y - prev.y }
+    const nextVector = { x: next.x - point.x, y: next.y - point.y }
+    const prevLength = Math.hypot(prevVector.x, prevVector.y) || 1
+    const nextLength = Math.hypot(nextVector.x, nextVector.y) || 1
+    const cosine = Math.max(
+      -1,
+      Math.min(1, (prevVector.x * nextVector.x + prevVector.y * nextVector.y) / (prevLength * nextLength)),
+    )
+
+    return (1 - cosine) / 2
   })
 }
 
@@ -718,20 +739,35 @@ function alignRingsByPointyAnchors(fromRing: SampledRing, toRing: SampledRing): 
   const pairs = bestAnchorPairs(fromRing, toRing)
   if (!pairs) return alignRings(fromRing, toRing)
 
+  return alignRingsByAnchorPairs(
+    fromRing,
+    pairs.toPoints,
+    pairs.fromAnchors.map((fromAnchor, index) => ({ from: fromAnchor, to: pairs.toAnchors[index] })),
+    pairs.cost,
+  )
+}
+
+function alignRingsByAnchorPairs(
+  fromRing: SampledRing,
+  toPoints: SamplePoint[],
+  pairs: Array<{ from: number; to: number }>,
+  anchorCost = 0,
+): RingAlignment {
+  const sortedPairs = [...pairs].sort((a, b) => a.from - b.from)
   const alignedFrom: SamplePoint[] = []
   const alignedTo: SamplePoint[] = []
 
-  for (let index = 0; index < pairs.fromAnchors.length; index += 1) {
-    const nextIndex = (index + 1) % pairs.fromAnchors.length
-    const fromStart = pairs.fromAnchors[index]
-    const fromEnd = pairs.fromAnchors[nextIndex]
-    const toStart = pairs.toAnchors[index]
-    const toEnd = pairs.toAnchors[nextIndex]
+  for (let index = 0; index < sortedPairs.length; index += 1) {
+    const nextIndex = (index + 1) % sortedPairs.length
+    const fromStart = sortedPairs[index].from
+    const fromEnd = sortedPairs[nextIndex].from
+    const toStart = sortedPairs[index].to
+    const toEnd = sortedPairs[nextIndex].to
     const fromSpan = pointsBetween(fromRing.points, fromStart, fromEnd)
-    const toSpan = pointsBetween(pairs.toPoints, toStart, toEnd)
+    const toSpan = pointsBetween(toPoints, toStart, toEnd)
     const segmentCount = Math.max(2, Math.round((fromSpan.length + toSpan.length) / 2))
     const fromSegment = resampleOpenPolyline([...fromSpan, fromRing.points[fromEnd]], segmentCount)
-    const toSegment = resampleOpenPolyline([...toSpan, pairs.toPoints[toEnd]], segmentCount)
+    const toSegment = resampleOpenPolyline([...toSpan, toPoints[toEnd]], segmentCount)
 
     alignedFrom.push(...fromSegment.slice(0, -1))
     alignedTo.push(...toSegment.slice(0, -1))
@@ -745,11 +781,291 @@ function alignRingsByPointyAnchors(fromRing: SampledRing, toRing: SampledRing): 
   return {
     reversed: false,
     offset: 0,
-    cost,
+    cost: cost + anchorCost,
     fromPoints: alignedFrom,
     points: alignedTo,
-    anchors: pairs.fromAnchors.length,
+    anchors: sortedPairs.length,
   }
+}
+
+function extremaAnchorPairs(fromRing: SampledRing, toRing: SampledRing) {
+  const extremaTargets = (points: SamplePoint[]) => ({
+    left: points.reduce((best, point) => (point.x < best.x ? point : best), points[0]),
+    right: points.reduce((best, point) => (point.x > best.x ? point : best), points[0]),
+    top: points.reduce((best, point) => (point.y < best.y ? point : best), points[0]),
+    bottom: points.reduce((best, point) => (point.y > best.y ? point : best), points[0]),
+  })
+  const fromTargets = extremaTargets(fromRing.points)
+  const toTargets = extremaTargets(toRing.points)
+
+  return (['left', 'right', 'top', 'bottom'] as const)
+    .map((key) => ({
+      from: nearestPointIndex(fromRing.points, fromTargets[key]),
+      to: nearestPointIndex(toRing.points, toTargets[key]),
+    }))
+    .filter((pair, index, pairs) => {
+      return pairs.findIndex((candidate) => candidate.from === pair.from && candidate.to === pair.to) === index
+    })
+}
+
+function alignRingsByExtrema(fromRing: SampledRing, toRing: SampledRing): RingAlignment {
+  const pairs = extremaAnchorPairs(fromRing, toRing)
+  if (pairs.length < 2) return alignRings(fromRing, toRing)
+  return alignRingsByAnchorPairs(fromRing, toRing.points, pairs)
+}
+
+function curvatureAnchorIndices(ring: SampledRing) {
+  const curvature = curvatureScores(ring.points)
+  const minimumGap = Math.max(4, Math.floor(ring.points.length / 16))
+  const anchors: number[] = []
+
+  curvature
+    .map((score, index) => ({ score, index }))
+    .filter(({ score }) => score >= 0.22)
+    .sort((a, b) => b.score - a.score)
+    .forEach((candidate) => {
+      const farEnough = anchors.every((anchor) => circularDistance(anchor, candidate.index, ring.points.length) >= minimumGap)
+      if (farEnough && anchors.length < 10) anchors.push(candidate.index)
+    })
+
+  return anchors.sort((a, b) => a - b)
+}
+
+function bestCurvaturePairs(fromRing: SampledRing, toRing: SampledRing) {
+  const fromAnchors = curvatureAnchorIndices(fromRing)
+  const toAnchors = curvatureAnchorIndices(toRing)
+  const count = Math.min(fromAnchors.length, toAnchors.length, 8)
+
+  if (count < 2) return null
+
+  const strongest = (ring: SampledRing, anchors: number[]) => {
+    const curvature = curvatureScores(ring.points)
+    return anchors
+      .map((index) => ({ index, score: curvature[index] }))
+      .sort((a, b) => b.score - a.score)
+      .slice(0, count)
+      .map(({ index }) => index)
+      .sort((a, b) => a - b)
+  }
+
+  const fromStrong = strongest(fromRing, fromAnchors)
+  let best = {
+    cost: Number.POSITIVE_INFINITY,
+    fromAnchors: fromStrong,
+    toAnchors: strongest(toRing, toAnchors),
+    toPoints: toRing.points,
+  }
+
+  for (const reversed of [false, true]) {
+    const targetRing = reversed
+      ? { points: [...toRing.points].reverse(), features: [...toRing.features].reverse() }
+      : toRing
+    const targetAnchors = strongest(targetRing, curvatureAnchorIndices(targetRing))
+
+    for (let offset = 0; offset < targetAnchors.length; offset += 1) {
+      const cost = anchorPairCost(fromRing, targetRing, fromStrong, targetAnchors, offset)
+      if (cost < best.cost) {
+        best = {
+          cost,
+          fromAnchors: fromStrong,
+          toAnchors: fromStrong.map((_, index) => targetAnchors[(index + offset) % targetAnchors.length]),
+          toPoints: targetRing.points,
+        }
+      }
+    }
+  }
+
+  return best
+}
+
+function alignRingsByCurvature(fromRing: SampledRing, toRing: SampledRing): RingAlignment {
+  const pairs = bestCurvaturePairs(fromRing, toRing)
+  if (!pairs) return alignRings(fromRing, toRing)
+  return alignRingsByAnchorPairs(
+    fromRing,
+    pairs.toPoints,
+    pairs.fromAnchors.map((fromAnchor, index) => ({ from: fromAnchor, to: pairs.toAnchors[index] })),
+    pairs.cost,
+  )
+}
+
+function normalizedPoints(points: SamplePoint[]) {
+  const center = points.reduce(
+    (sum, point) => ({ x: sum.x + point.x / points.length, y: sum.y + point.y / points.length }),
+    { x: 0, y: 0 },
+  )
+  const averageRadius = points.reduce((sum, point) => sum + Math.hypot(point.x - center.x, point.y - center.y), 0) / points.length || 1
+
+  return points.map((point) => ({
+    x: (point.x - center.x) / averageRadius,
+    y: (point.y - center.y) / averageRadius,
+  }))
+}
+
+function alignRingsByProcrustes(fromRing: SampledRing, toRing: SampledRing): RingAlignment {
+  const normalizedFrom = normalizedPoints(fromRing.points)
+  let best: RingAlignment = {
+    reversed: false,
+    offset: 0,
+    cost: Number.POSITIVE_INFINITY,
+    points: toRing.points,
+  }
+
+  for (const reversed of [false, true]) {
+    const targetPoints = reversed ? [...toRing.points].reverse() : toRing.points
+    const normalizedTarget = normalizedPoints(targetPoints)
+
+    for (let offset = 0; offset < targetPoints.length; offset += 1) {
+      let cost = 0
+      for (let index = 0; index < normalizedFrom.length; index += 1) {
+        cost += pointDistanceSquared(normalizedFrom[index], normalizedTarget[(index + offset) % normalizedTarget.length])
+      }
+
+      if (cost < best.cost) {
+        best = {
+          reversed,
+          offset,
+          cost,
+          points: fromRing.points.map((_, index) => targetPoints[(index + offset) % targetPoints.length]),
+        }
+      }
+    }
+  }
+
+  return best
+}
+
+function dtwAlign(fromPoints: SamplePoint[], toPoints: SamplePoint[], fromScores?: number[], toScores?: number[]) {
+  const rows = fromPoints.length
+  const cols = toPoints.length
+  const costs = Array.from({ length: rows }, () => Array<number>(cols).fill(Number.POSITIVE_INFINITY))
+  const previous = Array.from({ length: rows }, () => Array<[number, number] | null>(cols).fill(null))
+
+  for (let row = 0; row < rows; row += 1) {
+    for (let col = 0; col < cols; col += 1) {
+      const featureCost = fromScores && toScores ? Math.abs(fromScores[row] - toScores[col]) * 4500 : 0
+      const local = pointDistanceSquared(fromPoints[row], toPoints[col]) + featureCost
+      const candidates: Array<[number, number, number]> = [
+        [row - 1, col, row > 0 ? costs[row - 1][col] : Number.POSITIVE_INFINITY],
+        [row, col - 1, col > 0 ? costs[row][col - 1] : Number.POSITIVE_INFINITY],
+        [row - 1, col - 1, row > 0 && col > 0 ? costs[row - 1][col - 1] : Number.POSITIVE_INFINITY],
+      ]
+      const bestPrev = row === 0 && col === 0
+        ? null
+        : candidates.reduce((best, candidate) => (candidate[2] < best[2] ? candidate : best), candidates[0])
+
+      costs[row][col] = local + (bestPrev ? bestPrev[2] : 0)
+      previous[row][col] = bestPrev ? [bestPrev[0], bestPrev[1]] : null
+    }
+  }
+
+  const fromAligned: SamplePoint[] = []
+  const toAligned: SamplePoint[] = []
+  let row = rows - 1
+  let col = cols - 1
+
+  while (row >= 0 && col >= 0) {
+    fromAligned.push(fromPoints[row])
+    toAligned.push(toPoints[col])
+    const prev = previous[row][col]
+    if (!prev) break
+    row = prev[0]
+    col = prev[1]
+  }
+
+  return {
+    cost: costs[rows - 1][cols - 1],
+    fromPoints: fromAligned.reverse(),
+    points: toAligned.reverse(),
+  }
+}
+
+function alignRingsByDtw(fromRing: SampledRing, toRing: SampledRing, useFeatures = false): RingAlignment {
+  let best: RingAlignment = {
+    reversed: false,
+    offset: 0,
+    cost: Number.POSITIVE_INFINITY,
+    points: toRing.points,
+    fromPoints: fromRing.points,
+  }
+  const offsetStep = 4
+
+  for (const reversed of [false, true]) {
+    const targetPoints = reversed ? [...toRing.points].reverse() : toRing.points
+    const targetFeatures = reversed ? [...toRing.features].reverse() : toRing.features
+
+    for (let offset = 0; offset < targetPoints.length; offset += offsetStep) {
+      const rotatedPoints = targetPoints.map((_, index) => targetPoints[(index + offset) % targetPoints.length])
+      const rotatedFeatures = targetFeatures.map((_, index) => targetFeatures[(index + offset) % targetFeatures.length])
+      const alignment = dtwAlign(
+        fromRing.points,
+        rotatedPoints,
+        useFeatures ? fromRing.features : undefined,
+        useFeatures ? rotatedFeatures : undefined,
+      )
+
+      if (alignment.cost < best.cost) {
+        best = {
+          reversed,
+          offset,
+          cost: alignment.cost,
+          fromPoints: alignment.fromPoints,
+          points: alignment.points,
+        }
+      }
+    }
+  }
+
+  return best
+}
+
+function tangentScore(points: SamplePoint[], index: number) {
+  const prev = points[(index - 1 + points.length) % points.length]
+  const next = points[(index + 1) % points.length]
+  return Math.atan2(next.y - prev.y, next.x - prev.x)
+}
+
+function angleDistance(a: number, b: number) {
+  const diff = Math.abs(a - b) % (Math.PI * 2)
+  return Math.min(diff, Math.PI * 2 - diff)
+}
+
+function alignRingsByHybrid(fromRing: SampledRing, toRing: SampledRing): RingAlignment {
+  const normalizedFrom = normalizedPoints(fromRing.points)
+  let best: RingAlignment = {
+    reversed: false,
+    offset: 0,
+    cost: Number.POSITIVE_INFINITY,
+    points: toRing.points,
+  }
+
+  for (const reversed of [false, true]) {
+    const targetPoints = reversed ? [...toRing.points].reverse() : toRing.points
+    const targetFeatures = reversed ? [...toRing.features].reverse() : toRing.features
+    const normalizedTarget = normalizedPoints(targetPoints)
+
+    for (let offset = 0; offset < targetPoints.length; offset += 1) {
+      let cost = 0
+      for (let index = 0; index < fromRing.points.length; index += 1) {
+        const targetIndex = (index + offset) % targetPoints.length
+        const localDistance = pointDistanceSquared(normalizedFrom[index], normalizedTarget[targetIndex]) * 7000
+        const featureDelta = fromRing.features[index] - targetFeatures[targetIndex]
+        const tangentDelta = angleDistance(tangentScore(fromRing.points, index), tangentScore(targetPoints, targetIndex))
+        cost += localDistance + featureDelta * featureDelta * 8500 + tangentDelta * 350
+      }
+
+      if (cost < best.cost) {
+        best = {
+          reversed,
+          offset,
+          cost,
+          points: fromRing.points.map((_, index) => targetPoints[(index + offset) % targetPoints.length]),
+        }
+      }
+    }
+  }
+
+  return best
 }
 
 function ringToPath(points: SamplePoint[]) {
@@ -772,9 +1088,25 @@ function buildPointInterpolator(from: ShapePart, to: ShapePart, pointMapping: Po
 
   const fromRing = sampleRing(from.d, customPointCount)
   const toRing = sampleRing(to.d, customPointCount)
-  const aligned = pointMapping === 'feature'
-    ? alignRingsByPointyAnchors(fromRing, toRing)
-    : alignRings(fromRing, toRing)
+  const aligned = (() => {
+    switch (pointMapping) {
+      case 'feature':
+        return alignRingsByPointyAnchors(fromRing, toRing)
+      case 'curvature':
+        return alignRingsByCurvature(fromRing, toRing)
+      case 'extrema':
+        return alignRingsByExtrema(fromRing, toRing)
+      case 'procrustes':
+        return alignRingsByProcrustes(fromRing, toRing)
+      case 'dtw':
+        return alignRingsByDtw(fromRing, toRing)
+      case 'hybrid':
+        return alignRingsByHybrid(fromRing, toRing)
+      case 'arc':
+      default:
+        return alignRings(fromRing, toRing)
+    }
+  })()
   const fromPoints = aligned.fromPoints ?? fromRing.points
 
   return {
@@ -1268,6 +1600,41 @@ function App() {
                   onClick={() => setPointMapping('feature')}
                 >
                   Feature anchors
+                </button>
+                <button
+                  className={pointMapping === 'curvature' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('curvature')}
+                >
+                  Curvature peaks
+                </button>
+                <button
+                  className={pointMapping === 'extrema' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('extrema')}
+                >
+                  Extrema lock
+                </button>
+                <button
+                  className={pointMapping === 'procrustes' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('procrustes')}
+                >
+                  Procrustes
+                </button>
+                <button
+                  className={pointMapping === 'dtw' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('dtw')}
+                >
+                  Dynamic warp
+                </button>
+                <button
+                  className={pointMapping === 'hybrid' ? 'active' : ''}
+                  type="button"
+                  onClick={() => setPointMapping('hybrid')}
+                >
+                  Hybrid score
                 </button>
               </div>
             </div>

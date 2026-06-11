@@ -18,6 +18,11 @@ Holes are matched separately from outer shapes. When multiple holes exist, Fonti
 - **Flubber**: baseline morphing through Flubber's built-in shape matching.
 - **Arc-length**: samples each matched contour into 96 evenly spaced points, then searches both directions and all cyclic start offsets for the lowest travel cost.
 - **Feature anchors**: detects prominent pointy/corner/extreme points on both contours, pairs those anchors first, then resamples the spans between anchors. This is intended to map typographic landmarks rather than just nearest/shortest-travel points.
+- **Curvature peaks**: detects high-curvature points only, pairs those peaks, then resamples between them.
+- **Extrema lock**: locks left, right, top, and bottom extrema before resampling spans.
+- **Procrustes**: scores cyclic mappings after normalizing each contour by centroid and average radius, which reduces proportion/scale bias.
+- **Dynamic warp**: uses dynamic time warping along the contour so uneven point distributions can stretch/compress while preserving order.
+- **Hybrid score**: combines normalized distance, feature score, and tangent direction into one correspondence score.
 
 Flubber exposes useful settings like `maxSegmentLength`, plus helpers for splitting, combining, and separating shapes, but it does not expose a broad set of point-correspondence algorithms. Fontico keeps Flubber as the baseline because it usually behaves best, then adds custom point mappers for font-specific experimentation.
 
