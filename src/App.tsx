@@ -1542,8 +1542,6 @@ function FontPanel({
   path,
   googleFonts,
   categoryOptions,
-  catalogLoading,
-  catalogError,
   selectedGoogleId,
   googleSearch,
   googleCategory,
@@ -1559,8 +1557,6 @@ function FontPanel({
   path: GlyphPath | null
   googleFonts: GoogleFontOption[]
   categoryOptions: string[]
-  catalogLoading: boolean
-  catalogError: string | null
   selectedGoogleId: string
   googleSearch: string
   googleCategory: string
@@ -1615,17 +1611,6 @@ function FontPanel({
             onSelect={onGoogleSelect}
           />
         </div>
-        <p className="support-text primary">
-          {catalogLoading
-            ? 'Loading the full Google Fonts catalog...'
-            : catalogError
-              ? catalogError
-              : loading
-                ? 'Loading Google Font...'
-                : loaded?.source === 'google'
-                  ? `${loaded.fileName} - ${filteredFonts.length} shown / ${googleFonts.length} total`
-                  : `${filteredFonts.length} shown / ${googleFonts.length} Google Fonts`}
-        </p>
       </div>
 
       <div>
@@ -1687,16 +1672,13 @@ function App() {
   const [textB, setTextB] = useState('Fontico')
   const [amount, setAmount] = useState(50)
   const [textScale, setTextScale] = useState(100)
-  const [showGhostA, setShowGhostA] = useState(true)
-  const [showGhostB, setShowGhostB] = useState(true)
+  const [showOutlines, setShowOutlines] = useState(true)
   const [morphMode, setMorphMode] = useState<MorphMode>('union')
   const [pointMapping, setPointMapping] = useState<PointMappingMode>('flubber')
   const [messages, setMessages] = useState<string[]>([])
   const didLoadDefaults = useRef(false)
 
   const googleFonts = bundledGoogleFontOptions
-  const catalogLoading = false
-  const catalogError = null
   const previewScale = textScale / 100
   const previewTransform = `translate(${canvasSize / 2} ${canvasSize / 2}) scale(${previewScale}) translate(${-canvasSize / 2} ${-canvasSize / 2})`
   const scaleProgress = ((textScale - 50) / 110) * 100
@@ -1835,8 +1817,7 @@ function App() {
     setTextB('Fontico')
     setAmount(50)
     setTextScale(100)
-    setShowGhostA(true)
-    setShowGhostB(true)
+    setShowOutlines(true)
     setMessages([])
   }
 
@@ -1892,8 +1873,6 @@ function App() {
           path={pathA}
           googleFonts={googleFonts}
           categoryOptions={categoryOptions}
-          catalogLoading={catalogLoading}
-          catalogError={catalogError}
           selectedGoogleId={selectedGoogleA}
           googleSearch={googleSearchA}
           googleCategory={googleCategoryA}
@@ -1963,8 +1942,8 @@ function App() {
               <line className="guide" x1="0" x2={canvasSize} y1="655" y2="655" />
               <line className="guide center" x1="500" x2="500" y1="0" y2={canvasSize} />
               <g transform={previewTransform}>
-                {showGhostA && pathA ? <path className="ghost-a" d={pathA.d} /> : null}
-                {showGhostB && pathB ? <path className="ghost-b" d={pathB.d} /> : null}
+                {showOutlines && pathA ? <path className="ghost-a" d={pathA.d} /> : null}
+                {showOutlines && pathB ? <path className="ghost-b" d={pathB.d} /> : null}
                 {morph?.glyphs.map((glyph, index) => {
                   if (!glyph.fills.length) return null
 
@@ -2011,20 +1990,11 @@ function App() {
               <label className="toggle-control">
                 <input
                   type="checkbox"
-                  checked={showGhostA}
-                  onChange={(event) => setShowGhostA(event.target.checked)}
-                  aria-label="Show Font A outline"
+                  checked={showOutlines}
+                  onChange={(event) => setShowOutlines(event.target.checked)}
+                  aria-label="Show outlines"
                 />
-                <span>Font A outline</span>
-              </label>
-              <label className="toggle-control">
-                <input
-                  type="checkbox"
-                  checked={showGhostB}
-                  onChange={(event) => setShowGhostB(event.target.checked)}
-                  aria-label="Show Font B outline"
-                />
-                <span>Font B outline</span>
+                <span>Outlines</span>
               </label>
             </div>
             <div className="prep-row" aria-label="Morph preprocessing">
@@ -2134,8 +2104,6 @@ function App() {
           path={pathB}
           googleFonts={googleFonts}
           categoryOptions={categoryOptions}
-          catalogLoading={catalogLoading}
-          catalogError={catalogError}
           selectedGoogleId={selectedGoogleB}
           googleSearch={googleSearchB}
           googleCategory={googleCategoryB}

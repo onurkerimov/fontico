@@ -8,7 +8,7 @@ Custom font uploads are still available for local TTF, OTF, and WOFF files.
 
 Text morphing is handled per drawable character. Fontico lays out each side's text in its selected font, preserves spaces through font advances, normalizes each full text block into the preview canvas, and morphs corresponding character outlines by index. If one side has extra drawable characters, those characters morph from or into a tiny ghost glyph at the matching position.
 
-The preview also has display-only controls for text size and the two ghost outlines. Scaling is applied as an SVG transform after morph geometry is computed, so changing the preview size or hiding outlines does not rebuild font paths.
+The preview also has display-only controls for text size and the ghost outlines. Scaling is applied as an SVG transform after morph geometry is computed, so changing the preview size or hiding outlines does not rebuild font paths.
 
 ## Morph Modes
 
@@ -34,7 +34,7 @@ Flubber exposes useful settings like `maxSegmentLength`, plus helpers for splitt
 
 ## Google Fonts Flow
 
-The app ships with a bundled Google Fonts metadata catalog generated from `fonts.google.com/metadata/fonts`, currently covering 1,936 families. Each font panel includes search, category filtering, and grouped dropdown options for Sans Serif, Serif, Display, Handwriting, and Monospace families.
+The app ships with a bundled Google Fonts metadata catalog generated from `fonts.google.com/metadata/fonts`, currently covering 1,936 families. Each font panel includes a searchable combobox with grouped results, plus category filtering for Sans Serif, Serif, Display, Handwriting, and Monospace families.
 
 When a family is selected, Fontico resolves a parseable TTF file on demand from the public `google/fonts` repository. This avoids requiring a Google Fonts Developer API key and avoids the WOFF2 parsing limitation of the CSS API.
 
