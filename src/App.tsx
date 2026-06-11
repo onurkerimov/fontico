@@ -1375,11 +1375,17 @@ function App() {
   const [loadingSlots, setLoadingSlots] = useState<Record<FontSlot, boolean>>({ A: false, B: false })
   const [text, setText] = useState('Fontico')
   const [amount, setAmount] = useState(50)
+  const [textScale, setTextScale] = useState(100)
+  const [showGhostA, setShowGhostA] = useState(true)
+  const [showGhostB, setShowGhostB] = useState(true)
   const [morphMode, setMorphMode] = useState<MorphMode>('union')
   const [pointMapping, setPointMapping] = useState<PointMappingMode>('flubber')
   const [messages, setMessages] = useState<string[]>([])
   const didLoadDefaults = useRef(false)
 
+  const previewScale = textScale / 100
+  const previewTransform = `translate(${canvasSize / 2} ${canvasSize / 2}) scale(${previewScale}) translate(${-canvasSize / 2} ${-canvasSize / 2})`
+  const scaleProgress = ((textScale - 50) / 110) * 100
   const pathA = useMemo(() => textPath(fontA, text), [fontA, text])
   const pathB = useMemo(() => textPath(fontB, text), [fontB, text])
   const normalizedContourCounts = useMemo(
@@ -1503,6 +1509,9 @@ function App() {
   function reset() {
     setText('Fontico')
     setAmount(50)
+    setTextScale(100)
+    setShowGhostA(true)
+    setShowGhostB(true)
     setMessages([])
   }
 
@@ -1512,7 +1521,7 @@ function App() {
       return
     }
 
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${canvasSize} ${canvasSize}"><path d="${morph}" fill="#15171c" fill-rule="evenodd" clip-rule="evenodd"/></svg>`
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${canvasSize} ${canvasSize}"><g transform="${previewTransform}"><path d="${morph}" fill="#15171c" fill-rule="evenodd" clip-rule="evenodd"/></g></svg>`
     const blob = new Blob([svg], { type: 'image/svg+xml' })
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
@@ -1604,9 +1613,11 @@ function App() {
               <line className="guide" x1="0" x2={canvasSize} y1="335" y2="335" />
               <line className="guide" x1="0" x2={canvasSize} y1="655" y2="655" />
               <line className="guide center" x1="500" x2="500" y1="0" y2={canvasSize} />
-              {pathA ? <path className="ghost-a" d={pathA.d} /> : null}
-              {pathB ? <path className="ghost-b" d={pathB.d} /> : null}
-              {morph ? <path className="morph-path" d={morph} fillRule="evenodd" clipRule="evenodd" /> : null}
+              <g transform={previewTransform}>
+                {showGhostA && pathA ? <path className="ghost-a" d={pathA.d} /> : null}
+                {showGhostB && pathB ? <path className="ghost-b" d={pathB.d} /> : null}
+                {morph ? <path className="morph-path" d={morph} fillRule="evenodd" clipRule="evenodd" /> : null}
+              </g>
             </svg>
             {!morph ? (
               <div className="canvas-empty">
@@ -1621,6 +1632,37 @@ function App() {
             <div className="control-label">
               <span>Interpolation</span>
               <strong>{amount}%</strong>
+            </div>
+            <div className="view-row" aria-label="Preview view controls">
+              <label className="scale-control">
+                <span>Text size</span>
+                <input
+                  type="range"
+                  min="50"
+                  max="160"
+                  value={textScale}
+                  onChange={(event) => setTextScale(Number(event.target.value))}
+                  style={{ '--progress': `${scaleProgress}%` } as React.CSSProperties}
+                  aria-label="Preview text size"
+                />
+                <strong>{textScale}%</strong>
+              </label>
+              <label className="toggle-control">
+                <input
+                  type="checkbox"
+                  checked={showGhostA}
+                  onChange={(event) => setShowGhostA(event.target.checked)}
+                />
+                <span>Font A outline</span>
+              </label>
+              <label className="toggle-control">
+                <input
+                  type="checkbox"
+                  checked={showGhostB}
+                  onChange={(event) => setShowGhostB(event.target.checked)}
+                />
+                <span>Font B outline</span>
+              </label>
             </div>
             <div className="prep-row" aria-label="Morph preprocessing">
               <span>Preprocess</span>

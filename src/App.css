@@ -24,6 +24,9 @@
 .preview-tools,
 .notice,
 .control-label,
+.view-row,
+.scale-control,
+.toggle-control,
 .slider-row,
 .slider-caption {
   display: flex;
@@ -394,8 +397,8 @@ button {
 
 .morph-canvas {
   position: relative;
-  height: clamp(330px, 43vh, 490px);
-  min-height: 330px;
+  height: clamp(300px, 38vh, 450px);
+  min-height: 300px;
   border: 1px solid #d7dae0;
   border-radius: 6px;
   overflow: hidden;
@@ -474,6 +477,54 @@ button {
   font-weight: 700;
 }
 
+.view-row {
+  justify-content: space-between;
+  gap: 14px;
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border: 1px solid #dfe2e8;
+  border-radius: 6px;
+  background: #fbfbfa;
+  flex-wrap: wrap;
+}
+
+.scale-control {
+  flex: 1 1 260px;
+  gap: 10px;
+  min-width: 250px;
+  color: #2f3540;
+}
+
+.scale-control > span,
+.toggle-control span {
+  color: #676e7a;
+  font-size: 12px;
+  font-weight: 760;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.scale-control strong {
+  min-width: 44px;
+  color: #20242c;
+  font-size: 13px;
+  text-align: right;
+}
+
+.toggle-control {
+  gap: 8px;
+  min-height: 30px;
+  color: #343a45;
+  cursor: pointer;
+}
+
+.toggle-control input {
+  width: 16px;
+  height: 16px;
+  accent-color: #3d7df0;
+}
+
 .prep-row {
   display: flex;
   align-items: center;
@@ -527,7 +578,8 @@ button {
   font-size: 16px;
 }
 
-.slider-row input {
+.slider-row input,
+.scale-control input[type='range'] {
   --progress: 50%;
   width: 100%;
   height: 5px;
@@ -537,7 +589,8 @@ button {
   outline: 0;
 }
 
-.slider-row input::-webkit-slider-thumb {
+.slider-row input::-webkit-slider-thumb,
+.scale-control input[type='range']::-webkit-slider-thumb {
   width: 22px;
   height: 22px;
   appearance: none;
@@ -547,7 +600,8 @@ button {
   box-shadow: 0 1px 4px rgba(26, 32, 44, 0.16);
 }
 
-.slider-row input::-moz-range-thumb {
+.slider-row input::-moz-range-thumb,
+.scale-control input[type='range']::-moz-range-thumb {
   width: 22px;
   height: 22px;
   border: 2px solid #3d7df0;
@@ -666,7 +720,7 @@ button {
 
   .morph-canvas,
   .morph-canvas svg {
-    min-height: 330px;
+    min-height: 300px;
   }
 
   .slider-caption {
@@ -676,5 +730,10 @@ button {
   .prep-row {
     align-items: flex-start;
     flex-direction: column;
+  }
+
+  .scale-control {
+    flex-basis: 100%;
+    min-width: 0;
   }
 }
