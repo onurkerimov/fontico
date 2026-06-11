@@ -369,14 +369,17 @@ button {
 .sample-group > div {
   display: flex;
   gap: 8px;
+  flex-wrap: wrap;
 }
 
 .sample-group button {
-  width: 41px;
+  min-width: 41px;
   height: 41px;
+  width: auto;
   border-color: #d8dbe1;
   background: #fbfbfa;
   font-size: 16px;
+  padding: 0 12px;
 }
 
 .sample-group button.active {

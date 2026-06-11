@@ -101,6 +101,11 @@ type CompoundGlyphInterpolator = {
   }
 }
 
+type TextInterpolator = {
+  interpolate: (amount: number) => string
+  diagnostics: CompoundGlyphInterpolator['diagnostics']
+}
+
 type SamplePoint = {
   x: number
   y: number
@@ -235,13 +240,7 @@ function transformPoint(
   }
 }
 
-function buildPathData(commands: PathCommand[], bounds: GlyphPath['bounds']) {
-  const width = Math.max(bounds.x2 - bounds.x1, 1)
-  const height = Math.max(bounds.y2 - bounds.y1, 1)
-  const scale = Math.min(glyphBox / width, glyphBox / height)
-  const tx = (canvasSize - width * scale) / 2 - bounds.x1 * scale
-  const ty = (canvasSize - height * scale) / 2 - bounds.y1 * scale
-
+function pathDataFromCommands(commands: PathCommand[], scale: number, tx: number, ty: number) {
   return commands
     .map((command) => {
       if (command.type === 'M' || command.type === 'L') {
@@ -267,23 +266,70 @@ function buildPathData(commands: PathCommand[], bounds: GlyphPath['bounds']) {
     .join(' ')
 }
 
-function glyphPath(loaded: LoadedFont | null, glyph: string): GlyphPath | null {
-  if (!loaded || !glyph) return null
+function transformForBounds(bounds: GlyphPath['bounds']) {
+  const width = Math.max(bounds.x2 - bounds.x1, 1)
+  const height = Math.max(bounds.y2 - bounds.y1, 1)
+  const scale = Math.min(glyphBox / width, glyphBox / height)
 
-  const char = [...glyph][0]
-  const fontGlyph = loaded.font.charToGlyph(char)
-  const missing = fontGlyph.index === 0 && char !== '\u0000'
-  const path = loaded.font.getPath(char, 0, 0, loaded.font.unitsPerEm)
-  const commands = path.commands as PathCommand[]
-  const bounds = commandBounds(commands)
-  const d = buildPathData(commands, bounds)
+  return {
+    scale,
+    tx: (canvasSize - width * scale) / 2 - bounds.x1 * scale,
+    ty: (canvasSize - height * scale) / 2 - bounds.y1 * scale,
+  }
+}
+
+function textPath(loaded: LoadedFont | null, text: string): TextPath | null {
+  if (!loaded || !text.trim()) return null
+
+  const chars = [...text].slice(0, 80)
+  const glyphCommands: PathCommand[][] = []
+  const allCommands: PathCommand[] = []
+  let missing = false
+  let cursor = 0
+  let previousGlyph: opentype.Glyph | null = null
+
+  for (const char of chars) {
+    const glyph = loaded.font.charToGlyph(char)
+    if (glyph.index === 0 && char !== '\u0000' && char.trim()) missing = true
+    if (previousGlyph) cursor += loaded.font.getKerningValue(previousGlyph, glyph)
+
+    const commands = char.trim()
+      ? (glyph.getPath(cursor, 0, loaded.font.unitsPerEm).commands as PathCommand[])
+      : []
+
+    glyphCommands.push(commands)
+    allCommands.push(...commands)
+    cursor += glyph.advanceWidth || loaded.font.unitsPerEm * 0.35
+    previousGlyph = glyph
+  }
+
+  if (!allCommands.length) return null
+
+  const bounds = commandBounds(allCommands)
+  const transform = transformForBounds(bounds)
+  const glyphs = glyphCommands
+    .filter((commands) => commands.length)
+    .map((commands) => {
+      const d = pathDataFromCommands(commands, transform.scale, transform.tx, transform.ty)
+
+      return {
+        d,
+        bounds,
+        missing: false,
+        commandCount: commands.length,
+        contourCount: commands.filter((command) => command.type === 'M').length,
+      }
+    })
+  const d = glyphs.map((glyph) => glyph.d).join(' ')
 
   return {
     d,
     bounds,
     missing,
-    commandCount: commands.length,
-    contourCount: commands.filter((command) => command.type === 'M').length,
+    commandCount: allCommands.length,
+    contourCount: allCommands.filter((command) => command.type === 'M').length,
+    glyphs,
+    text: chars.join(''),
   }
 }
 
@@ -1159,6 +1205,32 @@ function buildCompoundGlyphInterpolator(
   }
 }
 
+function buildTextInterpolator(from: TextPath, to: TextPath, morphMode: MorphMode, pointMapping: PointMappingMode): TextInterpolator {
+  const count = Math.min(from.glyphs.length, to.glyphs.length)
+  const interpolators = Array.from({ length: count }, (_, index) => {
+    return buildCompoundGlyphInterpolator(
+      normalizeGlyph(from.glyphs[index].d, morphMode),
+      normalizeGlyph(to.glyphs[index].d, morphMode),
+      pointMapping,
+    )
+  })
+  const average = (values: Array<number | null>) => {
+    const numeric = values.filter((value): value is number => typeof value === 'number')
+    return numeric.length ? numeric.reduce((sum, value) => sum + value, 0) / numeric.length : null
+  }
+
+  return {
+    interpolate: (amount: number) => interpolators.map((interpolator) => interpolator.interpolate(amount)).join(' '),
+    diagnostics: {
+      mapper: pointMapping,
+      partCount: interpolators.reduce((sum, interpolator) => sum + interpolator.diagnostics.partCount, 0),
+      pointCount: pointMapping === 'flubber' ? null : customPointCount,
+      anchorCount: average(interpolators.map((interpolator) => interpolator.diagnostics.anchorCount)),
+      averageCost: average(interpolators.map((interpolator) => interpolator.diagnostics.averageCost)),
+    },
+  }
+}
+
 function UploadBox({
   label,
   loaded,
@@ -1301,39 +1373,31 @@ function App() {
   const [selectedGoogleA, setSelectedGoogleA] = useState('inter')
   const [selectedGoogleB, setSelectedGoogleB] = useState('playfair-display')
   const [loadingSlots, setLoadingSlots] = useState<Record<FontSlot, boolean>>({ A: false, B: false })
-  const [glyph, setGlyph] = useState('A')
+  const [text, setText] = useState('Fontico')
   const [amount, setAmount] = useState(50)
   const [morphMode, setMorphMode] = useState<MorphMode>('union')
   const [pointMapping, setPointMapping] = useState<PointMappingMode>('flubber')
   const [messages, setMessages] = useState<string[]>([])
   const didLoadDefaults = useRef(false)
 
-  const pathA = useMemo(() => glyphPath(fontA, glyph), [fontA, glyph])
-  const pathB = useMemo(() => glyphPath(fontB, glyph), [fontB, glyph])
-  const normalizedA = useMemo(() => {
-    if (!pathA) return null
-    return normalizeGlyph(pathA.d, morphMode)
-  }, [morphMode, pathA])
-  const normalizedB = useMemo(() => {
-    if (!pathB) return null
-    return normalizeGlyph(pathB.d, morphMode)
-  }, [morphMode, pathB])
+  const pathA = useMemo(() => textPath(fontA, text), [fontA, text])
+  const pathB = useMemo(() => textPath(fontB, text), [fontB, text])
   const normalizedContourCounts = useMemo(
     () => ({
-      A: normalizedA?.contourCount ?? null,
-      B: normalizedB?.contourCount ?? null,
+      A: pathA?.contourCount ?? null,
+      B: pathB?.contourCount ?? null,
     }),
-    [normalizedA, normalizedB],
+    [pathA, pathB],
   )
   const morphInterpolator = useMemo(() => {
-    if (!normalizedA || !normalizedB) return null
+    if (!pathA || !pathB) return null
 
     try {
-      return buildCompoundGlyphInterpolator(normalizedA, normalizedB, pointMapping)
+      return buildTextInterpolator(pathA, pathB, morphMode, pointMapping)
     } catch {
       return null
     }
-  }, [normalizedA, normalizedB, pointMapping])
+  }, [morphMode, pathA, pathB, pointMapping])
 
   const morph = useMemo(() => {
     if (!morphInterpolator) return null
@@ -1348,7 +1412,7 @@ function App() {
     }
 
     if (pathA?.missing || pathB?.missing) {
-      next.push('One selected font appears to be missing this glyph.')
+      next.push('One selected font appears to be missing a character in this text.')
     }
 
     if (pathA && pathB && pathA.contourCount !== pathB.contourCount) {
@@ -1437,7 +1501,7 @@ function App() {
   }
 
   function reset() {
-    setGlyph('A')
+    setText('Fontico')
     setAmount(50)
     setMessages([])
   }
@@ -1453,7 +1517,7 @@ function App() {
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
     anchor.href = url
-    anchor.download = `fontico-${glyph || 'glyph'}-${amount}.svg`
+    anchor.download = `fontico-${text.trim() || 'text'}-${amount}.svg`
     anchor.click()
     URL.revokeObjectURL(url)
   }
@@ -1502,15 +1566,15 @@ function App() {
         <section className="center-panel">
           <div className="input-row">
             <label className="glyph-field">
-              <span>Glyph Input</span>
+              <span>Text Input</span>
               <div>
                 <input
-                  value={glyph}
-                  maxLength={2}
-                  onChange={(event) => setGlyph([...event.target.value][0] || '')}
-                  aria-label="Glyph input"
+                  value={text}
+                  maxLength={80}
+                  onChange={(event) => setText(event.target.value)}
+                  aria-label="Text input"
                 />
-                <small>{glyph ? '1 / 1' : '0 / 1'}</small>
+                <small>{[...text].length} / 80</small>
               </div>
             </label>
 
@@ -1519,10 +1583,10 @@ function App() {
               <div>
                 {samples.map((sample) => (
                   <button
-                    className={glyph === sample ? 'active' : ''}
+                    className={text === sample ? 'active' : ''}
                     key={sample}
                     type="button"
-                    onClick={() => setGlyph(sample)}
+                    onClick={() => setText(sample)}
                   >
                     {sample}
                   </button>
@@ -1532,11 +1596,11 @@ function App() {
           </div>
 
           <p className="hint">
-            Enter a single character to preview. Letters, numbers, and common symbols work best.
+            Enter a word or short sentence. Matching is per drawable character, so both fonts receive the same text.
           </p>
 
           <div className="morph-canvas">
-            <svg viewBox={`0 0 ${canvasSize} ${canvasSize}`} role="img" aria-label="Interpolated glyph preview">
+            <svg viewBox={`0 0 ${canvasSize} ${canvasSize}`} role="img" aria-label="Interpolated text preview">
               <line className="guide" x1="0" x2={canvasSize} y1="335" y2="335" />
               <line className="guide" x1="0" x2={canvasSize} y1="655" y2="655" />
               <line className="guide center" x1="500" x2="500" y1="0" y2={canvasSize} />
@@ -1548,7 +1612,7 @@ function App() {
               <div className="canvas-empty">
                 <Upload size={28} />
                 <strong>Choose two Google Fonts to inspect the interpolation</strong>
-                <span>Custom uploads still support TTF, OTF, and WOFF.</span>
+                <span>Type a word or short sentence, or use a sample.</span>
               </div>
             ) : null}
           </div>
@@ -1686,8 +1750,9 @@ function App() {
             <span>
               A: {pathA?.contourCount ?? '-'} contours, {pathA?.commandCount ?? '-'} commands
               {'  '} | B: {pathB?.contourCount ?? '-'} contours, {pathB?.commandCount ?? '-'} commands
+              {'  '} | chars: {pathA?.glyphs.length ?? '-'} / {pathB?.glyphs.length ?? '-'}
               {'  '} | normalized: {normalizedContourCounts.A ?? '-'} / {normalizedContourCounts.B ?? '-'}
-              {'  '} | holes: {normalizedA?.holeCount ?? '-'} / {normalizedB?.holeCount ?? '-'}
+              {'  '} | parts: {morphInterpolator?.diagnostics.partCount ?? '-'}
               {'  '} | mapper: {morphInterpolator?.diagnostics.mapper ?? '-'}
               {morphInterpolator?.diagnostics.pointCount ? `, ${morphInterpolator.diagnostics.pointCount} pts` : ''}
               {morphInterpolator?.diagnostics.anchorCount ? `, ${morphInterpolator.diagnostics.anchorCount} anchors` : ''}
