@@ -335,39 +335,6 @@ button {
   color: #4b5565;
 }
 
-.meta-list {
-  margin: 0;
-  display: grid;
-}
-
-.meta-list div {
-  display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
-  gap: 10px;
-  min-height: 25px;
-  align-items: center;
-  border-bottom: 1px solid #e9eaed;
-}
-
-.meta-list dt,
-.meta-list dd {
-  min-width: 0;
-  font-size: 13px;
-}
-
-.meta-list dt {
-  color: #323640;
-  font-weight: 620;
-}
-
-.meta-list dd {
-  margin: 0;
-  color: #69707d;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .preview-block {
   margin-top: 2px;
 }
@@ -433,9 +400,14 @@ button {
 
 .input-row {
   display: grid;
-  grid-template-columns: minmax(170px, 1fr) minmax(170px, 1fr) minmax(170px, auto);
+  grid-template-columns: minmax(260px, 1fr) minmax(170px, auto);
   gap: 16px;
   align-items: start;
+}
+
+.text-input-stack {
+  display: grid;
+  gap: 12px;
 }
 
 .glyph-field span,
@@ -463,6 +435,11 @@ button {
   color: #1d2028;
   font-size: 26px;
   background: transparent;
+}
+
+.glyph-field input::placeholder {
+  color: #9aa2af;
+  opacity: 1;
 }
 
 .glyph-field small {

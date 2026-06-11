@@ -168,45 +168,6 @@ const bundledGoogleFontOptions: GoogleFontOption[] = bundledGoogleFonts.map((fon
   subsets: [...font.subsets],
 }))
 
-function getName(font: opentype.Font, key: string, fallback = 'Unknown') {
-  const names = font.names as unknown as Record<string, Record<string, string> | undefined>
-  return names[key]?.en || Object.values(names[key] || {})[0] || fallback
-}
-
-function getFontMeta(loaded: LoadedFont | null) {
-  if (!loaded) {
-    return [
-      ['Family', '-'],
-      ['Style', '-'],
-      ['Format', '-'],
-      ['Version', '-'],
-      ['Glyphs', '-'],
-      ['Units Per Em', '-'],
-      ['Ascender', '-'],
-      ['Descender', '-'],
-      ['x-Height', '-'],
-      ['Designer', '-'],
-    ]
-  }
-
-  const font = loaded.font
-  const tables = font.tables as Record<string, Record<string, unknown> | undefined>
-  const os2 = tables.os2
-
-  return [
-    ['Family', getName(font, 'fontFamily')],
-    ['Style', getName(font, 'fontSubfamily', 'Regular')],
-    ['Format', loaded.format.toUpperCase()],
-    ['Version', getName(font, 'version')],
-    ['Glyphs', String(font.glyphs.length)],
-    ['Units Per Em', String(font.unitsPerEm)],
-    ['Ascender', String(font.ascender)],
-    ['Descender', String(font.descender)],
-    ['x-Height', String(os2?.sxHeight ?? '-')],
-    ['Designer', getName(font, 'designer', '-')],
-  ]
-}
-
 function fileFormat(fileName: string) {
   return fileName.split('.').pop()?.toLowerCase() || ''
 }
@@ -1624,15 +1585,6 @@ function FontPanel({
         <p className="support-text">TTF, OTF, WOFF supported</p>
       </div>
 
-      <dl className="meta-list">
-        {getFontMeta(loaded).map(([term, value]) => (
-          <div key={term}>
-            <dt>{term}</dt>
-            <dd>{value}</dd>
-          </div>
-        ))}
-      </dl>
-
       <div className="preview-block">
         <div className="section-title">Original Glyph Preview</div>
         <div className="mini-preview">
@@ -1669,7 +1621,7 @@ function App() {
   const [googleCategoryB, setGoogleCategoryB] = useState('all')
   const [loadingSlots, setLoadingSlots] = useState<Record<FontSlot, boolean>>({ A: false, B: false })
   const [textA, setTextA] = useState('Fontico')
-  const [textB, setTextB] = useState('Fontico')
+  const [textB, setTextB] = useState('')
   const [amount, setAmount] = useState(50)
   const [textScale, setTextScale] = useState(100)
   const [showOutlines, setShowOutlines] = useState(true)
@@ -1682,6 +1634,7 @@ function App() {
   const previewScale = textScale / 100
   const previewTransform = `translate(${canvasSize / 2} ${canvasSize / 2}) scale(${previewScale}) translate(${-canvasSize / 2} ${-canvasSize / 2})`
   const scaleProgress = ((textScale - 50) / 110) * 100
+  const effectiveTextB = textB.trim() ? textB : textA
   const categoryOptions = useMemo(() => {
     const categories = [...new Set(googleFonts.map((font) => font.category))]
     return categories.sort((a, b) => {
@@ -1691,7 +1644,7 @@ function App() {
     })
   }, [googleFonts])
   const pathA = useMemo(() => textPath(fontA, textA), [fontA, textA])
-  const pathB = useMemo(() => textPath(fontB, textB), [fontB, textB])
+  const pathB = useMemo(() => textPath(fontB, effectiveTextB), [fontB, effectiveTextB])
   const normalizedContourCounts = useMemo(
     () => ({
       A: pathA?.contourCount ?? null,
@@ -1814,7 +1767,7 @@ function App() {
 
   function reset() {
     setTextA('Fontico')
-    setTextB('Fontico')
+    setTextB('')
     setAmount(50)
     setTextScale(100)
     setShowOutlines(true)
@@ -1832,7 +1785,7 @@ function App() {
     const url = URL.createObjectURL(blob)
     const anchor = document.createElement('a')
     anchor.href = url
-    anchor.download = `fontico-${fileSafeText(textA)}-to-${fileSafeText(textB)}-${amount}.svg`
+    anchor.download = `fontico-${fileSafeText(textA)}-to-${fileSafeText(effectiveTextB)}-${amount}.svg`
     anchor.click()
     URL.revokeObjectURL(url)
   }
@@ -1886,43 +1839,46 @@ function App() {
 
         <section className="center-panel">
           <div className="input-row">
-            <label className="glyph-field">
-              <span>Font A Text</span>
-              <div>
-                <input
-                  value={textA}
-                  maxLength={80}
-                  onChange={(event) => setTextA(event.target.value)}
-                  aria-label="Font A text input"
-                />
-                <small>{[...textA].length} / 80</small>
-              </div>
-            </label>
+            <div className="text-input-stack">
+              <label className="glyph-field">
+                <span>Text 1</span>
+                <div>
+                  <input
+                    value={textA}
+                    maxLength={80}
+                    onChange={(event) => setTextA(event.target.value)}
+                    aria-label="Text 1 input"
+                  />
+                  <small>{[...textA].length} / 80</small>
+                </div>
+              </label>
 
-            <label className="glyph-field">
-              <span>Font B Text</span>
-              <div>
-                <input
-                  value={textB}
-                  maxLength={80}
-                  onChange={(event) => setTextB(event.target.value)}
-                  aria-label="Font B text input"
-                />
-                <small>{[...textB].length} / 80</small>
-              </div>
-            </label>
+              <label className="glyph-field">
+                <span>Text 2 (optional)</span>
+                <div>
+                  <input
+                    value={textB}
+                    maxLength={80}
+                    placeholder={textA}
+                    onChange={(event) => setTextB(event.target.value)}
+                    aria-label="Text 2 optional input"
+                  />
+                  <small>{[...textB].length} / 80</small>
+                </div>
+              </label>
+            </div>
 
             <div className="sample-group">
               <span>Sample</span>
               <div>
                 {samples.map((sample) => (
                   <button
-                    className={textA === sample && textB === sample ? 'active' : ''}
+                    className={textA === sample && !textB ? 'active' : ''}
                     key={sample}
                     type="button"
                     onClick={() => {
                       setTextA(sample)
-                      setTextB(sample)
+                      setTextB('')
                     }}
                   >
                     {sample}
@@ -1933,7 +1889,7 @@ function App() {
           </div>
 
           <p className="hint">
-            Enter matching or different text for each font. Drawable characters are paired by position; extra characters morph from or into a tiny ghost glyph.
+            Text 2 falls back to Text 1 when empty. Drawable characters are paired by position; extra characters morph from or into a tiny ghost glyph.
           </p>
 
           <div className="morph-canvas">
