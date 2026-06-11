@@ -18,6 +18,7 @@
 - Add bundled open-license demo fonts if the initial screen should match the generated mock's loaded-font state without requiring user uploads.
 - Add a higher-quality contour matching pipeline for difficult glyph pairs with different holes or contour counts.
 - Consider lazy-loading the Paper.js normalization code if bundle size becomes important.
+- Slider scrubbing now precomputes Flubber interpolators when glyph geometry changes, then samples those interpolators during range movement.
 
 source visual truth path: `/Users/onurkerimov/.codex/generated_images/019eb3c1-ce85-7d33-9e00-a59374839a14/ig_076984b10804bd95016a29ee1884a08191936aabcec14775d0.png`
 
@@ -31,6 +32,6 @@ full-view comparison evidence: `/Users/onurkerimov/Documents/fontico/qa-comparis
 
 focused region comparison evidence: browser screenshot capture timed out after the Google Fonts morph was added. DOM verification recorded `status: Ready`, `selectedA: Inter - Sans`, `selectedB: Playfair Display - Serif`, `morphExists: true`, `bodyHeight: 1024`, `viewportHeight: 1024`, and no console warnings/errors. Glyph `g` was tested with Inter to Playfair Display: raw contours were `2 / 4`, Union contours normalized them to `2 / 2`, holes were `1 / 1`, the morph path had two subpaths, and `fill-rule="evenodd"` was present. Glyph `B` was tested as a multiple-hole case: normalized contours were `3 / 2`, holes were `2 / 1`, and the morph path contained three subpaths, confirming unmatched holes use a ghost counter.
 
-patches made since previous QA pass: scoped SVG sizing so Lucide empty-state icons no longer inherit preview-canvas dimensions; added Google Fonts selectors; preloaded default Google Fonts; added Union contours and Raw paths preprocessing modes; added separate outer/hole matching with ghost holes; tightened panel spacing and canvas sizing so the full desktop tool fits in 1440 x 1024.
+patches made since previous QA pass: scoped SVG sizing so Lucide empty-state icons no longer inherit preview-canvas dimensions; added Google Fonts selectors; preloaded default Google Fonts; added Union contours and Raw paths preprocessing modes; added separate outer/hole matching with ghost holes; precomputed compound glyph interpolators for slider performance; removed React StrictMode from the prototype runner to avoid doubled dev render work; tightened panel spacing and canvas sizing so the full desktop tool fits in 1440 x 1024.
 
 final result: passed
