@@ -321,11 +321,11 @@ button {
 }
 
 .center-panel {
-  padding: 24px 26px 28px;
+  padding: 18px 22px 20px;
   background: #ffffff;
   display: grid;
   grid-template-rows: auto auto auto auto;
-  gap: 14px;
+  gap: 10px;
 }
 
 .input-row {
@@ -397,8 +397,8 @@ button {
 
 .morph-canvas {
   position: relative;
-  height: clamp(300px, 38vh, 450px);
-  min-height: 300px;
+  height: clamp(250px, 32vh, 390px);
+  min-height: 250px;
   border: 1px solid #d7dae0;
   border-radius: 6px;
   overflow: hidden;
@@ -440,8 +440,6 @@ button {
 .morph-path {
   fill: #171a20;
   fill-opacity: 0.88;
-  stroke: #2f6fed;
-  stroke-width: 2;
 }
 
 .canvas-empty {
@@ -456,32 +454,32 @@ button {
 }
 
 .interpolation-control {
-  padding: 6px 16px 0;
+  padding: 0 12px;
 }
 
 .control-label {
   justify-content: space-between;
-  margin-bottom: 10px;
+  margin-bottom: 8px;
 }
 
 .control-label strong {
   min-width: 72px;
-  min-height: 46px;
+  min-height: 38px;
   display: grid;
   place-items: center;
   border: 1px solid #d3d7de;
   border-radius: 6px;
   background: #ffffff;
   color: #1d2028;
-  font-size: 22px;
+  font-size: 20px;
   font-weight: 700;
 }
 
 .view-row {
   justify-content: space-between;
   gap: 14px;
-  margin-bottom: 10px;
-  padding: 10px 12px;
+  margin-bottom: 7px;
+  padding: 7px 10px;
   border: 1px solid #dfe2e8;
   border-radius: 6px;
   background: #fbfbfa;
@@ -530,7 +528,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
-  margin-bottom: 8px;
+  margin-bottom: 6px;
 }
 
 .prep-row > span {
@@ -616,7 +614,7 @@ button {
 }
 
 .diagnostics {
-  min-height: 92px;
+  min-height: 84px;
   margin: 0 22px 22px;
   border: 1px solid #dde0e6;
   border-radius: 6px;
@@ -625,7 +623,7 @@ button {
   grid-template-columns: 1fr 1fr;
   gap: 24px;
   align-items: center;
-  padding: 18px 22px;
+  padding: 14px 20px;
 }
 
 .notice {
@@ -720,7 +718,7 @@ button {
 
   .morph-canvas,
   .morph-canvas svg {
-    min-height: 300px;
+    min-height: 250px;
   }
 
   .slider-caption {
