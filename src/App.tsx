@@ -47,8 +47,10 @@ type GoogleFontOption = {
   category: string
   directory?: string
   fileName?: string
+  license?: string
   popularity?: number
   subsets?: string[]
+  axes?: string[]
 }
 
 type GlyphPath = {
@@ -163,9 +165,14 @@ const fallbackGoogleFonts: GoogleFontOption[] = [
   { id: 'oswald', family: 'Oswald', category: 'Display', directory: 'oswald', fileName: 'Oswald[wght].ttf' },
   { id: 'space-mono', family: 'Space Mono', category: 'Monospace', directory: 'spacemono', fileName: 'SpaceMono-Regular.ttf' },
 ]
+const curatedGoogleFontMetadata = new Map(fallbackGoogleFonts.map((font) => [font.id, font]))
 const bundledGoogleFontOptions: GoogleFontOption[] = bundledGoogleFonts.map((font) => ({
   ...font,
+  directory: curatedGoogleFontMetadata.get(font.id)?.directory ?? font.directory,
+  fileName: curatedGoogleFontMetadata.get(font.id)?.fileName ?? font.fileName,
+  license: curatedGoogleFontMetadata.get(font.id)?.license,
   subsets: [...font.subsets],
+  axes: 'axes' in font ? [...font.axes] : undefined,
 }))
 
 function fileFormat(fileName: string) {
@@ -181,46 +188,37 @@ function googleCategoryRank(category: string) {
   return index === -1 ? googleFontCategoryOrder.length : index
 }
 
-function googleFontRawUrl(option: GoogleFontOption) {
+function googleFontRawUrl(option: GoogleFontOption, license = 'ofl') {
   if (!option.directory || !option.fileName) return null
-  return `https://raw.githubusercontent.com/google/fonts/main/ofl/${option.directory}/${encodeURIComponent(option.fileName)}`
+  return `https://raw.githubusercontent.com/google/fonts/main/${license}/${option.directory}/${encodeURIComponent(option.fileName)}`
 }
 
-type GitHubContentItem = {
-  name: string
-  download_url: string | null
-  type: string
+function fallbackGoogleFontFileName(option: GoogleFontOption) {
+  const stem = option.family.replace(/[^a-z0-9]+/gi, '')
+  const axes = option.axes?.filter((axis) => axis !== 'ital') ?? []
+
+  if (axes.length) return `${stem}[${axes.join(',')}].ttf`
+  return `${stem}-Regular.ttf`
 }
 
-function chooseGoogleFontFile(files: GitHubContentItem[]) {
-  const ttfFiles = files.filter((file) => file.type === 'file' && file.name.toLowerCase().endsWith('.ttf'))
-  const regularFiles = ttfFiles.filter((file) => !/italic/i.test(file.name))
-
-  return (
-    regularFiles.find((file) => file.name.includes('[')) ??
-    regularFiles.find((file) => /regular\.ttf$/i.test(file.name)) ??
-    regularFiles[0] ??
-    ttfFiles[0] ??
-    null
-  )
-}
-
-async function resolveGoogleFontFile(option: GoogleFontOption) {
-  const fallbackUrl = googleFontRawUrl(option)
-  if (fallbackUrl && option.fileName) {
-    return { url: fallbackUrl, fileName: option.fileName }
+async function fetchGoogleFontFile(option: GoogleFontOption) {
+  const resolved = {
+    ...option,
+    directory: option.directory ?? googleFontDirectory(option.family),
+    fileName: option.fileName ?? fallbackGoogleFontFileName(option),
   }
-
-  const directory = option.directory ?? googleFontDirectory(option.family)
-  const licenses = ['ofl', 'apache', 'ufl']
+  const licenses = option.license ? [option.license] : ['ofl', 'apache', 'ufl']
 
   for (const license of licenses) {
-    const response = await fetch(`https://api.github.com/repos/google/fonts/contents/${license}/${directory}`)
-    if (!response.ok) continue
-    const files = (await response.json()) as GitHubContentItem[]
-    const fontFile = chooseGoogleFontFile(files)
-    if (fontFile?.download_url) {
-      return { url: fontFile.download_url, fileName: fontFile.name }
+    const url = googleFontRawUrl(resolved, license)
+    if (!url) continue
+
+    try {
+      const response = await fetch(url)
+      if (!response.ok) continue
+      return { buffer: await response.arrayBuffer(), fileName: resolved.fileName }
+    } catch {
+      // Try the next known google/fonts license bucket.
     }
   }
 
@@ -408,11 +406,16 @@ function circlePath(center: paper.Point, radius: number) {
   ].join(' ')
 }
 
-function createPart(path: paper.PathItem): ShapePart {
+function createPart(path: paper.PathItem, clockwise = true): ShapePart {
   const pathWithArea = path as paper.PathItem & { area: number }
+  const oriented = path.clone({ insert: false }) as paper.PathItem & { clockwise?: boolean }
+
+  if (typeof oriented.clockwise === 'boolean') {
+    oriented.clockwise = clockwise
+  }
 
   return {
-    d: path.pathData,
+    d: oriented.pathData,
     area: Math.abs(pathWithArea.area),
     center: path.bounds.center.clone(),
   }
@@ -468,7 +471,7 @@ function normalizeGlyph(pathData: string, mode: MorphMode): NormalizedGlyph {
 
     if (!children.length) {
       const fallback = new scope.Path(pathData)
-      const fallbackPart = createPart(fallback)
+      const fallbackPart = createPart(fallback, true)
       return {
         d: fallbackPart.d,
         outers: [fallbackPart],
@@ -485,7 +488,7 @@ function normalizeGlyph(pathData: string, mode: MorphMode): NormalizedGlyph {
     if (!rawOuters.length) {
       return {
         d: pathData,
-        outers: [createPart(children[0])],
+        outers: [createPart(children[0], true)],
         holes: [],
         contourCount: children.length,
         holeCount: 0,
@@ -504,10 +507,10 @@ function normalizeGlyph(pathData: string, mode: MorphMode): NormalizedGlyph {
       outerItems = childrenFromItem(unioned)
     }
 
-    const outerParts = outerItems.map(createPart)
+    const outerParts = outerItems.map((outer) => createPart(outer, true))
     const holeParts = rawHoles
       .filter((hole) => outerItems.some((outer) => outer.contains(hole.bounds.center)))
-      .map(createPart)
+      .map((hole) => createPart(hole, false))
 
     return {
       d: [...outerParts, ...holeParts].map((part) => part.d).join(' '),
@@ -1192,7 +1195,23 @@ function morphFrameToSvg(frame: MorphFrame, transform: string) {
   return frame.glyphs
     .map((glyph, index) => {
       if (!glyph.fills.length) return ''
-      return `<path d="${[...glyph.fills, ...glyph.holes].join(' ')}" fill="#15171c" fill-rule="evenodd" clip-rule="evenodd" transform="${transform}" data-glyph-index="${index}"/>`
+      const fillPath = glyph.fills.join(' ')
+
+      if (!glyph.holes.length) {
+        return `<path d="${fillPath}" fill="#15171c" fill-rule="nonzero" clip-rule="nonzero" transform="${transform}" data-glyph-index="${index}"/>`
+      }
+
+      const maskId = `fontico-export-hole-mask-${index}`
+      const holePath = glyph.holes.join(' ')
+
+      return [
+        `<defs><mask id="${maskId}" maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" x="0" y="0" width="${canvasSize}" height="${canvasSize}">`,
+        `<rect x="0" y="0" width="${canvasSize}" height="${canvasSize}" fill="black"/>`,
+        `<path d="${fillPath}" fill="white" fill-rule="nonzero" clip-rule="nonzero" transform="${transform}"/>`,
+        `<path d="${holePath}" fill="black" fill-rule="nonzero" clip-rule="nonzero" transform="${transform}"/>`,
+        `</mask></defs>`,
+        `<path d="${fillPath}" fill="#15171c" fill-rule="nonzero" clip-rule="nonzero" transform="${transform}" mask="url(#${maskId})" data-glyph-index="${index}"/>`,
+      ].join('')
     })
     .join('')
 }
@@ -1628,7 +1647,6 @@ function App() {
   const [morphMode, setMorphMode] = useState<MorphMode>('union')
   const [pointMapping, setPointMapping] = useState<PointMappingMode>('flubber')
   const [messages, setMessages] = useState<string[]>([])
-  const didLoadDefaults = useRef(false)
 
   const googleFonts = bundledGoogleFontOptions
   const previewScale = textScale / 100
@@ -1695,11 +1713,10 @@ function App() {
   }, [fontA, fontB, messages, morphMode, pathA, pathB])
 
   useEffect(() => {
-    if (didLoadDefaults.current) return
-    didLoadDefaults.current = true
     void loadGoogleFont('A', selectedGoogleA)
     void loadGoogleFont('B', selectedGoogleB)
-  })
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
 
   async function parseLoadedFont(
     slot: FontSlot,
@@ -1731,11 +1748,8 @@ function App() {
     if (slot === 'B') setSelectedGoogleB(id)
 
     try {
-      const resolvedFont = await resolveGoogleFontFile(option)
-      const response = await fetch(resolvedFont.url)
-      if (!response.ok) throw new Error(`Request failed: ${response.status}`)
-      const buffer = await response.arrayBuffer()
-      await parseLoadedFont(slot, buffer, `${option.family} (${resolvedFont.fileName})`, 'ttf', 'google')
+      const resolvedFont = await fetchGoogleFontFile(option)
+      await parseLoadedFont(slot, resolvedFont.buffer, `${option.family} (${resolvedFont.fileName})`, 'ttf', 'google')
     } catch {
       setMessages([`Could not load ${option.family} from Google Fonts. Try another family or upload a font file.`])
     } finally {
@@ -1900,15 +1914,38 @@ function App() {
               <g transform={previewTransform}>
                 {showOutlines && pathA ? <path className="ghost-a" d={pathA.d} /> : null}
                 {showOutlines && pathB ? <path className="ghost-b" d={pathB.d} /> : null}
+                <defs>
+                  {morph?.glyphs.map((glyph, index) => {
+                    if (!glyph.fills.length || !glyph.holes.length) return null
+
+                    return (
+                      <mask
+                        id={`fontico-hole-mask-${index}`}
+                        key={`fontico-hole-mask-${index}`}
+                        maskUnits="userSpaceOnUse"
+                        maskContentUnits="userSpaceOnUse"
+                        x="0"
+                        y="0"
+                        width={canvasSize}
+                        height={canvasSize}
+                      >
+                        <rect x="0" y="0" width={canvasSize} height={canvasSize} fill="black" />
+                        <path d={glyph.fills.join(' ')} fill="white" fillRule="nonzero" clipRule="nonzero" />
+                        <path d={glyph.holes.join(' ')} fill="black" fillRule="nonzero" clipRule="nonzero" />
+                      </mask>
+                    )
+                  })}
+                </defs>
                 {morph?.glyphs.map((glyph, index) => {
                   if (!glyph.fills.length) return null
 
                   return (
                     <path
                       className="morph-path"
-                      d={[...glyph.fills, ...glyph.holes].join(' ')}
-                      fillRule="evenodd"
-                      clipRule="evenodd"
+                      d={glyph.fills.join(' ')}
+                      fillRule="nonzero"
+                      clipRule="nonzero"
+                      mask={glyph.holes.length ? `url(#fontico-hole-mask-${index})` : undefined}
                       key={`morph-fill-${index}`}
                     />
                   )
