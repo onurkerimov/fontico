@@ -193,6 +193,10 @@ function googleFontRawUrl(option: GoogleFontOption, license = 'ofl') {
   return `https://raw.githubusercontent.com/google/fonts/main/${license}/${option.directory}/${encodeURIComponent(option.fileName)}`
 }
 
+function googleFontPreviewUrl(font: GoogleFontOption) {
+  return `https://fonts.grida.co/svg/${font.directory ?? googleFontDirectory(font.family)}.svg`
+}
+
 function fallbackGoogleFontFileName(option: GoogleFontOption) {
   const stem = option.family.replace(/[^a-z0-9]+/gi, '')
   const axes = option.axes?.filter((axis) => axis !== 'ital') ?? []
@@ -1488,6 +1492,8 @@ function GoogleFontCombobox({
                 <div className="font-combobox-category">{category}</div>
                 {groupedFonts[category].map((font) => {
                   const optionIndex = fonts.findIndex((candidate) => candidate.id === font.id)
+                  const shouldLoadPreview = optionIndex === activeIndex || font.id === selectedId
+
                   return (
                     <button
                       aria-selected={font.id === selectedId}
@@ -1500,7 +1506,22 @@ function GoogleFontCombobox({
                       role="option"
                       type="button"
                     >
-                      <span>{font.family}</span>
+                      <span className="font-option-main">
+                        <span>{font.family}</span>
+                        {shouldLoadPreview ? (
+                          <img
+                            alt=""
+                            aria-hidden="true"
+                            className="font-option-preview"
+                            decoding="async"
+                            loading="lazy"
+                            src={googleFontPreviewUrl(font)}
+                            onError={(event) => {
+                              event.currentTarget.hidden = true
+                            }}
+                          />
+                        ) : null}
+                      </span>
                       <small>{font.category}</small>
                     </button>
                   )
