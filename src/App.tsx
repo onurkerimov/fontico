@@ -139,11 +139,30 @@ type RingAlignment = {
   anchors?: number
 }
 
+type FontComboboxRow =
+  | {
+      type: 'category'
+      key: string
+      category: string
+      height: number
+    }
+  | {
+      type: 'font'
+      key: string
+      font: GoogleFontOption
+      optionIndex: number
+      height: number
+    }
+
 const samples = ['A', 'g', 'Fontico', 'Morph', 'Hello world']
 const supportedExtensions = new Set(['ttf', 'otf', 'woff'])
 const canvasSize = 1000
 const glyphBox = 760
 const customPointCount = 96
+const fontComboboxCategoryHeight = 28
+const fontComboboxOptionHeight = 78
+const fontComboboxViewportHeight = 390
+const fontComboboxOverscan = 4
 const googleFontCategoryOrder = ['Sans Serif', 'Serif', 'Display', 'Handwriting', 'Monospace']
 const fallbackGoogleFonts: GoogleFontOption[] = [
   { id: 'inter', family: 'Inter', category: 'Sans Serif', directory: 'inter', fileName: 'Inter[opsz,wght].ttf' },
@@ -195,6 +214,17 @@ function googleFontRawUrl(option: GoogleFontOption, license = 'ofl') {
 
 function googleFontPreviewUrl(font: GoogleFontOption) {
   return `https://fonts.grida.co/svg/${font.directory ?? googleFontDirectory(font.family)}.svg`
+}
+
+function fontComboboxRowLayout(rows: FontComboboxRow[]) {
+  let totalHeight = 0
+  const rowOffsets = rows.map((row) => {
+    const offset = totalHeight
+    totalHeight += row.height
+    return offset
+  })
+
+  return { rowOffsets, totalHeight }
 }
 
 function fallbackGoogleFontFileName(option: GoogleFontOption) {
@@ -1403,26 +1433,81 @@ function GoogleFontCombobox({
 }) {
   const [isOpen, setIsOpen] = useState(false)
   const [activeIndex, setActiveIndex] = useState(0)
+  const [scrollTop, setScrollTop] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
+  const popoverRef = useRef<HTMLDivElement>(null)
   const selectedFont = bundledGoogleFontOptions.find((font) => font.id === selectedId) ?? fonts.find((font) => font.id === selectedId)
   const inputValue = isOpen || query ? query : selectedFont?.family ?? ''
-  const groupedFonts = fonts.reduce<Record<string, GoogleFontOption[]>>((groups, font) => {
-    groups[font.category] = groups[font.category] ?? []
-    groups[font.category].push(font)
-    return groups
-  }, {})
-  const groupedCategories = Object.keys(groupedFonts).sort((a, b) => {
-    const categoryDelta = googleCategoryRank(a) - googleCategoryRank(b)
-    if (categoryDelta) return categoryDelta
-    return a.localeCompare(b)
-  })
+  const { rowOffsets, rows, totalHeight } = useMemo(() => {
+    const groupedFonts = fonts.reduce<Record<string, Array<{ font: GoogleFontOption; optionIndex: number }>>>((groups, font, optionIndex) => {
+      groups[font.category] = groups[font.category] ?? []
+      groups[font.category].push({ font, optionIndex })
+      return groups
+    }, {})
+    const groupedCategories = Object.keys(groupedFonts).sort((a, b) => {
+      const categoryDelta = googleCategoryRank(a) - googleCategoryRank(b)
+      if (categoryDelta) return categoryDelta
+      return a.localeCompare(b)
+    })
+    const nextRows: FontComboboxRow[] = groupedCategories.flatMap((category) => [
+      {
+        type: 'category' as const,
+        key: `category-${category}`,
+        category,
+        height: fontComboboxCategoryHeight,
+      },
+      ...groupedFonts[category].map(({ font, optionIndex }) => ({
+        type: 'font' as const,
+        key: `font-${font.id}`,
+        font,
+        optionIndex,
+        height: fontComboboxOptionHeight,
+      })),
+    ])
+    const { rowOffsets: nextOffsets, totalHeight: nextTotalHeight } = fontComboboxRowLayout(nextRows)
+
+    return { rows: nextRows, rowOffsets: nextOffsets, totalHeight: nextTotalHeight }
+  }, [fonts])
+  const viewportHeight = Math.min(fontComboboxViewportHeight, totalHeight)
+  const firstVisibleRow = (() => {
+    const index = rowOffsets.findIndex((offset, rowIndex) => offset + rows[rowIndex].height >= scrollTop)
+    return Math.max(0, index === -1 ? rows.length - 1 : index - fontComboboxOverscan)
+  })()
+  const lastVisibleRow = (() => {
+    const bottom = scrollTop + viewportHeight
+    const index = rowOffsets.findIndex((offset) => offset > bottom)
+    return Math.min(rows.length, (index === -1 ? rows.length : index) + fontComboboxOverscan)
+  })()
+  const visibleRows = rows.slice(firstVisibleRow, lastVisibleRow)
   const activeFont = fonts[activeIndex]
+
+  useEffect(() => {
+    if (!isOpen) return
+
+    const activeRowIndex = rows.findIndex((row) => row.type === 'font' && row.optionIndex === activeIndex)
+    const popover = popoverRef.current
+    if (activeRowIndex === -1 || !popover) return
+
+    const rowTop = rowOffsets[activeRowIndex]
+    const rowBottom = rowTop + rows[activeRowIndex].height
+    const viewportBottom = popover.scrollTop + viewportHeight
+
+    if (rowTop < popover.scrollTop) {
+      popover.scrollTop = rowTop
+      setScrollTop(rowTop)
+    } else if (rowBottom > viewportBottom) {
+      const nextScrollTop = rowBottom - viewportHeight
+      popover.scrollTop = nextScrollTop
+      setScrollTop(nextScrollTop)
+    }
+  }, [activeIndex, isOpen, rowOffsets, rows, viewportHeight])
 
   function chooseFont(font: GoogleFontOption) {
     onSelect(font.id)
     onQueryChange('')
     setIsOpen(false)
     setActiveIndex(0)
+    setScrollTop(0)
     inputRef.current?.blur()
   }
 
@@ -1436,6 +1521,8 @@ function GoogleFontCombobox({
           onFocus={(event) => {
             setIsOpen(true)
             setActiveIndex(0)
+            setScrollTop(0)
+            if (popoverRef.current) popoverRef.current.scrollTop = 0
             event.currentTarget.select()
           }}
           onBlur={() => {
@@ -1443,12 +1530,15 @@ function GoogleFontCombobox({
               setIsOpen(false)
               onQueryChange('')
               setActiveIndex(0)
+              setScrollTop(0)
             }, 120)
           }}
           onChange={(event) => {
             onQueryChange(event.target.value)
             setIsOpen(true)
             setActiveIndex(0)
+            setScrollTop(0)
+            if (popoverRef.current) popoverRef.current.scrollTop = 0
           }}
           onKeyDown={(event) => {
             if (event.key === 'ArrowDown') {
@@ -1483,51 +1573,68 @@ function GoogleFontCombobox({
         />
       </div>
       {isOpen ? (
-        <div className="font-combobox-popover" id={`font-list-${label}`} role="listbox">
+        <div
+          className="font-combobox-popover"
+          id={`font-list-${label}`}
+          onScroll={(event) => setScrollTop(event.currentTarget.scrollTop)}
+          ref={popoverRef}
+          role="listbox"
+          style={{ height: viewportHeight || undefined }}
+        >
           {loading ? (
             <div className="font-combobox-empty">Loading font...</div>
           ) : fonts.length ? (
-            groupedCategories.map((category) => (
-              <div className="font-combobox-group" key={category}>
-                <div className="font-combobox-category">{category}</div>
-                {groupedFonts[category].map((font) => {
-                  const optionIndex = fonts.findIndex((candidate) => candidate.id === font.id)
-                  const shouldLoadPreview = optionIndex === activeIndex || font.id === selectedId
+            <div className="font-combobox-virtual-spacer" style={{ height: totalHeight }}>
+              <div className="font-combobox-virtual-window">
+                {visibleRows.map((row, visibleIndex) => {
+                  const rowIndex = firstVisibleRow + visibleIndex
+                  const top = rowOffsets[rowIndex]
+
+                  if (row.type === 'category') {
+                    return (
+                      <div
+                        className="font-combobox-category"
+                        key={row.key}
+                        style={{ height: row.height, transform: `translateY(${top}px)` }}
+                      >
+                        {row.category}
+                      </div>
+                    )
+                  }
 
                   return (
                     <button
-                      aria-selected={font.id === selectedId}
-                      className={optionIndex === activeIndex ? 'active' : ''}
-                      id={`font-${label}-${font.id}`}
-                      key={font.id}
-                      onMouseEnter={() => setActiveIndex(optionIndex)}
+                      aria-selected={row.font.id === selectedId}
+                      className={row.optionIndex === activeIndex ? 'active' : ''}
+                      id={`font-${label}-${row.font.id}`}
+                      key={row.key}
+                      onMouseEnter={() => setActiveIndex(row.optionIndex)}
                       onMouseDown={(event) => event.preventDefault()}
-                      onClick={() => chooseFont(font)}
+                      onClick={() => chooseFont(row.font)}
                       role="option"
+                      style={{ height: row.height, transform: `translateY(${top}px)` }}
                       type="button"
                     >
                       <span className="font-option-main">
-                        <span>{font.family}</span>
-                        {shouldLoadPreview ? (
-                          <img
-                            alt=""
-                            aria-hidden="true"
-                            className="font-option-preview"
-                            decoding="async"
-                            loading="lazy"
-                            src={googleFontPreviewUrl(font)}
-                            onError={(event) => {
-                              event.currentTarget.hidden = true
-                            }}
-                          />
-                        ) : null}
+                        <span>{row.font.family}</span>
+                        <img
+                          alt=""
+                          aria-hidden="true"
+                          className="font-option-preview"
+                          decoding="async"
+                          loading="lazy"
+                          src={googleFontPreviewUrl(row.font)}
+                          onError={(event) => {
+                            event.currentTarget.hidden = true
+                          }}
+                        />
                       </span>
-                      <small>{font.category}</small>
+                      <small>{row.font.category}</small>
                     </button>
                   )
                 })}
               </div>
-            ))
+            </div>
           ) : (
             <div className="font-combobox-empty">No matching fonts</div>
           )}

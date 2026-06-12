@@ -217,7 +217,7 @@ button {
   left: 0;
   width: 100%;
   min-width: 0;
-  max-height: 310px;
+  max-height: 390px;
   overflow: auto;
   border: 1px solid #c9d2e2;
   border-radius: 6px;
@@ -226,15 +226,28 @@ button {
   padding: 6px;
 }
 
-.font-combobox-group + .font-combobox-group {
-  margin-top: 6px;
+.font-combobox-virtual-spacer {
+  position: relative;
+  min-width: 0;
+}
+
+.font-combobox-virtual-window {
+  position: absolute;
+  inset: 0;
+}
+
+.font-combobox-virtual-window > * {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
 }
 
 .font-combobox-category {
-  position: sticky;
-  top: -6px;
   z-index: 1;
-  padding: 7px 8px 5px;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
   background: #ffffff;
   color: #557ad8;
   font-size: 11px;
@@ -245,10 +258,9 @@ button {
 
 .font-combobox-popover button {
   width: 100%;
-  min-height: 42px;
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  align-items: start;
+  align-items: center;
   gap: 8px;
   border: 0;
   border-radius: 5px;
@@ -273,7 +285,7 @@ button {
 .font-option-main {
   min-width: 0;
   display: grid;
-  gap: 5px;
+  gap: 6px;
 }
 
 .font-option-main > span {
@@ -285,8 +297,8 @@ button {
 
 .font-option-preview {
   display: block;
-  width: min(220px, 100%);
-  max-height: 34px;
+  width: min(230px, 100%);
+  height: 34px;
   object-fit: contain;
   object-position: left center;
 }
