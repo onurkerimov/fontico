@@ -8,7 +8,6 @@ import {
   ImageDown,
   Link,
   Palette,
-  RefreshCw,
   Share2,
   Shuffle,
   SlidersHorizontal,
@@ -117,10 +116,6 @@ function categoryRank(category) {
 
 function randomItem(items) {
   return items[Math.floor(Math.random() * items.length)]
-}
-
-function randomComposition() {
-  return Math.floor(Math.random() * 101)
 }
 
 function isRandomSafeFont(font) {
@@ -237,16 +232,24 @@ function createRandomPalette() {
   }
 }
 
-function randomizeAll(constraints) {
+function randomFontPair(constraints) {
   const fontA = randomItem(constrainedRandomFonts(constraints.A))
   const fontBOptions = constrainedRandomFonts(constraints.B).filter((font) => font.id !== fontA.id)
   const fontB = randomItem(fontBOptions.length ? fontBOptions : constrainedRandomFonts(constraints.B))
 
   return {
-    palette: createRandomPalette(),
     fontA: fontA.id,
-    fontB: fontB.id,
-    composition: randomComposition()
+    fontB: fontB.id
+  }
+}
+
+function randomizeAll(constraints) {
+  const pair = randomFontPair(constraints)
+
+  return {
+    palette: createRandomPalette(),
+    ...pair,
+    composition: defaultState.composition
   }
 }
 
@@ -477,7 +480,7 @@ function viewBoxForBounds(bounds) {
   ].map((value) => Number(value.toFixed(2))).join(' ')
 }
 
-function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, onRandomize, loading }) {
+function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, loading }) {
   const selectedFont = fontMap.get(value)
   const constrainedOptions = constrainedFonts(constraint)
   const options = selectedFont && !constrainedOptions.some((font) => font.id === selectedFont.id)
@@ -488,9 +491,6 @@ function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, on
     <section className="control-group">
       <div className="group-heading">
         <span>{label}</span>
-        <button className="icon-button" type="button" onClick={onRandomize} aria-label={`Randomize ${label}`}>
-          <Shuffle size={16} />
-        </button>
       </div>
       <label>
         <span>Category</span>
@@ -698,8 +698,8 @@ function App() {
 
     const timer = window.setTimeout(() => {
       try {
-        const pathA = textPath(loadedA.font, compositionText, { alignX: 'left', scale: specimenScales?.center })
-        const pathB = textPath(loadedB.font, compositionText, { alignX: 'left', scale: specimenScales?.center })
+        const pathA = textPath(loadedA.font, compositionText)
+        const pathB = textPath(loadedB.font, compositionText)
 
         if (!pathA || !pathB) {
           if (!cancelled) {
@@ -826,11 +826,15 @@ function App() {
     setConstraints((current) => ({ ...current, [slot]: nextConstraint }))
   }
 
-  function randomizeFont(slot) {
-    const options = constrainedRandomFonts(constraints[slot])
-    const next = randomItem(options)
-    if (slot === 'A') setFontA(next.id)
-    if (slot === 'B') setFontB(next.id)
+  function randomizeColors() {
+    setPalette(createRandomPalette())
+  }
+
+  function randomizeFonts() {
+    const next = randomFontPair(constraints)
+    setFontA(next.fontA)
+    setFontB(next.fontB)
+    commitComposition(defaultState.composition)
   }
 
   function randomizeEverything() {
@@ -898,10 +902,6 @@ function App() {
             <Sparkles size={20} />
             <span>Fontico Palette</span>
           </div>
-          <button className="stage-randomize" type="button" onClick={randomizeEverything}>
-            <Dices size={18} />
-            <span>Randomize all</span>
-          </button>
         </header>
 
         <div className="composition-card">
@@ -939,13 +939,17 @@ function App() {
         </div>
 
         <section className="quick-actions">
-          <button type="button" onClick={() => setPalette(createRandomPalette())}>
-            <Palette size={16} />
-            <span>Color</span>
+          <button type="button" onClick={randomizeEverything} aria-label="Randomize all">
+            <Dices size={16} />
+            <span>Randomize all</span>
           </button>
-          <button type="button" onClick={() => commitComposition(randomComposition())}>
-            <RefreshCw size={16} />
-            <span>Mix</span>
+          <button type="button" onClick={randomizeColors} aria-label="Randomize color">
+            <Palette size={16} />
+            <span>Randomize color</span>
+          </button>
+          <button type="button" onClick={randomizeFonts} aria-label="Randomize fonts">
+            <Shuffle size={16} />
+            <span>Randomize fonts</span>
           </button>
         </section>
 
@@ -1028,7 +1032,6 @@ function App() {
           loading={loading.A}
           onSelect={setFontA}
           onConstraint={updateConstraint}
-          onRandomize={() => randomizeFont('A')}
         />
 
         <FontSelect
@@ -1039,7 +1042,6 @@ function App() {
           loading={loading.B}
           onSelect={setFontB}
           onConstraint={updateConstraint}
-          onRandomize={() => randomizeFont('B')}
         />
 
         <section className="control-group">
