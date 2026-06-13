@@ -259,9 +259,7 @@ button {
 .font-combobox-popover button {
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
   border: 0;
   border-radius: 5px;
   background: transparent;
@@ -284,30 +282,15 @@ button {
 
 .font-option-main {
   min-width: 0;
-  display: grid;
-  gap: 6px;
-}
-
-.font-option-main > span {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  display: block;
 }
 
 .font-option-preview {
   display: block;
-  width: min(230px, 100%);
+  width: min(260px, 100%);
   height: 34px;
   object-fit: contain;
   object-position: left center;
-}
-
-.font-combobox-popover button small {
-  color: #737b88;
-  font-size: 12px;
-  font-weight: 500;
-  line-height: 1.3;
 }
 
 .font-combobox-empty {

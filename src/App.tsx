@@ -1616,7 +1616,6 @@ function GoogleFontCombobox({
                       type="button"
                     >
                       <span className="font-option-main">
-                        <span>{row.font.family}</span>
                         <img
                           alt=""
                           aria-hidden="true"
@@ -1629,7 +1628,6 @@ function GoogleFontCombobox({
                           }}
                         />
                       </span>
-                      <small>{row.font.category}</small>
                     </button>
                   )
                 })}
