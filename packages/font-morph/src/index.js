@@ -171,6 +171,9 @@ export function textPath(font, text, { fit = 'contain', alignX = 'center', box =
 
       return {
         d,
+        fillPath: '',
+        holePath: '',
+        hasHoles: false,
         bounds: {
           x1: glyphBounds.x1 * transform.scale + transform.tx,
           y1: glyphBounds.y1 * transform.scale + transform.ty,
@@ -182,6 +185,13 @@ export function textPath(font, text, { fit = 'contain', alignX = 'center', box =
         contourCount: commands.filter((command) => command.type === 'M').length
       }
     })
+
+  glyphs.forEach((glyph) => {
+    const normalized = normalizeGlyph(glyph.d, 'raw')
+    glyph.fillPath = normalized.outers.map((part) => part.d).join(' ')
+    glyph.holePath = normalized.holes.map((part) => part.d).join(' ')
+    glyph.hasHoles = Boolean(glyph.holePath)
+  })
 
   return {
     d: glyphs.map((glyph) => glyph.d).join(' '),
@@ -255,20 +265,23 @@ function classifyParts(paths) {
     index,
     path,
     absArea: Math.abs(path.area),
+    clockwise: path.clockwise,
     center: path.bounds.center.clone()
   }))
   const outers = []
   const holes = []
 
   for (const contour of contours) {
-    const containerDepth = contours.filter((other) => (
+    const containers = contours.filter((other) => (
       other.index !== contour.index &&
       other.absArea > contour.absArea &&
       other.path.contains(contour.center)
-    )).length
+    ))
+    const parent = containers.sort((a, b) => a.absArea - b.absArea)[0]
+    const hasOppositeWinding = parent && contour.clockwise !== parent.clockwise
 
-    if (containerDepth % 2 === 0) outers.push(contour.path)
-    else holes.push(contour.path)
+    if (hasOppositeWinding) holes.push(contour.path)
+    else outers.push(contour.path)
   }
 
   return { outers, holes }
@@ -1141,8 +1154,16 @@ export function morphFrameToSvg(frame, {
       return `<path d="${glyph.fillPath}" fill="${fill}" fill-rule="nonzero" clip-rule="nonzero"/>`
     }
 
-    const combined = `${glyph.fillPath} ${glyph.holePath}`
-    return `<path d="${combined}" fill="${fill}" fill-rule="evenodd" clip-rule="evenodd"/>`
+    const maskId = `fontico-export-hole-mask-${glyph.id}`
+
+    return [
+      `<defs><mask id="${maskId}" maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" x="0" y="0" width="${canvasSize}" height="${canvasSize}">`,
+      `<rect x="0" y="0" width="${canvasSize}" height="${canvasSize}" fill="black"/>`,
+      `<path d="${glyph.fillPath}" fill="white" fill-rule="nonzero" clip-rule="nonzero"/>`,
+      `<path d="${glyph.holePath}" fill="black" fill-rule="nonzero" clip-rule="nonzero"/>`,
+      `</mask></defs>`,
+      `<path d="${glyph.fillPath}" fill="${fill}" fill-rule="nonzero" clip-rule="nonzero" mask="url(#${maskId})"/>`
+    ].join('')
   }).join('')
 
   return [

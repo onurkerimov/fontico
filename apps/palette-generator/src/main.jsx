@@ -491,6 +491,61 @@ function viewBoxForBounds(bounds) {
   ].map((value) => Number(value.toFixed(2))).join(' ')
 }
 
+function drawableGlyphs(glyphs) {
+  return (glyphs ?? [])
+    .map((glyph, index) => ({
+      id: glyph.id ?? index,
+      fillPath: glyph.fillPath || glyph.d || '',
+      holePath: glyph.holePath || ''
+    }))
+    .filter((glyph) => glyph.fillPath)
+}
+
+function GlyphPaths({ glyphs, maskPrefix }) {
+  const drawable = drawableGlyphs(glyphs)
+
+  if (!drawable.length) return null
+
+  return (
+    <>
+      <defs>
+        {drawable.map((glyph) => {
+          if (!glyph.holePath) return null
+
+          const maskId = `${maskPrefix}-hole-mask-${glyph.id}`
+
+          return (
+            <mask
+              id={maskId}
+              key={maskId}
+              maskUnits="userSpaceOnUse"
+              maskContentUnits="userSpaceOnUse"
+              x="0"
+              y="0"
+              width={canvasSize}
+              height={canvasSize}
+            >
+              <rect x="0" y="0" width={canvasSize} height={canvasSize} fill="black" />
+              <path d={glyph.fillPath} fill="white" fillRule="nonzero" clipRule="nonzero" />
+              <path d={glyph.holePath} fill="black" fillRule="nonzero" clipRule="nonzero" />
+            </mask>
+          )
+        })}
+      </defs>
+      {drawable.map((glyph) => (
+        <path
+          key={`${maskPrefix}-fill-${glyph.id}`}
+          d={glyph.fillPath}
+          fill="currentColor"
+          fillRule="nonzero"
+          clipRule="nonzero"
+          mask={glyph.holePath ? `url(#${maskPrefix}-hole-mask-${glyph.id})` : undefined}
+        />
+      ))}
+    </>
+  )
+}
+
 function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, loading }) {
   const selectedFont = fontMap.get(value)
   const constrainedOptions = constrainedFonts(constraint)
@@ -937,23 +992,17 @@ function App() {
 
         <div className="composition-card">
           <svg className="original-preview original-preview-top" viewBox={originalViewBoxA} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontA.family} original`}>
-            {originalPathA ? <path d={originalPathA.d} fill="currentColor" fillRule="evenodd" clipRule="evenodd" /> : null}
+            <GlyphPaths glyphs={originalPathA?.glyphs} maskPrefix="fontico-original-a" />
           </svg>
           <svg className="morph-preview" viewBox={morphViewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${jointFontName} interpolated`}>
             {endpointCenterPath ? (
-              <path d={endpointCenterPath.d} fill="currentColor" fillRule="evenodd" clipRule="evenodd" />
-            ) : morphPaths.map((glyph) => (
-              <path
-                key={glyph.id}
-                d={glyph.hasHoles ? `${glyph.fillPath} ${glyph.holePath}` : glyph.fillPath}
-                fill="currentColor"
-                fillRule={glyph.hasHoles ? 'evenodd' : 'nonzero'}
-                clipRule={glyph.hasHoles ? 'evenodd' : 'nonzero'}
-              />
-            ))}
+              <GlyphPaths glyphs={endpointCenterPath.glyphs} maskPrefix="fontico-center-endpoint" />
+            ) : (
+              <GlyphPaths glyphs={morphPaths} maskPrefix="fontico-morph" />
+            )}
           </svg>
           <svg className="original-preview original-preview-bottom" viewBox={originalViewBoxB} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontB.family} original`}>
-            {originalPathB ? <path d={originalPathB.d} fill="currentColor" fillRule="evenodd" clipRule="evenodd" /> : null}
+            <GlyphPaths glyphs={originalPathB?.glyphs} maskPrefix="fontico-original-b" />
           </svg>
           {!hasMorph ? <div className="stage-status">{statusMessage}</div> : null}
         </div>
