@@ -82,19 +82,22 @@ function pathDataFromCommands(commands, scale, tx, ty) {
     .join(' ')
 }
 
-function transformForBounds(bounds) {
+export const leftAlignInset = canvasSize * 0.005
+
+function transformForBounds(bounds, fit = 'contain', alignX = 'center', box = glyphBox, explicitScale = null) {
   const width = Math.max(bounds.x2 - bounds.x1, 1)
   const height = Math.max(bounds.y2 - bounds.y1, 1)
-  const scale = Math.min(glyphBox / width, glyphBox / height)
+  const scale = explicitScale ?? (fit === 'height' ? box / height : Math.min(box / width, box / height))
+  const scaledWidth = width * scale
 
   return {
     scale,
-    tx: (canvasSize - width * scale) / 2 - bounds.x1 * scale,
+    tx: (alignX === 'left' ? leftAlignInset : (canvasSize - scaledWidth) / 2) - bounds.x1 * scale,
     ty: (canvasSize - height * scale) / 2 - bounds.y1 * scale
   }
 }
 
-export function textPath(font, text) {
+function collectTextCommands(font, text) {
   if (!font || !text.trim()) return null
 
   const lines = text.split('\n').slice(0, 3)
@@ -127,8 +130,35 @@ export function textPath(font, text) {
 
   if (!allCommands.length) return null
 
-  const bounds = commandBounds(allCommands)
-  const transform = transformForBounds(bounds)
+  return {
+    glyphCommands,
+    allCommands,
+    bounds: commandBounds(allCommands),
+    missing
+  }
+}
+
+export function textMetrics(font, text) {
+  const collected = collectTextCommands(font, text)
+  if (!collected) return null
+
+  const bounds = collected.bounds
+  return {
+    bounds,
+    width: Math.max(bounds.x2 - bounds.x1, 1),
+    height: Math.max(bounds.y2 - bounds.y1, 1),
+    missing: collected.missing,
+    commandCount: collected.allCommands.length,
+    contourCount: collected.allCommands.filter((command) => command.type === 'M').length
+  }
+}
+
+export function textPath(font, text, { fit = 'contain', alignX = 'center', box = glyphBox, scale = null } = {}) {
+  const collected = collectTextCommands(font, text)
+  if (!collected) return null
+
+  const { glyphCommands, allCommands, bounds, missing } = collected
+  const transform = transformForBounds(bounds, fit, alignX, box, scale)
   const glyphs = glyphCommands
     .filter((commands) => commands.length)
     .map((commands) => {

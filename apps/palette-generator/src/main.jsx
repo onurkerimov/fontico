@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react'
+import React, { Component, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Check,
@@ -18,11 +18,14 @@ import {
 import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
 import {
   buildTextInterpolator,
+  canvasSize,
+  leftAlignInset,
   morphFrameHasPaths,
   morphFramePaths,
   morphFrameToSvg,
   parseFont,
   pointMappingOptions,
+  textMetrics,
   textPath
 } from '@kerimov/font-morph'
 import { bundledGoogleFonts } from '../../../src/google-fonts-catalog'
@@ -42,6 +45,7 @@ const morphModeOptions = [
   { value: 'union', label: 'Union contours' },
   { value: 'raw', label: 'Raw contours' }
 ]
+const specimenBox = 880
 const defaultState = {
   palette: createPalette({ minContrast: 6, preferDarkBackground: false }),
   fontA: 'inter',
@@ -74,6 +78,38 @@ const fonts = [...fontMap.values()].sort((a, b) => {
   return (a.popularity ?? 9999) - (b.popularity ?? 9999)
 })
 
+class AppErrorBoundary extends Component {
+  constructor(props) {
+    super(props)
+    this.state = { error: null }
+  }
+
+  static getDerivedStateFromError(error) {
+    return { error }
+  }
+
+  render() {
+    if (this.state.error) {
+      return (
+        <main className="app error-app">
+          <section className="composition-stage">
+            <div className="error-panel">
+              <Sparkles size={22} />
+              <h1>Interpolation reset needed</h1>
+              <p>The current font pair produced an invalid render state.</p>
+              <button type="button" onClick={() => window.location.assign(window.location.pathname)}>
+                Reset Generator
+              </button>
+            </div>
+          </section>
+        </main>
+      )
+    }
+
+    return this.props.children
+  }
+}
+
 function categoryRank(category) {
   const index = categoryOrder.indexOf(category)
   return index === -1 ? categoryOrder.length : index
@@ -85,6 +121,10 @@ function randomItem(items) {
 
 function randomComposition() {
   return Math.floor(Math.random() * 101)
+}
+
+function isRandomSafeFont(font) {
+  return Boolean(font.directory && font.fileName && font.subsets?.includes('latin'))
 }
 
 function googleFontDirectory(family) {
@@ -181,17 +221,26 @@ function constrainedFonts(constraint) {
   return filtered.length ? filtered : fonts
 }
 
+function constrainedRandomFonts(constraint) {
+  const filtered = constrainedFonts(constraint).filter(isRandomSafeFont)
+  return filtered.length ? filtered : fallbackFonts
+}
+
 function createRandomPalette() {
-  return createPalette({
-    minContrast: 5.5,
-    preferDarkBackground: Math.random() > 0.45
-  })
+  try {
+    return createPalette({
+      minContrast: 5.5,
+      preferDarkBackground: Math.random() > 0.45
+    })
+  } catch {
+    return defaultState.palette
+  }
 }
 
 function randomizeAll(constraints) {
-  const fontA = randomItem(constrainedFonts(constraints.A))
-  const fontBOptions = constrainedFonts(constraints.B).filter((font) => font.id !== fontA.id)
-  const fontB = randomItem(fontBOptions.length ? fontBOptions : constrainedFonts(constraints.B))
+  const fontA = randomItem(constrainedRandomFonts(constraints.A))
+  const fontBOptions = constrainedRandomFonts(constraints.B).filter((font) => font.id !== fontA.id)
+  const fontB = randomItem(fontBOptions.length ? fontBOptions : constrainedRandomFonts(constraints.B))
 
   return {
     palette: createRandomPalette(),
@@ -288,10 +337,32 @@ function safeFileName(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')
 }
 
+function coreFamilyWord(family) {
+  const genericWords = new Set(['display', 'sans', 'serif', 'mono', 'slab', 'text', 'pro', 'one'])
+  return family
+    .split(/\s+/)
+    .map((word) => word.replace(/[^a-z0-9]/gi, ''))
+    .find((word) => word && !genericWords.has(word.toLowerCase())) ?? family.replace(/[^a-z0-9]/gi, '')
+}
+
+function makeJointFontName(fontA, fontB) {
+  const a = coreFamilyWord(fontA.family)
+  const b = coreFamilyWord(fontB.family)
+  const prefix = a.slice(0, Math.max(3, Math.ceil(a.length * 0.65)))
+  const suffix = b.slice(Math.floor(b.length * 0.5))
+  const name = `${prefix}${suffix}`.slice(0, 18)
+
+  return name.charAt(0).toUpperCase() + name.slice(1)
+}
+
 async function copyText(value, onDone) {
-  await navigator.clipboard.writeText(value)
-  onDone(true)
-  window.setTimeout(() => onDone(false), 1200)
+  try {
+    await navigator.clipboard.writeText(value)
+    onDone(true)
+    window.setTimeout(() => onDone(false), 1200)
+  } catch {
+    onDone(false)
+  }
 }
 
 function svgDataUrl(svg) {
@@ -313,6 +384,7 @@ async function makeShareImage({ palette, frame, activeFontA, activeFontB, compos
   const { background, foreground } = textPalette(palette)
   const canvas = document.createElement('canvas')
   const ctx = canvas.getContext('2d')
+  if (!ctx) return ''
   const width = 1200
   const height = 630
   const svg = morphFrameToSvg(frame, {
@@ -340,6 +412,69 @@ async function makeShareImage({ palette, frame, activeFontA, activeFontB, compos
   ctx.fillText(`${pointMapping} / ${toHex(background)} / ${toHex(foreground)}`, 740, 520)
 
   return canvas.toDataURL('image/png')
+}
+
+function safeMorphFramePaths(frame) {
+  try {
+    return frame ? morphFramePaths(frame).filter((glyph) => glyph.fillPath) : []
+  } catch {
+    return []
+  }
+}
+
+function safeMorphFrameHasPaths(frame) {
+  try {
+    return morphFrameHasPaths(frame)
+  } catch {
+    return false
+  }
+}
+
+function pathBounds(pathData) {
+  const values = pathData.match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi)?.map(Number) ?? []
+  const xs = []
+  const ys = []
+
+  for (let index = 0; index < values.length - 1; index += 2) {
+    xs.push(values[index])
+    ys.push(values[index + 1])
+  }
+
+  if (!xs.length || !ys.length) return null
+
+  return {
+    x1: Math.min(...xs),
+    y1: Math.min(...ys),
+    x2: Math.max(...xs),
+    y2: Math.max(...ys)
+  }
+}
+
+function mergeBounds(bounds) {
+  const validBounds = bounds.filter(Boolean)
+  if (!validBounds.length) return null
+
+  return {
+    x1: Math.min(...validBounds.map((bound) => bound.x1)),
+    y1: Math.min(...validBounds.map((bound) => bound.y1)),
+    x2: Math.max(...validBounds.map((bound) => bound.x2)),
+    y2: Math.max(...validBounds.map((bound) => bound.y2))
+  }
+}
+
+function viewBoxForBounds(bounds) {
+  if (!bounds) return '0 0 1000 1000'
+
+  const width = Math.max(bounds.x2 - bounds.x1, 1)
+  const height = Math.max(bounds.y2 - bounds.y1, 1)
+  const padding = Math.max(16, height * 0.08)
+
+  return [
+    bounds.x1 - padding,
+    bounds.y1 - padding,
+    width + padding * 2,
+    height + padding * 2
+  ].map((value) => Number(value.toFixed(2))).join(' ')
 }
 
 function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, onRandomize, loading }) {
@@ -417,9 +552,8 @@ function App() {
   const [loadedA, setLoadedA] = useState(null)
   const [loadedB, setLoadedB] = useState(null)
   const [loading, setLoading] = useState({ A: false, B: false })
-  const [morphState, setMorphState] = useState({
-    frame: null,
-    paths: [],
+  const [interpolatorState, setInterpolatorState] = useState({
+    interpolator: null,
     diagnostics: null,
     busy: true,
     error: ''
@@ -436,7 +570,34 @@ function App() {
   const activeFontB = fontMap.get(fontB) ?? fontMap.get(defaultState.fontB)
   const previewPalette = textPalette(palette)
   const morphAmount = 100 - liveComposition
-  const compositionText = `${composition}% ${activeFontA.family}\n${100 - composition}% ${activeFontB.family}`
+  const jointFontName = useMemo(() => makeJointFontName(activeFontA, activeFontB), [activeFontA, activeFontB])
+  const compositionText = jointFontName
+  const specimenScales = useMemo(() => {
+    if (loadedA?.id !== fontA || loadedB?.id !== fontB) return null
+
+    const originalA = textMetrics(loadedA.font, activeFontA.family)
+    const centerA = textMetrics(loadedA.font, jointFontName)
+    const centerB = textMetrics(loadedB.font, jointFontName)
+    const originalB = textMetrics(loadedB.font, activeFontB.family)
+    const centerMetrics = [centerA, centerB].filter(Boolean)
+
+    if (!centerMetrics.length) return null
+
+    const centerHeight = Math.max(...centerMetrics.map((metric) => metric.height), 1)
+    const centerWidth = Math.max(...centerMetrics.map((metric) => metric.width), 1)
+    const availableWidth = canvasSize - leftAlignInset
+    const centerScale = Math.min(specimenBox / centerHeight, availableWidth / centerWidth)
+    const fitOriginal = (metric) => {
+      if (!metric) return centerScale
+      return Math.min(centerScale, specimenBox / metric.height, availableWidth / metric.width)
+    }
+
+    return {
+      center: centerScale,
+      originalA: fitOriginal(originalA),
+      originalB: fitOriginal(originalB)
+    }
+  }, [activeFontA, activeFontB, fontA, fontB, jointFontName, loadedA, loadedB])
   const shareUrl = `${window.location.origin}${window.location.pathname}?${encodeState({
     palette,
     fontA,
@@ -522,9 +683,8 @@ function App() {
     const canBuild = loadedA?.id === fontA && loadedB?.id === fontB && loadedA?.font && loadedB?.font
 
     if (!canBuild) {
-      setMorphState({
-        frame: null,
-        paths: [],
+      setInterpolatorState({
+        interpolator: null,
         diagnostics: null,
         busy: loading.A || loading.B,
         error: ''
@@ -534,18 +694,17 @@ function App() {
       }
     }
 
-    setMorphState((current) => ({ ...current, busy: true, error: '' }))
+    setInterpolatorState((current) => ({ ...current, busy: true, error: '' }))
 
     const timer = window.setTimeout(() => {
       try {
-        const pathA = textPath(loadedA.font, compositionText)
-        const pathB = textPath(loadedB.font, compositionText)
+        const pathA = textPath(loadedA.font, compositionText, { alignX: 'left', scale: specimenScales?.center })
+        const pathB = textPath(loadedB.font, compositionText, { alignX: 'left', scale: specimenScales?.center })
 
         if (!pathA || !pathB) {
           if (!cancelled) {
-            setMorphState({
-              frame: null,
-              paths: [],
+            setInterpolatorState({
+              interpolator: null,
               diagnostics: null,
               busy: false,
               error: 'Could not create text outlines for this composition.'
@@ -555,12 +714,10 @@ function App() {
         }
 
         const interpolator = buildTextInterpolator(pathA, pathB, morphMode, pointMapping)
-        const frame = interpolator.interpolate(morphAmount)
 
         if (!cancelled) {
-          setMorphState({
-            frame,
-            paths: morphFramePaths(frame),
+          setInterpolatorState({
+            interpolator,
             diagnostics: interpolator.diagnostics,
             busy: false,
             error: ''
@@ -568,9 +725,8 @@ function App() {
         }
       } catch {
         if (!cancelled) {
-          setMorphState({
-            frame: null,
-            paths: [],
+          setInterpolatorState({
+            interpolator: null,
             diagnostics: null,
             busy: false,
             error: 'This font pair could not be interpolated with the selected mapper.'
@@ -583,52 +739,51 @@ function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, morphAmount, morphMode, pointMapping])
+  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, morphMode, pointMapping, specimenScales])
 
-  const morph = morphState.frame
-  const morphPaths = morphState.paths
-  const hasMorph = morphFrameHasPaths(morph)
+  const renderedMorph = useMemo(() => {
+    if (!interpolatorState.interpolator) return { frame: null, error: '' }
+
+    try {
+      return {
+        frame: interpolatorState.interpolator.interpolate(morphAmount),
+        error: ''
+      }
+    } catch {
+      return {
+        frame: null,
+        error: 'Could not render this interpolation amount.'
+      }
+    }
+  }, [interpolatorState.interpolator, morphAmount])
+  const morph = renderedMorph.frame
+  const morphPaths = useMemo(() => safeMorphFramePaths(morph), [morph])
+  const morphViewBox = useMemo(() => viewBoxForBounds(mergeBounds(
+    morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)])
+  )), [morphPaths])
+  const hasMorph = safeMorphFrameHasPaths(morph)
+  const originalPathA = useMemo(() => {
+    if (loadedA?.id !== fontA) return null
+    return textPath(loadedA.font, activeFontA.family, { alignX: 'left', scale: specimenScales?.originalA })
+  }, [activeFontA, fontA, loadedA, specimenScales])
+  const originalViewBoxA = useMemo(() => viewBoxForBounds(pathBounds(originalPathA?.d ?? '')), [originalPathA])
+  const originalPathB = useMemo(() => {
+    if (loadedB?.id !== fontB) return null
+    return textPath(loadedB.font, activeFontB.family, { alignX: 'left', scale: specimenScales?.originalB })
+  }, [activeFontB, fontB, loadedB, specimenScales])
+  const originalViewBoxB = useMemo(() => viewBoxForBounds(pathBounds(originalPathB?.d ?? '')), [originalPathB])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
     if (loading.A || loading.B) return 'Loading font outlines...'
-    if (morphState.error) return morphState.error
-    if (morphState.busy || !hasMorph) return 'Building interpolation...'
-    return `${morphState.diagnostics?.mapper ?? pointMapping} interpolation ready`
-  }, [hasMorph, loading, messages, morphState, pointMapping])
+    if (interpolatorState.error) return interpolatorState.error
+    if (renderedMorph.error) return renderedMorph.error
+    if (interpolatorState.busy || !hasMorph) return 'Building interpolation...'
+    return `${interpolatorState.diagnostics?.mapper ?? pointMapping} interpolation ready`
+  }, [hasMorph, interpolatorState, loading, messages, pointMapping, renderedMorph.error])
 
   useEffect(() => {
-    let cancelled = false
-
-    if (!hasMorph) {
-      setImageUrl('')
-      return () => {
-        cancelled = true
-      }
-    }
-
-    if (isScrubbing) {
-      return () => {
-        cancelled = true
-      }
-    }
-
-    makeShareImage({
-      palette,
-      frame: morph,
-      activeFontA,
-      activeFontB,
-      composition,
-      pointMapping
-    }).then((url) => {
-      if (!cancelled) setImageUrl(url)
-    }).catch(() => {
-      if (!cancelled) setImageUrl('')
-    })
-
-    return () => {
-      cancelled = true
-    }
-  }, [activeFontA, activeFontB, composition, hasMorph, isScrubbing, morph, palette, pointMapping])
+    setImageUrl('')
+  }, [activeFontA, activeFontB, composition, morph, palette, pointMapping])
 
   useEffect(() => {
     if (!isScrubbing) return undefined
@@ -672,7 +827,7 @@ function App() {
   }
 
   function randomizeFont(slot) {
-    const options = constrainedFonts(constraints[slot])
+    const options = constrainedRandomFonts(constraints[slot])
     const next = randomItem(options)
     if (slot === 'A') setFontA(next.id)
     if (slot === 'B') setFontB(next.id)
@@ -686,26 +841,46 @@ function App() {
     commitComposition(next.composition)
   }
 
-  function downloadImage() {
-    if (!imageUrl || !downloadRef.current) return
-    downloadRef.current.href = imageUrl
-    downloadRef.current.download = `fontico-${composition}-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}.png`
-    downloadRef.current.click()
+  async function downloadImage() {
+    if (!morph || !downloadRef.current) return
+
+    try {
+      const url = await makeShareImage({
+        palette,
+        frame: morph,
+        activeFontA,
+        activeFontB,
+        composition,
+        pointMapping
+      })
+      if (!url) return
+      setImageUrl(url)
+      downloadRef.current.href = url
+      downloadRef.current.download = `fontico-${composition}-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}.png`
+      downloadRef.current.click()
+    } catch {
+      setImageUrl('')
+      setMessages(['Could not export this PNG. Try another color or font pair.'])
+    }
   }
 
   function downloadSvg() {
     if (!morph || !downloadRef.current) return
-    const svg = morphFrameToSvg(morph, {
-      fill: toHex(previewPalette.foreground),
-      background: toHex(previewPalette.background),
-      title: compositionText.replace('\n', ' / ')
-    })
-    const blob = new Blob([svg], { type: 'image/svg+xml' })
-    const url = URL.createObjectURL(blob)
-    downloadRef.current.href = url
-    downloadRef.current.download = `fontico-${composition}-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}.svg`
-    downloadRef.current.click()
-    window.setTimeout(() => URL.revokeObjectURL(url), 0)
+    try {
+      const svg = morphFrameToSvg(morph, {
+        fill: toHex(previewPalette.foreground),
+        background: toHex(previewPalette.background),
+        title: compositionText.replace('\n', ' / ')
+      })
+      const blob = new Blob([svg], { type: 'image/svg+xml' })
+      const url = URL.createObjectURL(blob)
+      downloadRef.current.href = url
+      downloadRef.current.download = `fontico-${composition}-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}.svg`
+      downloadRef.current.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+    } catch {
+      setMessages(['Could not export this SVG. Try another mapper or font pair.'])
+    }
   }
 
   return (
@@ -730,7 +905,10 @@ function App() {
         </header>
 
         <div className="composition-card">
-          <svg className="morph-preview" viewBox="0 0 1000 1000" role="img" aria-label={compositionText}>
+          <svg className="original-preview original-preview-top" viewBox={originalViewBoxA} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontA.family} original`}>
+            {originalPathA ? <path d={originalPathA.d} fill="currentColor" fillRule="evenodd" clipRule="evenodd" /> : null}
+          </svg>
+          <svg className="morph-preview" viewBox={morphViewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${jointFontName} interpolated`}>
             {morphPaths.map((glyph) => (
               <path
                 key={glyph.id}
@@ -740,6 +918,9 @@ function App() {
                 clipRule={glyph.hasHoles ? 'evenodd' : 'nonzero'}
               />
             ))}
+          </svg>
+          <svg className="original-preview original-preview-bottom" viewBox={originalViewBoxB} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontB.family} original`}>
+            {originalPathB ? <path d={originalPathB.d} fill="currentColor" fillRule="evenodd" clipRule="evenodd" /> : null}
           </svg>
           {!hasMorph ? <div className="stage-status">{statusMessage}</div> : null}
         </div>
@@ -902,4 +1083,8 @@ function App() {
   )
 }
 
-createRoot(document.getElementById('root')).render(<App />)
+createRoot(document.getElementById('root')).render(
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>
+)

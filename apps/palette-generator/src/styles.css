@@ -139,16 +139,39 @@ a:focus-visible {
   place-items: center;
   position: relative;
   width: min(100%, 1080px);
+  height: min(76vh, 760px);
   min-height: 0;
-  padding: clamp(24px, 5vw, 72px) 0;
+  grid-template-rows: repeat(3, minmax(0, 1fr));
+  gap: 0;
+  overflow: visible;
+  padding: clamp(14px, 2.8vw, 38px) 0;
+}
+
+.original-preview,
+.morph-preview {
+  display: block;
+  max-width: 100%;
+  overflow: visible;
+  color: currentColor;
+}
+
+.original-preview {
+  width: 100%;
+  height: 100%;
+  opacity: 0.5;
+}
+
+.original-preview-top {
+  transform: translateY(7%);
+}
+
+.original-preview-bottom {
+  transform: translateY(-7%);
 }
 
 .morph-preview {
-  display: block;
-  width: min(68vh, 86vw, 820px);
-  max-width: 100%;
-  aspect-ratio: 1;
-  color: currentColor;
+  width: 100%;
+  height: 100%;
 }
 
 .stage-status {
@@ -159,6 +182,52 @@ a:focus-visible {
   font-weight: 800;
   letter-spacing: 0.08em;
   text-transform: uppercase;
+}
+
+.error-app {
+  grid-template-columns: 1fr;
+}
+
+.error-panel {
+  display: grid;
+  gap: 14px;
+  place-items: start;
+  align-self: center;
+  max-width: 520px;
+}
+
+.error-panel h1,
+.error-panel p {
+  margin: 0;
+}
+
+.error-panel h1 {
+  font-size: clamp(34px, 6vw, 72px);
+  line-height: 0.95;
+  letter-spacing: 0;
+}
+
+.error-panel p {
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.error-panel button {
+  min-height: 42px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  background: transparent;
+  color: currentColor;
+  padding: 0 16px;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.error-panel button:hover {
+  background: currentColor;
+  color: var(--preview-bg);
 }
 
 .stage-footer,
@@ -179,15 +248,35 @@ a:focus-visible {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  border-left: 1px solid #ded8ca;
+  scrollbar-color: #3a3a3a #050505;
+  scrollbar-width: thin;
+  border-left: 1px solid #000000;
   padding: 22px;
-  background: #fbfaf6;
-  color: #181816;
+  background: #050505;
+  color: #f7f5ef;
+}
+
+.sidebar::-webkit-scrollbar {
+  width: 10px;
+}
+
+.sidebar::-webkit-scrollbar-track {
+  background: #050505;
+}
+
+.sidebar::-webkit-scrollbar-thumb {
+  border: 2px solid #050505;
+  border-radius: 999px;
+  background: #3a3a3a;
+}
+
+.sidebar::-webkit-scrollbar-thumb:hover {
+  background: #545454;
 }
 
 .sidebar-title {
   gap: 10px;
-  border-bottom: 1px solid #ded8ca;
+  border-bottom: 1px solid #2a2a2a;
   padding-bottom: 16px;
 }
 
@@ -209,10 +298,10 @@ a:focus-visible {
 .action-button {
   justify-content: center;
   min-height: 42px;
-  border: 1px solid #d5cfbf;
+  border: 1px solid #343434;
   border-radius: 8px;
-  background: #ffffff;
-  color: #181816;
+  background: #121212;
+  color: #f7f5ef;
   font-size: 13px;
   font-weight: 760;
   text-decoration: none;
@@ -221,13 +310,13 @@ a:focus-visible {
 .quick-actions button:hover,
 .action-button:hover,
 .icon-button:hover {
-  background: #efe9dc;
+  background: #242424;
 }
 
 .control-group {
   display: grid;
   gap: 12px;
-  border-bottom: 1px solid #ded8ca;
+  border-bottom: 1px solid #2a2a2a;
   padding-bottom: 18px;
 }
 
@@ -235,7 +324,7 @@ a:focus-visible {
 .group-heading strong,
 .control-group label > span,
 .mapper-field > span {
-  color: #6d6251;
+  color: #a8a29a;
   font-size: 11px;
   line-height: 1;
   font-weight: 820;
@@ -244,7 +333,7 @@ a:focus-visible {
 }
 
 .group-heading strong {
-  color: #181816;
+  color: #f7f5ef;
   font-size: 13px;
 }
 
@@ -252,10 +341,10 @@ a:focus-visible {
   justify-content: center;
   width: 34px;
   height: 34px;
-  border: 1px solid #d5cfbf;
+  border: 1px solid #343434;
   border-radius: 8px;
-  background: #ffffff;
-  color: #181816;
+  background: #121212;
+  color: #f7f5ef;
 }
 
 .control-group label {
@@ -276,10 +365,10 @@ a:focus-visible {
 
 .mapper-grid button {
   min-height: 34px;
-  border: 1px solid #d5cfbf;
+  border: 1px solid #343434;
   border-radius: 8px;
-  background: #ffffff;
-  color: #2d2922;
+  background: #121212;
+  color: #f7f5ef;
   padding: 0 8px;
   font-size: 12px;
   font-weight: 760;
@@ -287,9 +376,9 @@ a:focus-visible {
 
 .mapper-grid button.active,
 .mapper-grid button:hover {
-  border-color: #181816;
-  background: #181816;
-  color: #fbfaf6;
+  border-color: #f7f5ef;
+  background: #f7f5ef;
+  color: #050505;
 }
 
 .range-field {
@@ -302,7 +391,7 @@ a:focus-visible {
   height: 28px;
   border: 0;
   background:
-    linear-gradient(90deg, #181816 var(--slider-progress), #d5cfbf var(--slider-progress))
+    linear-gradient(90deg, #f7f5ef var(--slider-progress), #343434 var(--slider-progress))
     center / 100% 4px no-repeat;
 }
 
@@ -310,26 +399,26 @@ a:focus-visible {
   appearance: none;
   width: 22px;
   height: 22px;
-  border: 2px solid #181816;
+  border: 2px solid #f7f5ef;
   border-radius: 999px;
-  background: #fbfaf6;
+  background: #050505;
 }
 
 .range-field input::-moz-range-thumb {
   width: 20px;
   height: 20px;
-  border: 2px solid #181816;
+  border: 2px solid #f7f5ef;
   border-radius: 999px;
-  background: #fbfaf6;
+  background: #050505;
 }
 
 .control-group select {
   width: 100%;
   min-height: 40px;
-  border: 1px solid #d5cfbf;
+  border: 1px solid #343434;
   border-radius: 8px;
-  background: #ffffff;
-  color: #181816;
+  background: #121212;
+  color: #f7f5ef;
   padding: 0 10px;
 }
 
@@ -344,29 +433,29 @@ a:focus-visible {
   min-height: 28px;
   border-radius: 6px;
   background: transparent;
-  color: #3d382f;
+  color: #c8c2b8;
   font-size: 11px;
   font-weight: 760;
 }
 
 .tick-row button.active,
 .tick-row button:hover {
-  background: #181816;
-  color: #fbfaf6;
+  background: #f7f5ef;
+  color: #050505;
 }
 
 .status-line {
   margin: 0;
-  border-top-color: #ded8ca;
-  color: #4c463c;
+  border-top-color: #2a2a2a;
+  color: #c8c2b8;
   line-height: 1.35;
 }
 
 .og-preview {
   aspect-ratio: 1200 / 630;
-  border: 1px solid #d5cfbf;
+  border: 1px solid #343434;
   border-radius: 8px;
-  background-color: #eee8db;
+  background-color: #121212;
   background-position: center;
   background-size: cover;
 }
@@ -401,18 +490,17 @@ a:focus-visible {
   }
 
   .composition-card {
+    height: 88%;
     min-height: 0;
-    padding: 14px 0;
-  }
-
-  .morph-preview {
-    width: min(36vh, 88vw);
+    grid-template-rows: repeat(3, minmax(0, 1fr));
+    gap: 0;
+    padding: 10px 0;
   }
 
   .sidebar {
     height: auto;
     border-left: 0;
-    border-top: 1px solid #ded8ca;
+    border-top: 1px solid #000000;
     padding: 18px;
   }
 

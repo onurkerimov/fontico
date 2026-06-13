@@ -38,25 +38,36 @@ export const randomColor = (random = Math.random) => [
 export const createColorPair = ({
   pinnedColor,
   minContrast = 4.5,
-  random = Math.random
+  random = Math.random,
+  maxAttempts = 160
 } = {}) => {
   const colorA = pinnedColor ? normalizeRgb(pinnedColor) : randomColor(random)
   let colorB = randomColor(random)
+  let bestColorB = colorB
+  let bestContrast = contrastRatio(colorA, colorB)
+  let attempts = 0
 
-  while (!isAccessible(colorA, colorB, minContrast)) {
+  while (!isAccessible(colorA, colorB, minContrast) && attempts < maxAttempts) {
     colorB = randomColor(random)
+    const nextContrast = contrastRatio(colorA, colorB)
+    if (nextContrast > bestContrast) {
+      bestColorB = colorB
+      bestContrast = nextContrast
+    }
+    attempts += 1
   }
 
-  return [colorA, colorB]
+  return [colorA, isAccessible(colorA, colorB, minContrast) ? colorB : bestColorB]
 }
 
 export const createPalette = ({
   minContrast = 4.5,
   preferDarkBackground = true,
   pinnedColor,
-  random = Math.random
+  random = Math.random,
+  maxAttempts
 } = {}) => {
-  let [bg, text] = createColorPair({ pinnedColor, minContrast, random })
+  let [bg, text] = createColorPair({ pinnedColor, minContrast, random, maxAttempts })
 
   if (preferDarkBackground && relativeLuminance(bg) > relativeLuminance(text)) {
     ;[bg, text] = [text, bg]
