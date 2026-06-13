@@ -698,8 +698,8 @@ function App() {
 
     const timer = window.setTimeout(() => {
       try {
-        const pathA = textPath(loadedA.font, compositionText, { alignX: 'left', scale: specimenScales?.center })
-        const pathB = textPath(loadedB.font, compositionText, { alignX: 'left', scale: specimenScales?.center })
+        const pathA = textPath(loadedA.font, compositionText)
+        const pathB = textPath(loadedB.font, compositionText)
 
         if (!pathA || !pathB) {
           if (!cancelled) {
