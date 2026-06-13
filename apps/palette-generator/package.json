@@ -9,12 +9,13 @@
     "preview": "vite preview --host 0.0.0.0"
   },
   "dependencies": {
+    "@kerimov/font-morph": "workspace:*",
     "@kerimov/palette": "workspace:*",
-    "@vitejs/plugin-react": "^4.7.0",
-    "vite": "^7.1.7",
-    "react": "18.2.0",
-    "react-dom": "18.2.0",
-    "lucide-react": "^0.468.0"
+    "@vitejs/plugin-react": "^6.0.1",
+    "vite": "^8.0.12",
+    "react": "^19.2.6",
+    "react-dom": "^19.2.6",
+    "lucide-react": "^1.17.0"
   },
   "devDependencies": {}
 }

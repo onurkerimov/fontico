@@ -1,0 +1,17 @@
+{
+  "name": "@kerimov/font-morph",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "scripts": {
+    "check": "node --check src/index.js"
+  },
+  "dependencies": {
+    "flubber": "^0.4.2",
+    "opentype.js": "^2.0.0",
+    "paper": "^0.12.18"
+  }
+}
