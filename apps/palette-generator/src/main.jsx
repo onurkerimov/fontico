@@ -758,10 +758,24 @@ function App() {
   }, [interpolatorState.interpolator, morphAmount])
   const morph = renderedMorph.frame
   const morphPaths = useMemo(() => safeMorphFramePaths(morph), [morph])
-  const morphViewBox = useMemo(() => viewBoxForBounds(mergeBounds(
-    morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)])
-  )), [morphPaths])
-  const hasMorph = safeMorphFrameHasPaths(morph)
+  const endpointCenterPath = useMemo(() => {
+    if (liveComposition === 100 && loadedA?.id === fontA) {
+      return textPath(loadedA.font, compositionText)
+    }
+
+    if (liveComposition === 0 && loadedB?.id === fontB) {
+      return textPath(loadedB.font, compositionText)
+    }
+
+    return null
+  }, [compositionText, fontA, fontB, liveComposition, loadedA, loadedB])
+  const centerPathBounds = useMemo(() => (
+    endpointCenterPath
+      ? pathBounds(endpointCenterPath.d)
+      : mergeBounds(morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)]))
+  ), [endpointCenterPath, morphPaths])
+  const morphViewBox = useMemo(() => viewBoxForBounds(centerPathBounds), [centerPathBounds])
+  const hasMorph = Boolean(endpointCenterPath?.d) || safeMorphFrameHasPaths(morph)
   const originalPathA = useMemo(() => {
     if (loadedA?.id !== fontA) return null
     return textPath(loadedA.font, activeFontA.family, { alignX: 'left', scale: specimenScales?.originalA })
@@ -909,7 +923,9 @@ function App() {
             {originalPathA ? <path d={originalPathA.d} fill="currentColor" fillRule="evenodd" clipRule="evenodd" /> : null}
           </svg>
           <svg className="morph-preview" viewBox={morphViewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${jointFontName} interpolated`}>
-            {morphPaths.map((glyph) => (
+            {endpointCenterPath ? (
+              <path d={endpointCenterPath.d} fill="currentColor" fillRule="evenodd" clipRule="evenodd" />
+            ) : morphPaths.map((glyph) => (
               <path
                 key={glyph.id}
                 d={glyph.hasHoles ? `${glyph.fillPath} ${glyph.holePath}` : glyph.fillPath}
@@ -926,8 +942,8 @@ function App() {
         </div>
 
         <footer className="stage-footer">
-          <span>{composition}% {activeFontA.family}</span>
-          <span>{100 - composition}% {activeFontB.family}</span>
+          <span>{liveComposition}% {activeFontA.family}</span>
+          <span>{100 - liveComposition}% {activeFontB.family}</span>
           <span>{pointMapping} / {morphMode}</span>
         </footer>
       </section>
