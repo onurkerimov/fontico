@@ -392,7 +392,8 @@ a:focus-visible {
   background: #050505;
 }
 
-.control-group select {
+.control-group select,
+.control-group input[type="text"] {
   width: 100%;
   min-height: 40px;
   border: 1px solid #343434;
@@ -400,6 +401,10 @@ a:focus-visible {
   background: #121212;
   color: #f7f5ef;
   padding: 0 10px;
+}
+
+.control-group input[type="text"]::placeholder {
+  color: #6f6a62;
 }
 
 .tick-row {

@@ -15,6 +15,10 @@ export const pointMappingOptions = [
   { value: 'extrema', label: 'Extrema anchors' },
   { value: 'procrustes', label: 'Procrustes' },
   { value: 'dtw', label: 'DTW' },
+  { value: 'dtw-feature', label: 'DTW feature' },
+  { value: 'dtw-balanced', label: 'DTW balanced' },
+  { value: 'dtw-tight', label: 'DTW tight' },
+  { value: 'dtw-shape', label: 'DTW shape' },
   { value: 'hybrid', label: 'Hybrid' }
 ]
 
@@ -809,19 +813,25 @@ function alignRingsByProcrustes(fromRing, toRing) {
   return best
 }
 
-function dtwAlign(fromPoints, toPoints, fromScores, toScores) {
+function dtwAlign(fromPoints, toPoints, fromScores, toScores, options = {}) {
   const rows = fromPoints.length
   const cols = toPoints.length
+  const bandRadius = options.bandRatio ? Math.max(1, Math.ceil(Math.max(rows, cols) * options.bandRatio)) : null
+  const distanceWeight = options.distanceWeight ?? 1
+  const featureWeight = options.featureWeight ?? 4500
+  const warpPenalty = options.warpPenalty ?? 0
   const costs = Array.from({ length: rows }, () => Array(cols).fill(Number.POSITIVE_INFINITY))
   const previous = Array.from({ length: rows }, () => Array(cols).fill(null))
 
   for (let row = 0; row < rows; row += 1) {
     for (let col = 0; col < cols; col += 1) {
-      const featureCost = fromScores && toScores ? Math.abs(fromScores[row] - toScores[col]) * 4500 : 0
-      const local = pointDistanceSquared(fromPoints[row], toPoints[col]) + featureCost
+      if (bandRadius !== null && Math.abs(row - col) > bandRadius) continue
+
+      const featureCost = fromScores && toScores ? Math.abs(fromScores[row] - toScores[col]) * featureWeight : 0
+      const local = pointDistanceSquared(fromPoints[row], toPoints[col]) * distanceWeight + featureCost
       const candidates = [
-        [row - 1, col, row > 0 ? costs[row - 1][col] : Number.POSITIVE_INFINITY],
-        [row, col - 1, col > 0 ? costs[row][col - 1] : Number.POSITIVE_INFINITY],
+        [row - 1, col, row > 0 ? costs[row - 1][col] + warpPenalty : Number.POSITIVE_INFINITY],
+        [row, col - 1, col > 0 ? costs[row][col - 1] + warpPenalty : Number.POSITIVE_INFINITY],
         [row - 1, col - 1, row > 0 && col > 0 ? costs[row - 1][col - 1] : Number.POSITIVE_INFINITY]
       ]
       const bestPrev = row === 0 && col === 0
@@ -835,12 +845,23 @@ function dtwAlign(fromPoints, toPoints, fromScores, toScores) {
 
   const fromAligned = []
   const toAligned = []
+  const pairs = []
   let row = rows - 1
   let col = cols - 1
+
+  if (!Number.isFinite(costs[row][col])) {
+    return {
+      cost: Number.POSITIVE_INFINITY,
+      fromPoints,
+      points: toPoints,
+      pairs: fromPoints.map((_, index) => [index, Math.min(index, toPoints.length - 1)])
+    }
+  }
 
   while (row >= 0 && col >= 0) {
     fromAligned.push(fromPoints[row])
     toAligned.push(toPoints[col])
+    pairs.push([row, col])
     const prev = previous[row][col]
     if (!prev) break
     row = prev[0]
@@ -850,11 +871,13 @@ function dtwAlign(fromPoints, toPoints, fromScores, toScores) {
   return {
     cost: costs[rows - 1][cols - 1],
     fromPoints: fromAligned.reverse(),
-    points: toAligned.reverse()
+    points: toAligned.reverse(),
+    pairs: pairs.reverse()
   }
 }
 
-function alignRingsByDtw(fromRing, toRing, useFeatures = false) {
+function alignRingsByDtw(fromRing, toRing, options = {}) {
+  const config = typeof options === 'boolean' ? { useFeatures: options } : options
   let best = {
     reversed: false,
     offset: 0,
@@ -862,20 +885,24 @@ function alignRingsByDtw(fromRing, toRing, useFeatures = false) {
     points: toRing.points,
     fromPoints: fromRing.points
   }
-  const offsetStep = 4
+  const offsetStep = config.offsetStep ?? 4
+  const sourceCostPoints = config.normalizeDistance ? normalizedPoints(fromRing.points) : fromRing.points
 
   for (const reversed of [false, true]) {
     const targetPoints = reversed ? [...toRing.points].reverse() : toRing.points
     const targetFeatures = reversed ? [...toRing.features].reverse() : toRing.features
+    const targetCostPoints = config.normalizeDistance ? normalizedPoints(targetPoints) : targetPoints
 
     for (let offset = 0; offset < targetPoints.length; offset += offsetStep) {
       const rotatedPoints = targetPoints.map((_, index) => targetPoints[(index + offset) % targetPoints.length])
+      const rotatedCostPoints = targetCostPoints.map((_, index) => targetCostPoints[(index + offset) % targetCostPoints.length])
       const rotatedFeatures = targetFeatures.map((_, index) => targetFeatures[(index + offset) % targetFeatures.length])
       const alignment = dtwAlign(
-        fromRing.points,
-        rotatedPoints,
-        useFeatures ? fromRing.features : undefined,
-        useFeatures ? rotatedFeatures : undefined
+        sourceCostPoints,
+        rotatedCostPoints,
+        config.useFeatures ? fromRing.features : undefined,
+        config.useFeatures ? rotatedFeatures : undefined,
+        config
       )
 
       if (alignment.cost < best.cost) {
@@ -883,8 +910,8 @@ function alignRingsByDtw(fromRing, toRing, useFeatures = false) {
           reversed,
           offset,
           cost: alignment.cost,
-          fromPoints: alignment.fromPoints,
-          points: alignment.points
+          fromPoints: alignment.pairs.map(([fromIndex]) => fromRing.points[fromIndex]),
+          points: alignment.pairs.map(([, toIndex]) => rotatedPoints[toIndex])
         }
       }
     }
@@ -970,6 +997,36 @@ function buildPointInterpolator(from, to, pointMapping) {
         return alignRingsByProcrustes(fromRing, toRing)
       case 'dtw':
         return alignRingsByDtw(fromRing, toRing)
+      case 'dtw-feature':
+        return alignRingsByDtw(fromRing, toRing, {
+          useFeatures: true,
+          featureWeight: 6500,
+          offsetStep: 2
+        })
+      case 'dtw-balanced':
+        return alignRingsByDtw(fromRing, toRing, {
+          useFeatures: true,
+          featureWeight: 3600,
+          warpPenalty: 1200,
+          offsetStep: 2
+        })
+      case 'dtw-tight':
+        return alignRingsByDtw(fromRing, toRing, {
+          useFeatures: true,
+          featureWeight: 4200,
+          warpPenalty: 2400,
+          bandRatio: 0.18,
+          offsetStep: 1
+        })
+      case 'dtw-shape':
+        return alignRingsByDtw(fromRing, toRing, {
+          normalizeDistance: true,
+          useFeatures: true,
+          distanceWeight: 7200,
+          featureWeight: 1800,
+          warpPenalty: 500,
+          offsetStep: 2
+        })
       case 'hybrid':
         return alignRingsByHybrid(fromRing, toRing)
       case 'arc':

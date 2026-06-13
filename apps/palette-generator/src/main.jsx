@@ -49,6 +49,7 @@ const defaultState = {
   palette: createPalette({ minContrast: 6, preferDarkBackground: false }),
   fontA: 'inter',
   fontB: 'playfair-display',
+  customText: '',
   composition: 50,
   pointMapping: 'flubber',
   morphMode: 'union',
@@ -253,12 +254,13 @@ function randomizeAll(constraints) {
   }
 }
 
-function encodeState({ palette, fontA, fontB, composition, constraints, pointMapping, morphMode }) {
+function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
   params.set('a', fontA)
   params.set('b', fontB)
+  if (customText.trim()) params.set('text', customText.trim())
   params.set('mix', String(composition))
   params.set('mapper', pointMapping)
   params.set('mode', morphMode)
@@ -292,6 +294,14 @@ function decodeComposition(value, fallback) {
   return Math.max(0, Math.min(100, Math.round(parsed)))
 }
 
+function decodeCustomText(value) {
+  return (value ?? '').replace(/\s+/g, ' ').trim().slice(0, 48)
+}
+
+function normalizeCustomTextInput(value) {
+  return (value ?? '').replace(/\s+/g, ' ').slice(0, 48)
+}
+
 function clampComposition(value) {
   return Math.max(0, Math.min(100, Math.round(Number(value) || 0)))
 }
@@ -320,6 +330,7 @@ function decodeInitialState() {
       : defaultState.palette,
     fontA,
     fontB,
+    customText: decodeCustomText(params.get('text')),
     composition,
     pointMapping: decodeOption(params.get('mapper'), pointMappingOptions, defaultState.pointMapping),
     morphMode: decodeOption(params.get('mode'), morphModeOptions, defaultState.morphMode),
@@ -393,7 +404,7 @@ async function makeShareImage({ palette, frame, activeFontA, activeFontB, compos
   const svg = morphFrameToSvg(frame, {
     fill: toHex(foreground),
     background: toHex(background),
-    title: `${composition}% ${activeFontA.family} / ${100 - composition}% ${activeFontB.family}`
+    title: `${100 - composition}% ${activeFontA.family} / ${composition}% ${activeFontB.family}`
   })
   const image = await svgToImage(svg)
 
@@ -409,8 +420,8 @@ async function makeShareImage({ palette, frame, activeFontA, activeFontB, compos
   ctx.font = '700 24px Inter, ui-sans-serif, system-ui, sans-serif'
   ctx.fillText('Fontico interpolation', 740, 138)
   ctx.font = '800 58px Inter, ui-sans-serif, system-ui, sans-serif'
-  ctx.fillText(`${composition}% ${activeFontA.family}`, 740, 282)
-  ctx.fillText(`${100 - composition}% ${activeFontB.family}`, 740, 352)
+  ctx.fillText(`${100 - composition}% ${activeFontA.family}`, 740, 282)
+  ctx.fillText(`${composition}% ${activeFontB.family}`, 740, 352)
   ctx.font = '700 22px Inter, ui-sans-serif, system-ui, sans-serif'
   ctx.fillText(`${pointMapping} / ${toHex(background)} / ${toHex(foreground)}`, 740, 520)
 
@@ -543,6 +554,7 @@ function App() {
   const [palette, setPalette] = useState(initial.palette)
   const [fontA, setFontA] = useState(initial.fontA)
   const [fontB, setFontB] = useState(initial.fontB)
+  const [customText, setCustomText] = useState(initial.customText)
   const [composition, setComposition] = useState(initial.composition)
   const [liveComposition, setLiveComposition] = useState(initial.composition)
   const [isScrubbing, setIsScrubbing] = useState(false)
@@ -569,16 +581,19 @@ function App() {
   const activeFontA = fontMap.get(fontA) ?? fontMap.get(defaultState.fontA)
   const activeFontB = fontMap.get(fontB) ?? fontMap.get(defaultState.fontB)
   const previewPalette = textPalette(palette)
-  const morphAmount = 100 - liveComposition
+  const morphAmount = liveComposition
   const jointFontName = useMemo(() => makeJointFontName(activeFontA, activeFontB), [activeFontA, activeFontB])
-  const compositionText = jointFontName
+  const previewText = customText.trim()
+  const compositionText = previewText || jointFontName
+  const originalTextA = previewText || activeFontA.family
+  const originalTextB = previewText || activeFontB.family
   const specimenScales = useMemo(() => {
     if (loadedA?.id !== fontA || loadedB?.id !== fontB) return null
 
-    const originalA = textMetrics(loadedA.font, activeFontA.family)
-    const centerA = textMetrics(loadedA.font, jointFontName)
-    const centerB = textMetrics(loadedB.font, jointFontName)
-    const originalB = textMetrics(loadedB.font, activeFontB.family)
+    const originalA = textMetrics(loadedA.font, originalTextA)
+    const centerA = textMetrics(loadedA.font, compositionText)
+    const centerB = textMetrics(loadedB.font, compositionText)
+    const originalB = textMetrics(loadedB.font, originalTextB)
     const centerMetrics = [centerA, centerB].filter(Boolean)
 
     if (!centerMetrics.length) return null
@@ -597,11 +612,12 @@ function App() {
       originalA: fitOriginal(originalA),
       originalB: fitOriginal(originalB)
     }
-  }, [activeFontA, activeFontB, fontA, fontB, jointFontName, loadedA, loadedB])
+  }, [compositionText, fontA, fontB, loadedA, loadedB, originalTextA, originalTextB])
   const shareUrl = `${window.location.origin}${window.location.pathname}?${encodeState({
     palette,
     fontA,
     fontB,
+    customText,
     composition,
     constraints,
     pointMapping,
@@ -611,11 +627,11 @@ function App() {
 --composition-text: ${toHex(previewPalette.foreground)};
 --composition-font-a: "${activeFontA.family}";
 --composition-font-b: "${activeFontB.family}";
---composition-a-percent: ${composition};
---composition-b-percent: ${100 - composition};
---composition-morph-amount: ${100 - composition};
+--composition-a-percent: ${100 - composition};
+--composition-b-percent: ${composition};
+--composition-morph-amount: ${composition};
 --composition-mapper: ${pointMapping};`
-  const tweetText = `${composition}% ${activeFontA.family} / ${100 - composition}% ${activeFontB.family}`
+  const tweetText = `${100 - composition}% ${activeFontA.family} / ${composition}% ${activeFontB.family}`
   const twitterUrl = `https://twitter.com/intent/tweet?${new URLSearchParams({
     text: tweetText,
     url: shareUrl
@@ -670,13 +686,14 @@ function App() {
       palette,
       fontA,
       fontB,
+      customText,
       composition,
       constraints,
       pointMapping,
       morphMode
     })}`
     window.history.replaceState(null, '', nextUrl)
-  }, [palette, fontA, fontB, composition, constraints, pointMapping, morphMode])
+  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode])
 
   useEffect(() => {
     let cancelled = false
@@ -759,11 +776,11 @@ function App() {
   const morph = renderedMorph.frame
   const morphPaths = useMemo(() => safeMorphFramePaths(morph), [morph])
   const endpointCenterPath = useMemo(() => {
-    if (liveComposition === 100 && loadedA?.id === fontA) {
+    if (liveComposition === 0 && loadedA?.id === fontA) {
       return textPath(loadedA.font, compositionText)
     }
 
-    if (liveComposition === 0 && loadedB?.id === fontB) {
+    if (liveComposition === 100 && loadedB?.id === fontB) {
       return textPath(loadedB.font, compositionText)
     }
 
@@ -778,13 +795,13 @@ function App() {
   const hasMorph = Boolean(endpointCenterPath?.d) || safeMorphFrameHasPaths(morph)
   const originalPathA = useMemo(() => {
     if (loadedA?.id !== fontA) return null
-    return textPath(loadedA.font, activeFontA.family, { alignX: 'left', scale: specimenScales?.originalA })
-  }, [activeFontA, fontA, loadedA, specimenScales])
+    return textPath(loadedA.font, originalTextA, { alignX: 'left', scale: specimenScales?.originalA })
+  }, [fontA, loadedA, originalTextA, specimenScales])
   const originalViewBoxA = useMemo(() => viewBoxForBounds(pathBounds(originalPathA?.d ?? '')), [originalPathA])
   const originalPathB = useMemo(() => {
     if (loadedB?.id !== fontB) return null
-    return textPath(loadedB.font, activeFontB.family, { alignX: 'left', scale: specimenScales?.originalB })
-  }, [activeFontB, fontB, loadedB, specimenScales])
+    return textPath(loadedB.font, originalTextB, { alignX: 'left', scale: specimenScales?.originalB })
+  }, [fontB, loadedB, originalTextB, specimenScales])
   const originalViewBoxB = useMemo(() => viewBoxForBounds(pathBounds(originalPathB?.d ?? '')), [originalPathB])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
@@ -942,8 +959,8 @@ function App() {
         </div>
 
         <footer className="stage-footer">
-          <span>{liveComposition}% {activeFontA.family}</span>
-          <span>{100 - liveComposition}% {activeFontB.family}</span>
+          <span>{100 - liveComposition}% {activeFontA.family}</span>
+          <span>{liveComposition}% {activeFontB.family}</span>
           <span>{pointMapping} / {morphMode}</span>
         </footer>
       </section>
@@ -971,11 +988,28 @@ function App() {
 
         <section className="control-group">
           <div className="group-heading">
+            <span>Preview Text</span>
+            <Type size={16} />
+          </div>
+          <label>
+            <span>Custom text</span>
+            <input
+              type="text"
+              value={customText}
+              maxLength="48"
+              placeholder="Use generated names"
+              onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
+            />
+          </label>
+        </section>
+
+        <section className="control-group">
+          <div className="group-heading">
             <span>Font Composition</span>
-            <strong>{liveComposition}/{100 - liveComposition}</strong>
+            <strong>{100 - liveComposition}/{liveComposition}</strong>
           </div>
           <label className="range-field">
-            <span>{liveComposition}% {activeFontA.family}</span>
+            <span>{liveComposition}% {activeFontB.family}</span>
             <input
               type="range"
               min="0"
