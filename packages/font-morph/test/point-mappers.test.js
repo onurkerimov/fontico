@@ -115,6 +115,19 @@ function assertWithinBounds(points, bounds, padding, label) {
   }
 }
 
+function minimumDistanceTo(points, target) {
+  return Math.min(...points.map((point) => Math.hypot(point.x - target.x, point.y - target.y)))
+}
+
+function assertContainsCorners(points, corners, tolerance, label) {
+  for (const corner of corners) {
+    assert.ok(
+      minimumDistanceTo(points, corner) <= tolerance,
+      `${label} lost corner ${corner.x},${corner.y}`
+    )
+  }
+}
+
 function glyphRings(frame) {
   const [glyph] = morphFramePaths(frame)
   assert.ok(glyph?.fillPath)
@@ -170,10 +183,54 @@ function syntheticOrderPair() {
   return { from, to }
 }
 
+function syntheticSharpCornerPair() {
+  const fontForCommands = (commands) => ({
+    unitsPerEm: 1000,
+    charToGlyph: () => ({
+      index: 1,
+      advanceWidth: 1000,
+      getPath: () => ({ commands })
+    }),
+    getKerningValue: () => 0
+  })
+  const from = textPath(fontForCommands([
+    { type: 'M', x: 90, y: 870 },
+    { type: 'L', x: 162, y: 144 },
+    { type: 'L', x: 485, y: 93 },
+    { type: 'L', x: 927, y: 231 },
+    { type: 'L', x: 812, y: 814 },
+    { type: 'L', x: 441, y: 693 },
+    { type: 'L', x: 231, y: 921 },
+    { type: 'Z' }
+  ]), 'a')
+  const to = textPath(fontForCommands([
+    { type: 'M', x: 118, y: 810 },
+    { type: 'L', x: 250, y: 116 },
+    { type: 'L', x: 562, y: 146 },
+    { type: 'L', x: 884, y: 88 },
+    { type: 'L', x: 905, y: 752 },
+    { type: 'L', x: 620, y: 923 },
+    { type: 'L', x: 310, y: 772 },
+    { type: 'Z' }
+  ]), 'a')
+
+  return { from, to }
+}
+
 test('fit mappers are available', () => {
   assert.ok(pointMappingOptions.some((option) => option.value === 'fit-shape' && option.label === 'Fit shape'))
   assert.ok(pointMappingOptions.some((option) => option.value === 'fit-dtw' && option.label === 'Fit DTW'))
   assert.ok(pointMappingOptions.some((option) => option.value === 'dtw-winding' && option.label === 'DTW winding'))
+})
+
+test('dtw preserves explicit sharp vertices while sampling', () => {
+  const { from, to } = syntheticSharpCornerPair()
+  const interpolator = buildTextInterpolator(from, to, 'raw', 'dtw')
+  const start = glyphRings(interpolator.interpolate(0)).outer
+  const end = glyphRings(interpolator.interpolate(100)).outer
+
+  assertContainsCorners(start, pointsFromLinearPath(from.glyphs[0].d), 0.02, 'dtw start')
+  assertContainsCorners(end, pointsFromLinearPath(to.glyphs[0].d), 0.02, 'dtw end')
 })
 
 test('fit mappers handle Encode Sans to ABeeZee lowercase a without folds', async () => {

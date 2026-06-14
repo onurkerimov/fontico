@@ -439,6 +439,165 @@ function featureScores(points) {
   })
 }
 
+function wrapOffset(offset, length) {
+  return ((offset % length) + length) % length
+}
+
+function offsetDistance(a, b, length) {
+  const direct = Math.abs(a - b)
+  return Math.min(direct, length - direct)
+}
+
+function pointAtOffset(item, offset, length) {
+  return item.getPointAt(wrapOffset(offset, length)) || item.bounds.center
+}
+
+function cornerScoreAtOffset(item, offset, length) {
+  const delta = Math.max(0.75, Math.min(8, length / 260))
+  const point = pointAtOffset(item, offset, length)
+  const prev = pointAtOffset(item, offset - delta, length)
+  const next = pointAtOffset(item, offset + delta, length)
+  const incoming = { x: point.x - prev.x, y: point.y - prev.y }
+  const outgoing = { x: next.x - point.x, y: next.y - point.y }
+  const incomingLength = Math.hypot(incoming.x, incoming.y) || 1
+  const outgoingLength = Math.hypot(outgoing.x, outgoing.y) || 1
+  const cosine = Math.max(
+    -1,
+    Math.min(1, (incoming.x * outgoing.x + incoming.y * outgoing.y) / (incomingLength * outgoingLength))
+  )
+
+  return (1 - cosine) / 2
+}
+
+function pushFeatureCandidate(candidates, offset, score, length, point = null) {
+  if (!Number.isFinite(offset)) return
+  candidates.push({ offset: wrapOffset(offset, length), score, point })
+}
+
+function segmentFeatureCandidates(item, length) {
+  if (!item.segments?.length) return []
+
+  const candidates = []
+
+  for (const segment of item.segments) {
+    const offset = item.getOffsetOf(segment.point)
+    const cornerScore = cornerScoreAtOffset(item, offset, length)
+    const hasIncomingHandle = Math.hypot(segment.handleIn?.x ?? 0, segment.handleIn?.y ?? 0) > 0.01
+    const hasOutgoingHandle = Math.hypot(segment.handleOut?.x ?? 0, segment.handleOut?.y ?? 0) > 0.01
+    const handleBreak = hasIncomingHandle !== hasOutgoingHandle ? 0.22 : 0
+    const lineJoin = !hasIncomingHandle && !hasOutgoingHandle ? 0.42 : 0
+
+    if (cornerScore + handleBreak + lineJoin >= 0.14) {
+      pushFeatureCandidate(
+        candidates,
+        offset,
+        Math.min(2.8, 1.35 + cornerScore + handleBreak + lineJoin),
+        length,
+        { x: segment.point.x, y: segment.point.y }
+      )
+    }
+  }
+
+  return candidates
+}
+
+function extremaFeatureCandidates(item, length, count) {
+  const sampleCount = Math.max(count * 4, 192)
+  const samples = Array.from({ length: sampleCount }, (_, index) => {
+    const offset = (length * index) / sampleCount
+    const point = pointAtOffset(item, offset, length)
+    return { offset, point }
+  })
+  const candidates = []
+  const extrema = [
+    samples.reduce((best, sample) => (sample.point.x < best.point.x ? sample : best), samples[0]),
+    samples.reduce((best, sample) => (sample.point.x > best.point.x ? sample : best), samples[0]),
+    samples.reduce((best, sample) => (sample.point.y < best.point.y ? sample : best), samples[0]),
+    samples.reduce((best, sample) => (sample.point.y > best.point.y ? sample : best), samples[0])
+  ]
+
+  extrema.forEach((sample) => pushFeatureCandidate(candidates, sample.offset, 1.7, length, sample.point))
+
+  for (let index = 0; index < samples.length; index += 1) {
+    const prev = samples[(index - 1 + samples.length) % samples.length].point
+    const current = samples[index].point
+    const next = samples[(index + 1) % samples.length].point
+    const isXExtreme = (current.x <= prev.x && current.x < next.x) || (current.x >= prev.x && current.x > next.x)
+    const isYExtreme = (current.y <= prev.y && current.y < next.y) || (current.y >= prev.y && current.y > next.y)
+
+    if (isXExtreme || isYExtreme) {
+      const cornerScore = cornerScoreAtOffset(item, samples[index].offset, length)
+      pushFeatureCandidate(
+        candidates,
+        samples[index].offset,
+        Math.min(2.4, 0.95 + cornerScore),
+        length,
+        samples[index].point
+      )
+    }
+  }
+
+  return candidates
+}
+
+function selectFeatureOffsets(candidates, length, count) {
+  const selected = []
+  const minimumGap = Math.max(0.5, length / (count * 1.55))
+  const maxFeatures = Math.min(Math.max(8, Math.round(count * 0.38)), count - 3)
+
+  for (const candidate of [...candidates].sort((a, b) => b.score - a.score)) {
+    const nearIndex = selected.findIndex((feature) => offsetDistance(feature.offset, candidate.offset, length) < minimumGap)
+
+    if (nearIndex >= 0) {
+      if (candidate.score > selected[nearIndex].score) selected[nearIndex] = candidate
+      continue
+    }
+
+    selected.push(candidate)
+    if (selected.length >= maxFeatures) break
+  }
+
+  return selected
+}
+
+function featurePreservingOffsets(item, length, count) {
+  const featureOffsets = selectFeatureOffsets([
+    ...segmentFeatureCandidates(item, length),
+    ...extremaFeatureCandidates(item, length, count)
+  ], length, count)
+  const offsets = featureOffsets.map((feature) => feature.offset)
+
+  while (offsets.length < count) {
+    if (!offsets.length) {
+      offsets.push(0)
+      continue
+    }
+
+    offsets.sort((a, b) => a - b)
+
+    let largestGap = -1
+    let insertAfter = 0
+
+    for (let index = 0; index < offsets.length; index += 1) {
+      const start = offsets[index]
+      const end = index === offsets.length - 1 ? offsets[0] + length : offsets[index + 1]
+      const gap = end - start
+
+      if (gap > largestGap) {
+        largestGap = gap
+        insertAfter = index
+      }
+    }
+
+    offsets.push(wrapOffset(offsets[insertAfter] + largestGap / 2, length))
+  }
+
+  return {
+    offsets: offsets.sort((a, b) => a - b),
+    features: featureOffsets
+  }
+}
+
 function sampleRing(pathData, count) {
   const scope = new paper.PaperScope()
   scope.setup(new scope.Size(canvasSize, canvasSize))
@@ -446,12 +605,21 @@ function sampleRing(pathData, count) {
   try {
     const item = paperItemFromPath(scope, pathData)
     const length = Math.max(item.length || 0, 1)
-    const points = Array.from({ length: count }, (_, index) => {
-      const point = item.getPointAt((length * index) / count) || item.bounds.center
+    const sampled = featurePreservingOffsets(item, length, count)
+    const points = sampled.offsets.map((offset) => {
+      const exactFeature = sampled.features.find((feature) => offsetDistance(feature.offset, offset, length) < 0.001)
+      const point = exactFeature?.point ?? pointAtOffset(item, offset, length)
       return { x: point.x, y: point.y }
     })
+    const features = featureScores(points).map((score, index) => {
+      const boost = sampled.features.find((feature) => (
+        offsetDistance(feature.offset, sampled.offsets[index], length) < Math.max(0.5, length / (count * 2))
+      ))
 
-    return { points, features: featureScores(points) }
+      return Math.max(score, boost?.score ?? 0)
+    })
+
+    return { points, features }
   } catch {
     const center = new paper.Point(canvasSize / 2, canvasSize / 2)
     return sampleRing(circlePath(center, 1.5), count)
@@ -896,6 +1064,7 @@ function dtwAlign(fromPoints, toPoints, fromScores, toScores, options = {}) {
 
 function alignRingsByDtw(fromRing, toRing, options = {}) {
   const config = typeof options === 'boolean' ? { useFeatures: options } : options
+  const useFeatures = config.useFeatures ?? true
   let best = {
     reversed: false,
     offset: 0,
@@ -918,8 +1087,8 @@ function alignRingsByDtw(fromRing, toRing, options = {}) {
       const alignment = dtwAlign(
         sourceCostPoints,
         rotatedCostPoints,
-        config.useFeatures ? fromRing.features : undefined,
-        config.useFeatures ? rotatedFeatures : undefined,
+        useFeatures ? fromRing.features : undefined,
+        useFeatures ? rotatedFeatures : undefined,
         config
       )
 
