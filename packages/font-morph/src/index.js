@@ -19,6 +19,11 @@ export const pointMappingOptions = [
   { value: 'dtw-balanced', label: 'DTW balanced' },
   { value: 'dtw-tight', label: 'DTW tight' },
   { value: 'dtw-shape', label: 'DTW shape' },
+  { value: 'dtw-winding', label: 'DTW winding' },
+  { value: 'fit-shape', label: 'Fit shape' },
+  { value: 'fit-dtw', label: 'Fit DTW' },
+  { value: 'winding-safe', label: 'Winding safe' },
+  { value: 'fold-safe', label: 'Fold safe' },
   { value: 'hybrid', label: 'Hybrid' }
 ]
 
@@ -977,6 +982,574 @@ function alignRingsByHybrid(fromRing, toRing) {
   return best
 }
 
+function signedPolygonArea(points) {
+  if (points.length < 3) return 0
+
+  let area = 0
+  for (let index = 0; index < points.length; index += 1) {
+    const current = points[index]
+    const next = points[(index + 1) % points.length]
+    area += current.x * next.y - next.x * current.y
+  }
+
+  return area / 2
+}
+
+function rotatePoints(points, offset) {
+  return points.map((_, index) => points[(index + offset) % points.length])
+}
+
+function reverseRing(ring) {
+  return {
+    ...ring,
+    points: [...ring.points].reverse(),
+    features: [...ring.features].reverse()
+  }
+}
+
+function alignRingWinding(fromRing, toRing) {
+  const fromArea = signedPolygonArea(fromRing.points)
+  const toArea = signedPolygonArea(toRing.points)
+
+  if (!fromArea || !toArea || Math.sign(fromArea) === Math.sign(toArea)) return toRing
+  return reverseRing(toRing)
+}
+
+function normalizeAngle(angle) {
+  const circle = Math.PI * 2
+  return ((angle % circle) + circle) % circle
+}
+
+function circularAngleDistance(a, b) {
+  const direct = Math.abs(normalizeAngle(a) - normalizeAngle(b))
+  return Math.min(direct, Math.PI * 2 - direct)
+}
+
+function pointCenter(points) {
+  const xs = points.map((point) => point.x)
+  const ys = points.map((point) => point.y)
+
+  return {
+    x: (Math.min(...xs) + Math.max(...xs)) / 2,
+    y: (Math.min(...ys) + Math.max(...ys)) / 2
+  }
+}
+
+function radializeRing(ring) {
+  const center = pointCenter(ring.points)
+  const polarPoints = ring.points.map((point) => ({
+    point,
+    angle: normalizeAngle(Math.atan2(point.y - center.y, point.x - center.x)),
+    radius: Math.hypot(point.x - center.x, point.y - center.y)
+  }))
+  const points = Array.from({ length: ring.points.length }, (_, index) => {
+    const angle = (Math.PI * 2 * index) / ring.points.length
+    const nearest = polarPoints.reduce((best, candidate) => {
+      const distance = circularAngleDistance(candidate.angle, angle)
+      if (distance < best.distance) return { ...candidate, distance }
+      if (distance === best.distance && candidate.radius > best.radius) return { ...candidate, distance }
+      return best
+    }, { point: center, radius: 0, distance: Number.POSITIVE_INFINITY })
+
+    return {
+      x: center.x + Math.cos(angle) * nearest.radius,
+      y: center.y + Math.sin(angle) * nearest.radius
+    }
+  })
+
+  return {
+    ...ring,
+    points,
+    features: featureScores(points)
+  }
+}
+
+function orientation(a, b, c) {
+  const value = (b.y - a.y) * (c.x - b.x) - (b.x - a.x) * (c.y - b.y)
+  if (Math.abs(value) < 1e-6) return 0
+  return value > 0 ? 1 : 2
+}
+
+function onSegment(a, b, c) {
+  return (
+    b.x <= Math.max(a.x, c.x) + 1e-6 &&
+    b.x + 1e-6 >= Math.min(a.x, c.x) &&
+    b.y <= Math.max(a.y, c.y) + 1e-6 &&
+    b.y + 1e-6 >= Math.min(a.y, c.y)
+  )
+}
+
+function segmentsIntersect(a, b, c, d) {
+  if (
+    Math.max(a.x, b.x) + 1e-6 < Math.min(c.x, d.x) ||
+    Math.max(c.x, d.x) + 1e-6 < Math.min(a.x, b.x) ||
+    Math.max(a.y, b.y) + 1e-6 < Math.min(c.y, d.y) ||
+    Math.max(c.y, d.y) + 1e-6 < Math.min(a.y, b.y)
+  ) {
+    return false
+  }
+
+  const o1 = orientation(a, b, c)
+  const o2 = orientation(a, b, d)
+  const o3 = orientation(c, d, a)
+  const o4 = orientation(c, d, b)
+
+  if (o1 !== o2 && o3 !== o4) return true
+  if (o1 === 0 && onSegment(a, c, b)) return true
+  if (o2 === 0 && onSegment(a, d, b)) return true
+  if (o3 === 0 && onSegment(c, a, d)) return true
+  if (o4 === 0 && onSegment(c, b, d)) return true
+  return false
+}
+
+function nearlySamePoint(a, b) {
+  return Math.hypot(a.x - b.x, a.y - b.y) < 1e-4
+}
+
+function selfIntersectionCount(points) {
+  let count = 0
+
+  for (let aIndex = 0; aIndex < points.length; aIndex += 1) {
+    const aStart = points[aIndex]
+    const aEnd = points[(aIndex + 1) % points.length]
+
+    for (let bIndex = aIndex + 1; bIndex < points.length; bIndex += 1) {
+      const adjacent = (
+        bIndex === aIndex ||
+        bIndex === (aIndex + 1) % points.length ||
+        aIndex === (bIndex + 1) % points.length
+      )
+      if (adjacent) continue
+
+      const bStart = points[bIndex]
+      const bEnd = points[(bIndex + 1) % points.length]
+      if (
+        nearlySamePoint(aStart, bStart) ||
+        nearlySamePoint(aStart, bEnd) ||
+        nearlySamePoint(aEnd, bStart) ||
+        nearlySamePoint(aEnd, bEnd)
+      ) continue
+      if (segmentsIntersect(aStart, aEnd, bStart, bEnd)) count += 1
+    }
+  }
+
+  return count
+}
+
+function untanglePolygon(points, maxPasses = 24) {
+  const result = points.map((point) => ({ ...point }))
+
+  for (let pass = 0; pass < maxPasses; pass += 1) {
+    let changed = false
+
+    for (let aIndex = 0; aIndex < result.length && !changed; aIndex += 1) {
+      const aStart = result[aIndex]
+      const aEnd = result[(aIndex + 1) % result.length]
+
+      for (let bIndex = aIndex + 2; bIndex < result.length; bIndex += 1) {
+        if (aIndex === 0 && bIndex === result.length - 1) continue
+
+        const bStart = result[bIndex]
+        const bEnd = result[(bIndex + 1) % result.length]
+        if (
+          nearlySamePoint(aStart, bStart) ||
+          nearlySamePoint(aStart, bEnd) ||
+          nearlySamePoint(aEnd, bStart) ||
+          nearlySamePoint(aEnd, bEnd)
+        ) continue
+
+        if (segmentsIntersect(aStart, aEnd, bStart, bEnd)) {
+          const reversed = result.slice(aIndex + 1, bIndex + 1).reverse()
+          result.splice(aIndex + 1, bIndex - aIndex, ...reversed)
+          changed = true
+          break
+        }
+      }
+    }
+
+    if (!changed) break
+  }
+
+  return result
+}
+
+function interpolatePoints(fromPoints, toPoints, amount) {
+  return fromPoints.map((point, index) => {
+    const target = toPoints[index]
+    return {
+      x: point.x + (target.x - point.x) * amount,
+      y: point.y + (target.y - point.y) * amount
+    }
+  })
+}
+
+function normalizeAlignment(alignment, fromRing, label) {
+  const fromPoints = alignment.fromPoints ?? fromRing.points
+  const points = alignment.points
+  const length = Math.min(fromPoints.length, points.length)
+
+  return {
+    ...alignment,
+    label,
+    fromPoints: fromPoints.slice(0, length),
+    points: points.slice(0, length),
+    cost: alignment.cost ?? 0
+  }
+}
+
+function candidateAlignments(fromRing, toRing) {
+  const candidates = [
+    normalizeAlignment(alignRings(fromRing, toRing), fromRing, 'arc'),
+    normalizeAlignment(alignRingsByExtrema(fromRing, toRing), fromRing, 'extrema'),
+    normalizeAlignment(alignRingsByProcrustes(fromRing, toRing), fromRing, 'procrustes'),
+    normalizeAlignment(alignRingsByHybrid(fromRing, toRing), fromRing, 'hybrid'),
+    normalizeAlignment(alignRingsByWindingSafe(fromRing, toRing), fromRing, 'winding-safe'),
+    normalizeAlignment(alignRingsByDtw(fromRing, toRing, {
+      normalizeDistance: true,
+      useFeatures: true,
+      distanceWeight: 7200,
+      featureWeight: 1800,
+      warpPenalty: 900,
+      offsetStep: 2
+    }), fromRing, 'dtw-fit')
+  ]
+  const seen = new Set()
+
+  return candidates.filter((candidate) => {
+    const first = candidate.points[0] ?? { x: 0, y: 0 }
+    const key = `${candidate.label}:${candidate.points.length}:${Math.round(first.x)}:${Math.round(first.y)}`
+    if (seen.has(key)) return false
+    seen.add(key)
+    return candidate.points.length >= 3
+  })
+}
+
+function foldPenaltyForAlignment(alignment) {
+  const fromArea = signedPolygonArea(alignment.fromPoints)
+  const toArea = signedPolygonArea(alignment.points)
+  const fromSign = Math.sign(fromArea)
+  const toSign = Math.sign(toArea)
+  const minEndpointArea = Math.max(1, Math.min(Math.abs(fromArea), Math.abs(toArea)))
+  let penalty = 0
+  let maxIntersections = 0
+  let minAreaRatio = 1
+
+  if (fromSign && toSign && fromSign !== toSign) penalty += 900000000
+
+  for (const amount of [0.1, 0.125, 0.2, 0.25, 0.3, 0.375, 0.4, 0.5, 0.6, 0.625, 0.7, 0.75, 0.8, 0.875, 0.9]) {
+    const rawPoints = interpolatePoints(alignment.fromPoints, alignment.points, amount)
+    const rawIntersections = selfIntersectionCount(rawPoints)
+    const points = rawIntersections ? untanglePolygon(rawPoints) : rawPoints
+    const areaRatio = Math.abs(signedPolygonArea(points)) / minEndpointArea
+    const intersections = selfIntersectionCount(points)
+    minAreaRatio = Math.min(minAreaRatio, areaRatio)
+    maxIntersections = Math.max(maxIntersections, intersections)
+
+    if (rawIntersections) penalty += rawIntersections * 180000000
+    if (intersections) penalty += intersections * 360000000
+    if (areaRatio < 0.16) penalty += (0.16 - areaRatio) * 120000000
+  }
+
+  return { penalty, maxIntersections, minAreaRatio }
+}
+
+function foldSafetyStats(fromPoints, toPoints) {
+  const checkpoints = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
+  let intersections = 0
+  let minimumArea = Number.POSITIVE_INFINITY
+
+  for (const amount of checkpoints) {
+    const points = interpolatePoints(fromPoints, toPoints, amount)
+    intersections += selfIntersectionCount(points)
+    minimumArea = Math.min(minimumArea, Math.abs(signedPolygonArea(points)))
+  }
+
+  return { intersections, minimumArea }
+}
+
+function foldSafeTravelLength(fromPoints, toPoints) {
+  return fromPoints.reduce((sum, point, index) => {
+    const target = toPoints[index]
+    return sum + Math.hypot(point.x - target.x, point.y - target.y)
+  }, 0)
+}
+
+function pointSpread(points) {
+  const xs = points.map((point) => point.x)
+  const ys = points.map((point) => point.y)
+
+  return Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) || 1
+}
+
+function foldSafeTravelStats(fromPoints, toPoints) {
+  const distances = fromPoints.map((point, index) => {
+    const target = toPoints[index]
+    return Math.hypot(point.x - target.x, point.y - target.y)
+  })
+  const total = distances.reduce((sum, distance) => sum + distance, 0)
+  const max = Math.max(...distances)
+  const mean = total / distances.length
+  const variance = distances.reduce((sum, distance) => {
+    const delta = distance - mean
+    return sum + delta * delta
+  }, 0) / distances.length
+
+  return {
+    total,
+    max,
+    deviation: Math.sqrt(variance),
+    spread: Math.max(pointSpread(fromPoints), pointSpread(toPoints), 1)
+  }
+}
+
+function foldSafeCost(fromRing, toPoints, toFeatures) {
+  const normalizedFrom = normalizedPoints(fromRing.points)
+  const normalizedTo = normalizedPoints(toPoints)
+  const stats = foldSafetyStats(fromRing.points, toPoints)
+  const travel = foldSafeTravelStats(fromRing.points, toPoints)
+  const sourceArea = Math.abs(signedPolygonArea(fromRing.points))
+  const targetArea = Math.abs(signedPolygonArea(toPoints))
+  const minimumUsefulArea = Math.min(sourceArea, targetArea) * 0.025
+  let shapeCost = 0
+
+  for (let index = 0; index < fromRing.points.length; index += 1) {
+    const distance = pointDistanceSquared(normalizedFrom[index], normalizedTo[index])
+    const featureDelta = fromRing.features[index] - toFeatures[index]
+    const tangentDelta = angleDistance(tangentScore(fromRing.points, index), tangentScore(toPoints, index))
+    shapeCost += distance * 7200 + featureDelta * featureDelta * 1800 + tangentDelta * 220
+  }
+
+  return {
+    safe: stats.intersections === 0 && stats.minimumArea > minimumUsefulArea,
+    intersections: stats.intersections,
+    cost: (
+      shapeCost / fromRing.points.length +
+      travel.total * 0.16 +
+      travel.max * 2.2 +
+      travel.deviation * 1.2 +
+      Math.max(0, travel.max - travel.spread * 0.72) * 12 +
+      stats.intersections * 1_000_000 +
+      (stats.minimumArea <= minimumUsefulArea ? 120_000 : 0)
+    )
+  }
+}
+
+function alignRingsByWindingSafe(fromRing, toRing) {
+  let best = {
+    cost: Number.POSITIVE_INFINITY,
+    points: toRing.points,
+    fromPoints: fromRing.points
+  }
+  let bestUnsafe = best
+
+  for (let offset = 0; offset < toRing.points.length; offset += 1) {
+    const rotatedPoints = rotatePoints(toRing.points, offset)
+    const rotatedFeatures = rotatePoints(toRing.features, offset)
+    const candidate = foldSafeCost(fromRing, rotatedPoints, rotatedFeatures)
+    const next = {
+      offset,
+      cost: candidate.cost,
+      intersections: candidate.intersections,
+      fromPoints: fromRing.points,
+      points: rotatedPoints
+    }
+
+    if (candidate.safe && candidate.cost < best.cost) best = next
+
+    if (
+      !Number.isFinite(bestUnsafe.cost) ||
+      candidate.intersections < bestUnsafe.intersections ||
+      (candidate.intersections === bestUnsafe.intersections && candidate.cost < bestUnsafe.cost)
+    ) {
+      bestUnsafe = next
+    }
+  }
+
+  return Number.isFinite(best.cost) ? best : bestUnsafe
+}
+
+function alignRingsByDtwWinding(fromRing, toRing) {
+  const winding = alignRingsByWindingSafe(fromRing, toRing)
+  const costRing = {
+    points: winding.points,
+    features: featureScores(winding.points)
+  }
+  const alignment = dtwAlign(
+    normalizedPoints(fromRing.points),
+    normalizedPoints(costRing.points),
+    fromRing.features,
+    costRing.features,
+    {
+      useFeatures: true,
+      normalizeDistance: true,
+      distanceWeight: 7200,
+      featureWeight: 1800,
+      warpPenalty: 2600,
+      bandRatio: 0.16
+    }
+  )
+  const fromPoints = alignment.pairs.map(([fromIndex]) => fromRing.points[fromIndex])
+  const points = alignment.pairs.map(([, toIndex]) => costRing.points[toIndex])
+  const travel = foldSafeTravelStats(fromPoints, points)
+  const fold = foldPenaltyForAlignment({
+    fromPoints,
+    points,
+    cost: alignment.cost
+  })
+  const score = (
+    alignment.cost +
+    winding.cost * 0.42 +
+    travel.max * 3.8 +
+    travel.deviation * 1.6 +
+    fold.penalty
+  )
+
+  if (fold.maxIntersections > 0 || fold.minAreaRatio < 0.16) {
+    return {
+      ...winding,
+      cost: winding.cost + score
+    }
+  }
+
+  return {
+    ...winding,
+    cost: score,
+    fromPoints,
+    points,
+    anchors: alignment.pairs.length
+  }
+}
+
+function fitAlignmentScore(fromRing, alignment, options = {}) {
+  const fromPoints = alignment.fromPoints ?? fromRing.points
+  const toPoints = alignment.points
+  const normalizedFrom = normalizedPoints(fromPoints)
+  const normalizedTo = normalizedPoints(toPoints)
+  const fromFeatures = featureScores(fromPoints)
+  const toFeatures = featureScores(toPoints)
+  const travel = foldSafeTravelStats(fromPoints, toPoints)
+  const fold = foldPenaltyForAlignment({ fromPoints, points: toPoints, cost: alignment.cost })
+  let shapeCost = 0
+
+  for (let index = 0; index < fromPoints.length; index += 1) {
+    const targetIndex = Math.min(index, toPoints.length - 1)
+    const distance = pointDistanceSquared(normalizedFrom[index], normalizedTo[targetIndex])
+    const featureDelta = fromFeatures[index] - toFeatures[targetIndex]
+    const tangentDelta = angleDistance(tangentScore(fromPoints, index), tangentScore(toPoints, targetIndex))
+    shapeCost += distance * 5200 + featureDelta * featureDelta * 2600 + tangentDelta * 240
+  }
+
+  const spread = Math.max(travel.spread, 1)
+  const maxTravelPenalty = Math.max(0, travel.max - spread * 0.62) * 18
+  const areaPenalty = fold.minAreaRatio < 0.22 ? (0.22 - fold.minAreaRatio) * 350000 : 0
+
+  return {
+    score: (
+      shapeCost / fromPoints.length +
+      (alignment.cost ?? 0) * (options.alignmentWeight ?? 0.32) +
+      travel.total * 0.11 +
+      travel.max * 2.8 +
+      travel.deviation * 1.9 +
+      maxTravelPenalty +
+      fold.penalty +
+      areaPenalty
+    ),
+    fold,
+    travel
+  }
+}
+
+function alignRingsByFitShape(fromRing, toRing) {
+  const candidates = [
+    normalizeAlignment(alignRings(fromRing, toRing), fromRing, 'arc'),
+    normalizeAlignment(alignRingsByExtrema(fromRing, toRing), fromRing, 'extrema'),
+    normalizeAlignment(alignRingsByCurvature(fromRing, toRing), fromRing, 'curvature'),
+    normalizeAlignment(alignRingsByProcrustes(fromRing, toRing), fromRing, 'procrustes'),
+    normalizeAlignment(alignRingsByHybrid(fromRing, toRing), fromRing, 'hybrid'),
+    normalizeAlignment(alignRingsByWindingSafe(fromRing, toRing), fromRing, 'winding-safe')
+  ]
+  let best = null
+
+  for (const candidate of candidates) {
+    const scored = fitAlignmentScore(fromRing, candidate)
+    const safe = scored.fold.maxIntersections === 0 && scored.fold.minAreaRatio >= 0.22
+    const next = {
+      ...candidate,
+      cost: scored.score,
+      intersections: scored.fold.maxIntersections,
+      fitStrategy: candidate.label
+    }
+
+    if (!best || (safe && !best.safe) || (safe === best.safe && scored.score < best.cost)) {
+      best = { ...next, safe }
+    }
+  }
+
+  return best
+}
+
+function alignRingsByFitDtw(fromRing, toRing) {
+  const fitted = alignRingsByFitShape(fromRing, toRing)
+  const targetRing = {
+    points: fitted.points,
+    features: featureScores(fitted.points)
+  }
+  const alignment = dtwAlign(
+    normalizedPoints(fromRing.points),
+    normalizedPoints(targetRing.points),
+    fromRing.features,
+    targetRing.features,
+    {
+      useFeatures: true,
+      normalizeDistance: true,
+      distanceWeight: 6800,
+      featureWeight: 2400,
+      warpPenalty: 3400,
+      bandRatio: 0.14
+    }
+  )
+  const refined = normalizeAlignment({
+    ...fitted,
+    cost: alignment.cost,
+    fromPoints: alignment.pairs.map(([fromIndex]) => fromRing.points[fromIndex]),
+    points: alignment.pairs.map(([, toIndex]) => targetRing.points[toIndex]),
+    anchors: alignment.pairs.length
+  }, fromRing, 'fit-dtw')
+  const fittedScore = fitAlignmentScore(fromRing, fitted, { alignmentWeight: 0.18 })
+  const refinedScore = fitAlignmentScore(fromRing, refined, { alignmentWeight: 0.18 })
+  const refinedSafe = refinedScore.fold.maxIntersections === 0 && refinedScore.fold.minAreaRatio >= 0.22
+  const refinedTravelAcceptable = refinedScore.travel.max <= fittedScore.travel.max * 1.18 + 8
+
+  if (refinedSafe && refinedTravelAcceptable && refinedScore.score <= fittedScore.score * 1.08) {
+    return {
+      ...refined,
+      cost: refinedScore.score,
+      fitStrategy: `dtw-${fitted.fitStrategy ?? 'fit'}`
+    }
+  }
+
+  return {
+    ...fitted,
+    cost: fittedScore.score
+  }
+}
+
+function alignRingsByFoldSafe(fromRing, toRing) {
+  const best = alignRingsByWindingSafe(fromRing, toRing)
+  if (Number.isFinite(best.cost) && best.intersections === 0) return best
+
+  const radialFrom = radializeRing(fromRing)
+  const radialTo = radializeRing(toRing)
+  const radialStats = foldSafetyStats(radialFrom.points, radialTo.points)
+
+  return {
+    cost: foldSafeTravelLength(radialFrom.points, radialTo.points) * 0.18 + radialStats.intersections * 1_000_000,
+    fromPoints: radialFrom.points,
+    points: radialTo.points,
+    intersections: radialStats.intersections
+  }
+}
+
 function ringToPath(points) {
   if (!points.length) return ''
 
@@ -997,7 +1570,7 @@ function buildPointInterpolator(from, to, pointMapping) {
   }
 
   const fromRing = sampleRing(from.d, pointCount)
-  const toRing = sampleRing(to.d, pointCount)
+  const toRing = alignRingWinding(fromRing, sampleRing(to.d, pointCount))
   const aligned = (() => {
     switch (pointMapping) {
       case 'feature':
@@ -1040,6 +1613,16 @@ function buildPointInterpolator(from, to, pointMapping) {
           warpPenalty: 500,
           offsetStep: 2
         })
+      case 'dtw-winding':
+        return alignRingsByDtwWinding(fromRing, toRing)
+      case 'fit-shape':
+        return alignRingsByFitShape(fromRing, toRing)
+      case 'fit-dtw':
+        return alignRingsByFitDtw(fromRing, toRing)
+      case 'winding-safe':
+        return alignRingsByWindingSafe(fromRing, toRing)
+      case 'fold-safe':
+        return alignRingsByFoldSafe(fromRing, toRing)
       case 'hybrid':
         return alignRingsByHybrid(fromRing, toRing)
       case 'arc':
@@ -1048,6 +1631,11 @@ function buildPointInterpolator(from, to, pointMapping) {
     }
   })()
   const fromPoints = aligned.fromPoints ?? fromRing.points
+  const repairFolds = pointMapping === 'fold-safe' ||
+    pointMapping === 'winding-safe' ||
+    pointMapping === 'dtw-winding' ||
+    pointMapping === 'fit-shape' ||
+    pointMapping === 'fit-dtw'
 
   return {
     cost: aligned.cost / fromPoints.length,
@@ -1061,7 +1649,7 @@ function buildPointInterpolator(from, to, pointMapping) {
         }
       })
 
-      return ringToPath(points)
+      return ringToPath(repairFolds && selfIntersectionCount(points) ? untanglePolygon(points) : points)
     }
   }
 }
