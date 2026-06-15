@@ -253,7 +253,13 @@ function createPart(path, clockwise = true) {
   return {
     d: oriented.pathData,
     area: Math.abs(path.area),
-    center: path.bounds.center.clone()
+    center: path.bounds.center.clone(),
+    bounds: {
+      x1: path.bounds.left,
+      y1: path.bounds.top,
+      x2: path.bounds.right,
+      y2: path.bounds.bottom
+    }
   }
 }
 
@@ -357,15 +363,15 @@ function matchShapeParts(fromParts, toParts) {
   const matches = []
   const usedFrom = new Set()
   const usedTo = new Set()
-  const pairCosts = fromParts.flatMap((from, fromIndex) =>
-    toParts.map((to, toIndex) => {
-      const distance = from.center.getDistance(to.center) / canvasSize
-      const areaRatio = Math.abs(Math.log((from.area + 1) / (to.area + 1)))
-      return { fromIndex, toIndex, cost: distance + areaRatio * 0.18 }
-    })
+  const fromDescriptors = partDescriptors(fromParts)
+  const toDescriptors = partDescriptors(toParts)
+  const pairCost = (fromIndex, toIndex) => partMatchCost(
+    fromParts[fromIndex],
+    toParts[toIndex],
+    fromDescriptors[fromIndex],
+    toDescriptors[toIndex]
   )
-
-  pairCosts.sort((a, b) => a.cost - b.cost)
+  const pairCosts = optimalPartPairs(fromParts.length, toParts.length, pairCost)
 
   for (const pair of pairCosts) {
     if (usedFrom.has(pair.fromIndex) || usedTo.has(pair.toIndex)) continue
@@ -376,17 +382,158 @@ function matchShapeParts(fromParts, toParts) {
 
   fromParts.forEach((from, fromIndex) => {
     if (!usedFrom.has(fromIndex)) {
-      matches.push({ from, to: { d: circlePath(from.center, 1.5), area: 1, center: from.center } })
+      matches.push({ from, to: ghostPartAt(from.center) })
     }
   })
 
   toParts.forEach((to, toIndex) => {
     if (!usedTo.has(toIndex)) {
-      matches.push({ from: { d: circlePath(to.center, 1.5), area: 1, center: to.center }, to })
+      matches.push({ from: ghostPartAt(to.center), to })
     }
   })
 
   return matches
+}
+
+function ghostPartAt(center) {
+  return {
+    d: circlePath(center, 1.5),
+    area: 1,
+    center,
+    bounds: {
+      x1: center.x - 1.5,
+      y1: center.y - 1.5,
+      x2: center.x + 1.5,
+      y2: center.y + 1.5
+    }
+  }
+}
+
+function partBounds(part) {
+  if (part.bounds) return part.bounds
+
+  const radius = Math.max(1.5, Math.sqrt((part.area || 1) / Math.PI))
+  return {
+    x1: part.center.x - radius,
+    y1: part.center.y - radius,
+    x2: part.center.x + radius,
+    y2: part.center.y + radius
+  }
+}
+
+function partsEnvelope(parts) {
+  const bounds = parts.map(partBounds)
+
+  return {
+    x1: Math.min(...bounds.map((bound) => bound.x1)),
+    y1: Math.min(...bounds.map((bound) => bound.y1)),
+    x2: Math.max(...bounds.map((bound) => bound.x2)),
+    y2: Math.max(...bounds.map((bound) => bound.y2))
+  }
+}
+
+function partDescriptors(parts) {
+  if (!parts.length) return []
+
+  const envelope = partsEnvelope(parts)
+  const envelopeWidth = Math.max(envelope.x2 - envelope.x1, 1)
+  const envelopeHeight = Math.max(envelope.y2 - envelope.y1, 1)
+  const totalArea = Math.max(parts.reduce((sum, part) => sum + part.area, 0), 1)
+  const yOrder = [...parts.keys()].sort((a, b) => parts[a].center.y - parts[b].center.y)
+  const xOrder = [...parts.keys()].sort((a, b) => parts[a].center.x - parts[b].center.x)
+  const yRanks = new Map(yOrder.map((partIndex, rank) => [partIndex, parts.length === 1 ? 0.5 : rank / (parts.length - 1)]))
+  const xRanks = new Map(xOrder.map((partIndex, rank) => [partIndex, parts.length === 1 ? 0.5 : rank / (parts.length - 1)]))
+
+  return parts.map((part, index) => {
+    const bounds = partBounds(part)
+
+    return {
+      relX: (part.center.x - envelope.x1) / envelopeWidth,
+      relY: (part.center.y - envelope.y1) / envelopeHeight,
+      relWidth: (bounds.x2 - bounds.x1) / envelopeWidth,
+      relHeight: (bounds.y2 - bounds.y1) / envelopeHeight,
+      areaShare: part.area / totalArea,
+      xRank: xRanks.get(index),
+      yRank: yRanks.get(index)
+    }
+  })
+}
+
+function partMatchCost(from, to, fromDescriptor, toDescriptor) {
+  const relXDelta = fromDescriptor.relX - toDescriptor.relX
+  const relYDelta = fromDescriptor.relY - toDescriptor.relY
+  const relWidthDelta = fromDescriptor.relWidth - toDescriptor.relWidth
+  const relHeightDelta = fromDescriptor.relHeight - toDescriptor.relHeight
+  const areaRatio = Math.abs(Math.log((from.area + 1) / (to.area + 1)))
+  const areaShareRatio = Math.abs(Math.log((fromDescriptor.areaShare + 0.01) / (toDescriptor.areaShare + 0.01)))
+  const absoluteDistance = Math.hypot(from.center.x - to.center.x, from.center.y - to.center.y) / canvasSize
+
+  return (
+    Math.abs(relYDelta) * 1.55 +
+    Math.abs(fromDescriptor.yRank - toDescriptor.yRank) * 0.8 +
+    Math.abs(relXDelta) * 0.7 +
+    Math.abs(fromDescriptor.xRank - toDescriptor.xRank) * 0.2 +
+    Math.hypot(relWidthDelta, relHeightDelta) * 0.45 +
+    areaShareRatio * 0.3 +
+    areaRatio * 0.16 +
+    absoluteDistance * 0.12
+  )
+}
+
+function optimalPartPairs(fromCount, toCount, pairCost) {
+  if (!fromCount || !toCount) return []
+  if (Math.min(fromCount, toCount) > 10) return greedyPartPairs(fromCount, toCount, pairCost)
+
+  const transposed = fromCount > toCount
+  const smallCount = transposed ? toCount : fromCount
+  const largeCount = transposed ? fromCount : toCount
+  let best = { cost: Number.POSITIVE_INFINITY, pairs: [] }
+
+  const visit = (smallIndex, usedLarge, pairs, cost) => {
+    if (cost >= best.cost) return
+
+    if (smallIndex === smallCount) {
+      best = { cost, pairs }
+      return
+    }
+
+    for (let largeIndex = 0; largeIndex < largeCount; largeIndex += 1) {
+      if (usedLarge.has(largeIndex)) continue
+
+      const fromIndex = transposed ? largeIndex : smallIndex
+      const toIndex = transposed ? smallIndex : largeIndex
+      const nextUsed = new Set(usedLarge)
+      nextUsed.add(largeIndex)
+      visit(
+        smallIndex + 1,
+        nextUsed,
+        [...pairs, { fromIndex, toIndex, cost: pairCost(fromIndex, toIndex) }],
+        cost + pairCost(fromIndex, toIndex)
+      )
+    }
+  }
+
+  visit(0, new Set(), [], 0)
+  return best.pairs.sort((a, b) => a.fromIndex - b.fromIndex)
+}
+
+function greedyPartPairs(fromCount, toCount, pairCost) {
+  const pairs = []
+  const usedFrom = new Set()
+  const usedTo = new Set()
+  const candidates = Array.from({ length: fromCount }, (_, fromIndex) => (
+    Array.from({ length: toCount }, (_, toIndex) => ({ fromIndex, toIndex, cost: pairCost(fromIndex, toIndex) }))
+  )).flat().sort((a, b) => a.cost - b.cost)
+
+  for (const candidate of candidates) {
+    if (usedFrom.has(candidate.fromIndex) || usedTo.has(candidate.toIndex)) continue
+    usedFrom.add(candidate.fromIndex)
+    usedTo.add(candidate.toIndex)
+    pairs.push(candidate)
+    if (pairs.length >= Math.min(fromCount, toCount)) break
+  }
+
+  return pairs.sort((a, b) => a.fromIndex - b.fromIndex)
 }
 
 function pointDistanceSquared(a, b) {

@@ -21,7 +21,7 @@ async function loadFont(url) {
 
 function pointsFromLinearPath(pathData) {
   const points = []
-  const pattern = /[ML](-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)/g
+  const pattern = /[ML]\s*(-?\d+(?:\.\d+)?)[,\s]+(-?\d+(?:\.\d+)?)/g
   let match = pattern.exec(pathData)
 
   while (match) {
@@ -113,6 +113,11 @@ function assertWithinBounds(points, bounds, padding, label) {
     assert.ok(point.y >= bounds.y1 - padding, `${label} exceeded top bound`)
     assert.ok(point.y <= bounds.y2 + padding, `${label} exceeded bottom bound`)
   }
+}
+
+function centerYForPath(pathData) {
+  const bounds = boundsFor(pointsFromLinearPath(pathData))
+  return (bounds.y1 + bounds.y2) / 2
 }
 
 function minimumDistanceTo(points, target) {
@@ -217,6 +222,44 @@ function syntheticSharpCornerPair() {
   return { from, to }
 }
 
+function syntheticSwappedIContourPair() {
+  const fontForCommands = (commands) => ({
+    unitsPerEm: 1000,
+    charToGlyph: () => ({
+      index: 1,
+      advanceWidth: 1000,
+      getPath: () => ({ commands })
+    }),
+    getKerningValue: () => 0
+  })
+  const from = textPath(fontForCommands([
+    { type: 'M', x: 455, y: 100 },
+    { type: 'L', x: 545, y: 100 },
+    { type: 'L', x: 545, y: 205 },
+    { type: 'L', x: 455, y: 205 },
+    { type: 'Z' },
+    { type: 'M', x: 460, y: 320 },
+    { type: 'L', x: 540, y: 320 },
+    { type: 'L', x: 540, y: 900 },
+    { type: 'L', x: 460, y: 900 },
+    { type: 'Z' }
+  ]), 'i')
+  const to = textPath(fontForCommands([
+    { type: 'M', x: 470, y: 335 },
+    { type: 'L', x: 530, y: 335 },
+    { type: 'L', x: 530, y: 895 },
+    { type: 'L', x: 470, y: 895 },
+    { type: 'Z' },
+    { type: 'M', x: 448, y: 92 },
+    { type: 'L', x: 552, y: 92 },
+    { type: 'L', x: 552, y: 212 },
+    { type: 'L', x: 448, y: 212 },
+    { type: 'Z' }
+  ]), 'i')
+
+  return { from, to }
+}
+
 test('fit mappers are available', () => {
   assert.ok(pointMappingOptions.some((option) => option.value === 'fit-shape' && option.label === 'Fit shape'))
   assert.ok(pointMappingOptions.some((option) => option.value === 'fit-dtw' && option.label === 'Fit DTW'))
@@ -231,6 +274,21 @@ test('dtw preserves explicit sharp vertices while sampling', () => {
 
   assertContainsCorners(start, pointsFromLinearPath(from.glyphs[0].d), 0.02, 'dtw start')
   assertContainsCorners(end, pointsFromLinearPath(to.glyphs[0].d), 0.02, 'dtw end')
+})
+
+test('all mappers match swapped i dot and stem by relative contour position', () => {
+  const { from, to } = syntheticSwappedIContourPair()
+
+  for (const { value: mapper } of pointMappingOptions) {
+    const interpolator = buildTextInterpolator(from, to, 'raw', mapper)
+    const middleFills = interpolator.interpolate(50).glyphs[0].fills
+
+    assert.equal(middleFills.length, 2, `${mapper} contour count changed`)
+    assert.ok(
+      centerYForPath(middleFills[0]) < centerYForPath(middleFills[1]),
+      `${mapper} matched upper dot to lower stem`
+    )
+  }
 })
 
 test('fit mappers handle Encode Sans to ABeeZee lowercase a without folds', async () => {
