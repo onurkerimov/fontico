@@ -10,7 +10,8 @@ import {
   alignContours,
   analyzeGlyph,
   curvesToPath,
-  interpolateCurves
+  interpolateCurves,
+  pairSpanCorners
 } from '../src/skeleton-corners.js'
 
 const KAPPA = 0.5522847498
@@ -298,4 +299,109 @@ test('skeleton-curves falls back without throwing when no curve mapping exists',
   }
 
   assert.equal(curvesToPath([]), '')
+})
+
+test('corners of a counter are detected, paired and stay hard nodes', () => {
+  const outer = [{ x: 100, y: 100 }, { x: 900, y: 100 }, { x: 900, y: 900 }, { x: 100, y: 900 }]
+  const squareHole = [{ x: 300, y: 700 }, { x: 700, y: 700 }, { x: 700, y: 300 }, { x: 300, y: 300 }]
+  const skewHole = [{ x: 300, y: 700 }, { x: 700, y: 720 }, { x: 720, y: 300 }, { x: 320, y: 280 }]
+  const from = analyzeGlyph([{ points: outer, hole: false }, { points: squareHole, hole: true }])
+  const to = analyzeGlyph([{ points: outer, hole: false }, { points: skewHole, hole: true }])
+
+  for (const glyph of [from, to]) {
+    const corners = glyph.contours[1].features.filter((feature) => feature.kind === 'corner')
+    assert.equal(corners.length, 4)
+    // Seen from the ink, the corners of a counter are concave, and "out"
+    // points into the counter.
+    assert.ok(corners.every((corner) => !corner.convex))
+    for (const corner of corners) {
+      assert.ok((500 - corner.point.x) * corner.out.x + (500 - corner.point.y) * corner.out.y > 0)
+    }
+  }
+
+  const aligned = alignContours(from, 1, to, 1, { count: 96, curves: true })
+  assert.equal(aligned.pairs.filter((pair) => pair.from.kind === 'corner' && pair.to.kind === 'corner').length, 4)
+  for (const pair of aligned.pairs) {
+    assert.ok(Math.hypot(pair.from.point.x - pair.to.point.x, pair.from.point.y - pair.to.point.y) < 40)
+  }
+
+  for (const amount of [0.25, 0.5, 0.75]) {
+    const pieces = interpolateCurves(aligned.curves, amount)
+    const angles = jointAngles(pieces)
+    const hard = angles.map((angle, index) => ({ angle, index })).filter((joint) => joint.angle > 30)
+    assert.equal(hard.length, 4, `counter must keep four corners at ${amount}`)
+    for (const joint of hard) {
+      assert.ok(Math.abs(joint.angle - 90) < 8, `corner angle ${joint.angle}`)
+      assert.equal(aligned.curves.smooth[joint.index], false, 'a corner joint is never realigned')
+    }
+    assert.ok(angles.filter((angle) => angle <= 30).every((angle) => angle < 1), 'no chamfer bends beside the corners')
+  }
+})
+
+test('a corner facing a rounded corner stays one corner that opens up', () => {
+  const sharp = [
+    line({ x: 200, y: 800 }, { x: 200, y: 200 }),
+    line({ x: 200, y: 200 }, { x: 800, y: 200 }),
+    line({ x: 800, y: 200 }, { x: 800, y: 800 }),
+    line({ x: 800, y: 800 }, { x: 200, y: 800 })
+  ]
+  const radius = 50
+  const rounded = [
+    line({ x: 200, y: 800 }, { x: 200, y: 200 }),
+    line({ x: 200, y: 200 }, { x: 800 - radius, y: 200 }),
+    [800 - radius, 200, 800 - radius + radius * KAPPA, 200, 800, 200 + radius - radius * KAPPA, 800, 200 + radius],
+    line({ x: 800, y: 200 + radius }, { x: 800, y: 800 }),
+    line({ x: 800, y: 800 }, { x: 200, y: 800 })
+  ]
+  const from = analyzeGlyph([contourFromCurves(sharp)])
+  const to = analyzeGlyph([contourFromCurves(rounded)])
+  const kinds = (glyph) => glyph.contours[0].features.map((feature) => feature.kind)
+  assert.equal(kinds(from).filter((kind) => kind === 'corner').length, 4)
+  assert.equal(kinds(to).filter((kind) => kind === 'corner').length, 3)
+  const softCorners = to.contours[0].features.filter((feature) => feature.kind === 'soft')
+  assert.equal(softCorners.length, 1, 'the rounded corner is found as a soft corner')
+  const apex = softCorners[0].point
+  assert.ok(Math.hypot(apex.x - 785, apex.y - 215) < 12, `apex at ${apex.x},${apex.y}`)
+
+  const aligned = alignContours(from, 0, to, 0, { count: 96, curves: true })
+  const mixed = aligned.pairs.filter((pair) => pair.from.kind === 'corner' && pair.to.kind === 'soft')
+  assert.equal(mixed.length, 1, 'the sharp corner is paired with the apex of the rounded one')
+  assert.deepEqual({ x: mixed[0].from.point.x, y: mixed[0].from.point.y }, { x: 800, y: 200 })
+
+  // Without the pairing the corner lands beside the bend: two bends, a chamfer.
+  const unpaired = alignContours(from, 0, to, 0, { count: 96, curves: true, spanCorners: false })
+  assert.equal(unpaired.pairs.some((pair) => pair.to.kind === 'soft'), false)
+
+  let previous = 90
+  for (const amount of [0.2, 0.5, 0.8]) {
+    const pieces = interpolateCurves(aligned.curves, amount)
+    const angles = jointAngles(pieces)
+    const kinks = angles.map((angle, index) => ({ angle, index })).filter((joint) => joint.angle > 3)
+    assert.equal(kinks.length, 4, `expected four corner nodes at ${amount}, got ${kinks.map((kink) => kink.angle.toFixed(0))}`)
+    const opening = kinks.filter((kink) => Math.abs(kink.angle - 90) > 5)
+    assert.equal(opening.length, 1, 'only the one-sided corner changes its angle')
+    const node = pieces[opening[0].index]
+    const expected = { x: 800 + (apex.x - 800) * amount, y: 200 + (apex.y - 200) * amount }
+    assert.ok(Math.hypot(node[0] - expected.x, node[1] - expected.y) < 2, 'it travels straight from the corner to the apex')
+    // It is a real corner node whose angle opens towards a straight line.
+    assert.equal(aligned.curves.smooth[opening[0].index], false)
+    assert.ok(opening[0].angle < previous && opening[0].angle > 5, `corner angle ${opening[0].angle} at ${amount}`)
+    previous = opening[0].angle
+  }
+})
+
+test('pairSpanCorners pairs leftover corners that turn the same way at a similar place', () => {
+  const corner = (arc, convex, out) => ({ kind: 'corner', arc, convex, out, point: { x: arc, y: 0 }, angle: 1.5 })
+  const up = { x: 0, y: -1 }
+  const down = { x: 0, y: 1 }
+  const from = { total: 1000, features: [corner(0, true, up), corner(300, false, up), corner(500, true, up), corner(800, true, down)] }
+  const to = { total: 2000, features: [corner(0, true, up), corner(640, false, up), corner(1000, true, up), corner(1200, false, down), corner(1900, true, up)] }
+  const anchors = [{ from: 0, to: 0 }, { from: 2, to: 2 }]
+  const extra = pairSpanCorners(from, to, anchors)
+  // 300/500 and 640/1000 are the same fraction of their span and both concave.
+  assert.deepEqual(extra.map((pair) => [pair.from, pair.to]), [[1, 1]])
+  // In the second span one leftover turns the other way and the other one
+  // sits at the far end of the span: neither is a partner.
+  assert.equal(pairSpanCorners(from, to, anchors, { reach: 0.05 }).length, 1)
+  assert.deepEqual(pairSpanCorners(from, to, []), [])
 })

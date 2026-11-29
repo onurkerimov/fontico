@@ -22,6 +22,7 @@ const DEFAULTS = {
   resolution: 150,
   cornerWindow: 0.015,
   cornerAngle: 0.52,
+  softAngle: 0.7,
   sharpAngle: 0.35,
   extremaWindow: 0.06,
   extremaDepth: 0.012,
@@ -290,7 +291,38 @@ export function detectCorners(rawPoints, { size, hole = false, ...overrides } = 
     }
   }
 
-  const features = [...corners, ...extrema].sort((a, b) => a.arc - b.arc)
+  // Soft corners: tight bends that are not sharp enough to be corners (a
+  // bracketed join, a rounded terminal). They never anchor on their own, but
+  // a real corner of the other outline may be paired with one, so it lands on
+  // the apex of the bend instead of somewhere along it.
+  const soft = []
+  const softWindow = Math.min(window * 5, total / 8)
+  if (softWindow > window * 1.5) {
+    const softCandidates = []
+    for (let index = 0; index < count; index += 1) {
+      if (coarse[index].angle >= options.cornerAngle) continue
+      const turn = turnAt(points, cum, cum[index], softWindow)
+      if (turn.angle >= options.softAngle) softCandidates.push({ index, turn })
+    }
+    softCandidates.sort((a, b) => b.turn.angle - a.turn.angle || a.index - b.index)
+    for (const candidate of softCandidates) {
+      const arc = cum[candidate.index]
+      if (corners.some((corner) => arcDistance(corner.arc, arc, total) < softWindow)) continue
+      if (soft.some((other) => arcDistance(other.arc, arc, total) < softWindow * 1.5)) continue
+      const convex = inkConvex(candidate.turn.cross)
+      soft.push({
+        kind: 'soft',
+        index: candidate.index,
+        arc,
+        point: points[candidate.index],
+        angle: candidate.turn.angle,
+        convex,
+        out: convex ? candidate.turn.away : { x: -candidate.turn.away.x, y: -candidate.turn.away.y }
+      })
+    }
+  }
+
+  const features = [...corners, ...extrema, ...soft].sort((a, b) => a.arc - b.arc)
   return { points, cum, features, sharp, sharpIndex }
 }
 
@@ -935,7 +967,7 @@ function clampVector(vector, limit) {
 
 // Cost of pairing two features by their skeleton-relative descriptors.
 export function featureCost(from, to, branchMap = null, overrides = {}) {
-  if (from.kind !== to.kind) return Infinity
+  if (from.kind !== to.kind || from.kind === 'soft') return Infinity
   const weights = { ...DEFAULTS.weights, ...(overrides.weights ?? {}) }
   const a = from.skeleton
   const b = to.skeleton
@@ -1644,6 +1676,76 @@ export function curvesToPath(pieces) {
   return parts.join(' ')
 }
 
+// Second matching pass, inside each span between two anchors: corners that the
+// skeleton descriptors left unpaired are paired with each other when they turn
+// the same way and sit at a similar place along the span. Without this, a
+// corner that both outlines have (typically an inner corner of a counter or a
+// stroke junction) lands on a smooth stretch of the other outline, and the
+// in-between shape shows two half corners, which reads as a chamfer.
+// Returns extra [{ from, to, cost }] index pairs.
+export function pairSpanCorners(from, to, pairs, { reach = 0.2 } = {}) {
+  if (!pairs.length) return []
+  const anchors = pairs
+    .map((pair) => ({ fromArc: from.features[pair.from].arc, toArc: to.features[pair.to].arc }))
+    .sort((a, b) => a.fromArc - b.fromArc)
+  const usedFrom = new Set(pairs.map((pair) => pair.from))
+  const usedTo = new Set(pairs.map((pair) => pair.to))
+  const extra = []
+
+  for (let index = 0; index < anchors.length; index += 1) {
+    const current = anchors[index]
+    const next = anchors[(index + 1) % anchors.length]
+    const fromLength = anchors.length === 1 ? from.total : spanLength(current.fromArc, next.fromArc, from.total)
+    const toLength = anchors.length === 1 ? to.total : spanLength(current.toArc, next.toArc, to.total)
+    const inside = (shape, used, startArc, length) => shape.features
+      .map((feature, featureIndex) => {
+        let offset = feature.arc - startArc
+        if (offset < 0) offset += shape.total
+        return { feature, featureIndex, fraction: offset / length, offset }
+      })
+      .filter((entry) => (
+        entry.feature.kind !== 'extremum' && !used.has(entry.featureIndex) &&
+        entry.offset > 1e-6 && entry.offset < length - 1e-6
+      ))
+      .sort((a, b) => a.fraction - b.fraction)
+    const left = inside(from, usedFrom, current.fromArc, fromLength)
+    const right = inside(to, usedTo, current.toArc, toLength)
+    if (!left.length || !right.length) continue
+
+    const gain = (a, b) => {
+      if (a.feature.kind === 'soft' && b.feature.kind === 'soft') return 0
+      if (a.feature.convex !== b.feature.convex) return 0
+      if (a.feature.out.x * b.feature.out.x + a.feature.out.y * b.feature.out.y < 0.2) return 0
+      const distance = Math.abs(a.fraction - b.fraction)
+      return distance < reach ? reach - distance + 0.01 : 0
+    }
+    const table = Array.from({ length: left.length + 1 }, () => new Float64Array(right.length + 1))
+    for (let i = 1; i <= left.length; i += 1) {
+      for (let j = 1; j <= right.length; j += 1) {
+        const g = gain(left[i - 1], right[j - 1])
+        table[i][j] = Math.max(table[i - 1][j], table[i][j - 1], g > 0 ? table[i - 1][j - 1] + g : 0)
+      }
+    }
+    let i = left.length
+    let j = right.length
+    while (i > 0 && j > 0) {
+      const g = gain(left[i - 1], right[j - 1])
+      if (g > 0 && Math.abs(table[i][j] - (table[i - 1][j - 1] + g)) < 1e-12) {
+        extra.push({
+          from: left[i - 1].featureIndex,
+          to: right[j - 1].featureIndex,
+          cost: 0.9 + Math.abs(left[i - 1].fraction - right[j - 1].fraction)
+        })
+        i -= 1
+        j -= 1
+      } else if (table[i - 1][j] >= table[i][j - 1]) i -= 1
+      else j -= 1
+    }
+  }
+
+  return extra
+}
+
 // Full pipeline for one pair of contours taken from two analysed glyphs.
 // Returns null when no usable anchors exist (caller should fall back).
 export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 96, drop = 0, curves = false, ...overrides } = {}) {
@@ -1655,6 +1757,7 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
 
   const branchMap = matchBranches(fromGlyph.skeleton, toGlyph.skeleton)
   let pairs = matchFeatures(from.features, to.features, branchMap, overrides)
+  if (overrides.spanCorners !== false) pairs = [...pairs, ...pairSpanCorners(from, to, pairs)]
   for (let removed = 0; removed < drop && pairs.length > 1; removed += 1) {
     let worst = 0
     pairs.forEach((pair, index) => {
