@@ -1,6 +1,7 @@
 import opentype from 'opentype.js'
 import paper from 'paper'
 import { buildVariableFont } from './variable-font.js'
+import { mergeGridStructure } from './grid-structure.js'
 import {
   alignContours,
   alignGlyphs,
@@ -439,6 +440,7 @@ function matchShapeParts(fromParts, toParts) {
 
 function ghostPartAt(center) {
   return {
+    ghost: true,
     d: circlePath(center, 1.5),
     area: 1,
     center,
@@ -797,7 +799,7 @@ function partFromPoints(points) {
 // partner shrinks to. Returns the contexts and part matches to interpolate, or
 // null when the glyphs cannot be analysed (the caller then pairs parts by
 // their bounding boxes as before).
-function planGlyphStructure(from, to, align = null) {
+function planGlyphStructure(from, to, align = null, forceOpen = null) {
   try {
     let fromContext = skeletonContextForGlyph(from)
     let toContext = skeletonContextForGlyph(to)
@@ -825,7 +827,14 @@ function planGlyphStructure(from, to, align = null) {
           // found through the record that replaced it.
           const outerRecord = records.find((record) => record === outerOriginal || record.replaces?.includes(outerOriginal))
           if (outerRecord && records.includes(holeRecord)) {
+            // Several pairings of one glyph must cut a loop at the same place.
+            const forced = side === 'from' ? forceOpen?.get(op.hole) : null
+            if (forced) {
+              op.a = forced.a
+              op.b = forced.b
+            }
             const merged = openLoop(outerRecord.contour, holeRecord.contour, op.a, op.b, op.gap)
+            if (side === 'from') op.cut = merged.cutOrigin
             const drawn = merged.points.map((point) => ({ x: point.dx ?? point.x, y: point.dy ?? point.y }))
             const replacement = {
               part: partFromPoints(drawn),
@@ -849,7 +858,7 @@ function planGlyphStructure(from, to, align = null) {
           y: op.target.y + Math.sin((index / 16) * Math.PI * 2) * 1.5
         }))
         const sameWay = Math.sign(signedPolygonArea(around)) === Math.sign(signedPolygonArea(holeRecord.contour.points))
-        const ghost = partFromPoints(sameWay ? around : around.reverse())
+        const ghost = { ...partFromPoints(sameWay ? around : around.reverse()), ghost: true }
         holeMatches.push(side === 'from' ? { from: holeRecord.part, to: ghost } : { from: ghost, to: holeRecord.part })
       }
 
@@ -881,6 +890,7 @@ function planGlyphStructure(from, to, align = null) {
     const outersOf = (context) => context.records.filter((record) => !record.hole).map((record) => record.part)
     return {
       retracting,
+      originals: original,
       context: { from: fromContext, to: toContext, forced },
       outerMatches: matchShapeParts(outersOf(fromContext), outersOf(toContext)),
       holeMatches,
@@ -952,7 +962,10 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
       const folds = alignmentFoldCount(aligned.fromPoints, aligned.points)
       // Blending control points must not fold where the point mapping does
       // not; such a contour keeps the polyline output.
-      if (aligned.curves && curveFoldCount(aligned.curves) > folds) aligned.curves = null
+      if (aligned.curves && curveFoldCount(aligned.curves) > folds) {
+        aligned.foldedCurves = aligned.curves
+        aligned.curves = null
+      }
       if (!best || folds < best.folds) best = { ...aligned, folds }
       if (!folds || aligned.anchors <= 1) break
     }
@@ -966,7 +979,10 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
       })
       if (turned && [...turned.fromPoints, ...turned.points].every((point) => Number.isFinite(point.x) && Number.isFinite(point.y))) {
         const folds = alignmentFoldCount(turned.fromPoints, turned.points)
-        if (turned.curves && curveFoldCount(turned.curves) > folds) turned.curves = null
+        if (turned.curves && curveFoldCount(turned.curves) > folds) {
+          turned.foldedCurves = turned.curves
+          turned.curves = null
+        }
         if (!best || folds < best.folds) best = { ...turned, folds }
       }
     }
@@ -1081,9 +1097,11 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
     skeleton: true,
     debug: aligned,
     curves: Boolean(curved && aligned.curves),
-    // What merging several pairings of the same first outline needs.
-    pair: curved && aligned.curves?.ranges
-      ? { fromPart: from, curves: aligned.curves, fromShape: aligned.fromShape, toShape: aligned.toShape }
+    // What merging several pairings of the same first outline needs. A curve
+    // mapping that was set aside because it folds is still the best there is
+    // for that.
+    pair: curved && (aligned.curves ?? aligned.foldedCurves)?.ranges
+      ? { fromPart: from, curves: aligned.curves ?? aligned.foldedCurves, fromShape: aligned.fromShape, toShape: aligned.toShape }
       : null,
     // The two end outlines cut into the same pieces: what a font file needs.
     masters: curved && aligned.curves
@@ -1097,7 +1115,7 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
 
 function buildCompoundGlyphInterpolator(from, to, options = {}) {
   const pointMapping = 'skeleton-curves'
-  const structured = planGlyphStructure(from, to, options.align)
+  const structured = planGlyphStructure(from, to, options.align, options.forceOpen ?? null)
   const outerMatches = structured?.outerMatches ?? matchShapeParts(from.outers, to.outers)
   const holeMatches = structured?.holeMatches ?? matchShapeParts(from.holes, to.holes)
   const context = structured?.context ?? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
@@ -1113,6 +1131,13 @@ function buildCompoundGlyphInterpolator(from, to, options = {}) {
   return {
     masters: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.masters ?? null),
     pairs: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.pair ?? null),
+    // Everything the merge of several pairings looks at.
+    grid: {
+      context,
+      originals: structured?.originals?.from ?? context?.from?.records ?? null,
+      ops: structured?.structure.ops ?? [],
+      matches: [...outerMatches.map((match) => ({ ...match, hole: false })), ...holeMatches.map((match) => ({ ...match, hole: true }))]
+    },
     debug: context
       ? {
           from: context.from?.analysis ?? null,
@@ -1311,9 +1336,10 @@ export function exportVariableFont(fontA, fontB, {
 // Compatible outlines of one character in N fonts: the first font is the
 // reference, it is paired with each of the others, and the cuts of all the
 // pairings are merged so every master has the same contours and pieces.
+// A loop only some pairings cut open, or a contour only some fonts have, is
+// given to every master (see grid-structure.js).
 // Returns { advances: [...], contours: [{ masters: [pieces per font] }] }, or
-// null when a font lacks the character or the pairings do not share one
-// structure (a loop opened or a contour added in only some of them).
+// null when a font lacks the character or no shared structure was found.
 export function buildGlyphMastersGrid(fonts, char, options = {}) {
   const unitsPerEm = options.unitsPerEm ?? 1000
   const sides = fonts.map((font) => {
@@ -1333,20 +1359,53 @@ export function buildGlyphMastersGrid(fonts, char, options = {}) {
   try {
     const reference = normalizeGlyph(sides[0].d)
     const parts = [...reference.outers, ...reference.holes]
-    const pairings = sides.slice(1).map((side) => buildCompoundGlyphInterpolator(reference, normalizeGlyph(side.d), options).pairs)
-    if (pairings.some((pairs) => pairs.length !== parts.length || pairs.some((pair) => !pair))) return null
-    const contours = []
-    for (const part of parts) {
-      const own = pairings.map((pairs) => pairs.find((pair) => pair.fromPart === part))
-      if (own.some((pair) => !pair)) return null
-      const masters = mergeCurveAlignments(own)
-      if (!masters) return null
-      contours.push({ masters })
+    const others = sides.slice(1).map((side) => normalizeGlyph(side.d))
+    const built = others.map((other) => buildCompoundGlyphInterpolator(reference, other, options))
+    const pairings = built.map((pairing) => pairing.pairs)
+    // Every pairing kept the contours of the reference as they are: the cuts
+    // are merged contour by contour.
+    const plain = options.gridMerge !== 'walk' &&
+      pairings.every((pairs) => pairs.length === parts.length && pairs.every((pair) => pair && parts.includes(pair.fromPart)))
+    if (plain) {
+      const contours = []
+      for (const part of parts) {
+        const own = pairings.map((pairs) => pairs.find((pair) => pair.fromPart === part))
+        if (own.some((pair) => !pair)) return mergeWalks(reference, others, built, options, advances)
+        const masters = mergeCurveAlignments(own)
+        if (!masters) return mergeWalks(reference, others, built, options, advances)
+        contours.push({ masters })
+      }
+      return { advances, contours }
     }
-    return { advances, contours }
-  } catch {
+    return mergeWalks(reference, others, built, options, advances)
+  } catch (error) {
+    options.onError?.(error)
     return null
   }
+}
+
+// The general case of buildGlyphMastersGrid: some pairing cut a loop of the
+// reference open, has a contour the reference lacks, or lacks one it has
+// (see grid-structure.js).
+function mergeWalks(reference, others, built, options, advances) {
+  const context = skeletonContextForGlyph(reference)
+  if (!context) return null
+  const shapes = context.analysis.contours
+  if (built.some((pairing) => !pairing.grid.originals || pairing.grid.originals.length !== shapes.length)) return null
+  let merged = mergeGridStructure(shapes, built)
+  if (merged.rerun) {
+    // Pairings that cut the same loop at different places: all take the cut
+    // of the first one.
+    const again = built.map((pairing, index) => (merged.rerun.has(index)
+      ? buildCompoundGlyphInterpolator(reference, others[index], { ...options, forceOpen: merged.rerun.get(index) })
+      : pairing))
+    merged = mergeGridStructure(shapes, again)
+    if (merged.rerun) return null
+  }
+  if (merged.contours.some((contour) => contour.masters.some((pieces) => (
+    pieces.length !== contour.masters[0].length || pieces.some((piece) => piece.some((value) => !Number.isFinite(value)))
+  )))) return null
+  return { advances, contours: merged.contours }
 }
 
 // Multilinear blend of corner masters at a point of the design space:

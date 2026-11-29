@@ -82,7 +82,7 @@ function cumulativeLengths(points) {
   return cum
 }
 
-function pointAtArc(points, cum, arc) {
+export function pointAtArc(points, cum, arc) {
   const count = points.length
   const total = cum[count]
   if (!(total > 0)) return { x: points[0].x, y: points[0].y }
@@ -1819,9 +1819,20 @@ function cutContour(contour, at, gap) {
   const count = source.curves.length
   const split = cut.t > 1e-6
   const curves = []
-  if (split) curves.push(subCurve(source.curves[cut.seg], cut.t, 1))
-  for (let step = split ? 1 : 0; step < count; step += 1) curves.push(source.curves[(cut.seg + step) % count])
-  if (split) curves.push(subCurve(source.curves[cut.seg], 0, cut.t))
+  // Which stretch of which source curve every reordered curve is.
+  const origins = []
+  if (split) {
+    curves.push(subCurve(source.curves[cut.seg], cut.t, 1))
+    origins.push({ seg: cut.seg, t0: cut.t, t1: 1 })
+  }
+  for (let step = split ? 1 : 0; step < count; step += 1) {
+    curves.push(source.curves[(cut.seg + step) % count])
+    origins.push({ seg: (cut.seg + step) % count, t0: 0, t1: 1 })
+  }
+  if (split) {
+    curves.push(subCurve(source.curves[cut.seg], 0, cut.t))
+    origins.push({ seg: cut.seg, t0: 0, t1: cut.t })
+  }
 
   const kept = []
   for (let step = 1; step <= points.length; step += 1) {
@@ -1847,6 +1858,8 @@ function cutContour(contour, at, gap) {
   return {
     at: { x: hit.point.x, y: hit.point.y },
     curves,
+    origins,
+    cut: { seg: cut.seg, t0: cut.t, t1: cut.t },
     kept,
     after: pointAtArc(points, cum, cutArc + gap / 2),
     before: pointAtArc(points, cum, cutArc - gap / 2),
@@ -1874,8 +1887,24 @@ export function openLoop(outer, hole, a, b, gap) {
   const holeOffset = outerCount + 1
   const closing = holeOffset + holeCut.curves.length
 
+  // Every curve of the joined outline traced back to the contour it was drawn
+  // in (through earlier joins too), so outlines joined in different ways can
+  // be laid over each other: { contour, seg, t0, t1 }, or { seam, dir } for
+  // the two edges of the cut, named after the counter they lead to.
+  const traced = (contour, entry) => {
+    const base = contour.origin?.[entry.seg] ?? { contour, seg: entry.seg, t0: 0, t1: 1 }
+    return { ...base, t0: base.t0 + (base.t1 - base.t0) * entry.t0, t1: base.t0 + (base.t1 - base.t0) * entry.t1 }
+  }
+
   return {
     hole: false,
+    origin: [
+      ...outerCut.origins.map((entry) => traced(outer, entry)),
+      { seam: hole, dir: 0, t0: 0, t1: 1 },
+      ...holeCut.origins.map((entry) => traced(inner, entry)),
+      { seam: hole, dir: 1, t0: 0, t1: 1 }
+    ],
+    cutOrigin: { outer: traced(outer, outerCut.cut), hole: traced(inner, holeCut.cut), a: A, b: B },
     curves: [...outerCut.curves, lineCurve(A, B), ...holeCut.curves, lineCurve(B, A)],
     points: [
       { x: outerCut.after.x, y: outerCut.after.y, dx: A.x, dy: A.y, seg: 0, t: 0 },
@@ -2213,7 +2242,7 @@ export function resampleByAnchors(from, to, anchors, count) {
 
 // Source curve segments of a contour as cubics [x0,y0,x1,y1,x2,y2,x3,y3].
 // Contours analysed from plain polygons get one straight cubic per edge.
-function curveSource(shape) {
+export function curveSource(shape) {
   if (shape.curves && shape.points.every((point) => point.seg !== undefined)) {
     return { curves: shape.curves, points: shape.points }
   }
@@ -2233,7 +2262,7 @@ function curveSource(shape) {
 }
 
 // Maps an arc position on the flattened polyline to (segment, curve time).
-function locateOnCurves(points, cum, arc) {
+export function locateOnCurves(points, cum, arc) {
   const count = points.length
   const total = cum[count]
   const s = ((arc % total) + total) % total
@@ -2274,7 +2303,7 @@ function subCurve(curve, t0, t1) {
   ]
 }
 
-function pieceBetween(source, cum, startArc, endArc) {
+export function pieceBetween(source, cum, startArc, endArc) {
   const middle = locateOnCurves(source.points, cum, (startArc + endArc) / 2)
   const start = locateOnCurves(source.points, cum, startArc)
   const end = locateOnCurves(source.points, cum, endArc)
