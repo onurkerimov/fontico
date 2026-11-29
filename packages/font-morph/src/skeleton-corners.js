@@ -936,9 +936,127 @@ function skeletonSamples(skeleton, limit = 160) {
 // centre-line points themselves (trimmed, two-way closest-point fit), so a
 // stroke that only one glyph has no longer shifts or stretches the rest.
 // options: { xOffset, yOffset, xScale, yScale }
+// Least-squares placement from point pairs [{ source, target }] (source on the
+// second glyph, target on the first), starting from `start`. Only the enabled
+// parameters move; a scale without its offset turns about the centre of the
+// second glyph's own frame.
+function placementFromPairs(pairs, start, base, options, frame, size) {
+  const fit = { ...start }
+  if (pairs.length < 2) return fit
+  for (const axis of ['x', 'y']) {
+    const offsetOn = axis === 'x' ? options.xOffset : options.yOffset
+    const scaleOn = axis === 'x' ? options.xScale : options.yScale
+    if (!offsetOn && !scaleOn) continue
+    const scaleKey = axis === 'x' ? 'kx' : 'ky'
+    const offsetKey = axis === 'x' ? 'ox' : 'oy'
+    const center = axis === 'x' ? frame.cx : frame.cy
+    const xs = pairs.map((pair) => pair.source[axis])
+    const ys = pairs.map((pair) => pair.target[axis])
+    const meanX = xs.reduce((sum, value) => sum + value, 0) / xs.length
+    const meanY = ys.reduce((sum, value) => sum + value, 0) / ys.length
+    let scale = fit[scaleKey]
+    const pivotX = offsetOn ? meanX : center
+    const pivotY = offsetOn ? meanY : base[scaleKey] * center + base[offsetKey]
+    if (scaleOn) {
+      let numerator = 0
+      let denominator = 0
+      for (let index = 0; index < xs.length; index += 1) {
+        numerator += (xs[index] - pivotX) * (ys[index] - pivotY)
+        denominator += (xs[index] - pivotX) ** 2
+      }
+      const spread = Math.sqrt(denominator / xs.length)
+      if (denominator > 0 && spread * base[scaleKey] > 0.04 * size) {
+        scale = Math.max(base[scaleKey] * 0.4, Math.min(base[scaleKey] * 2.5, numerator / denominator))
+      }
+    }
+    fit[scaleKey] = scale
+    fit[offsetKey] = pivotY - scale * pivotX
+  }
+  return fit
+}
+
+// The dominant upright stroke of a glyph, sampled from top to bottom: the
+// tallest stretch of centre line that runs within about 15 degrees of upright.
+// It may be only part of a branch (the stem of an "r" whose arm continues it).
+function mainStem(skeleton) {
+  let best = null
+  const reach = 6
+  for (const branch of skeleton.branches) {
+    const points = branch.points
+    let start = -1
+    for (let index = 0; index + reach <= points.length; index += 1) {
+      const last = index + reach < points.length
+      const dx = last ? points[index + reach].x - points[index].x : 1
+      const dy = last ? points[index + reach].y - points[index].y : 0
+      const upright = Math.abs(dy) > Math.abs(dx) * 3.7
+      if (upright && start < 0) start = index
+      if (!upright && start >= 0) {
+        const end = index + reach - 1
+        const extent = Math.abs(points[Math.min(end, points.length - 1)].y - points[start].y)
+        if (!best || extent > best.extent) best = { points: points.slice(start, end + 1), extent }
+        start = -1
+      }
+    }
+  }
+  if (!best || best.points.length < 9) return null
+  // Top to bottom, whichever way the branch happens to run.
+  const run = best.points[0].y <= best.points[best.points.length - 1].y ? best.points : [...best.points].reverse()
+  return Array.from({ length: 9 }, (_, index) => run[Math.round(((run.length - 1) * index) / 8)])
+}
+
+// Pairs of structural landmarks: stroke ends, junctions and counter centres,
+// each matched to the nearest landmark of its kind in the default placement.
+function landmarkPairs(fromGlyph, toGlyph, base) {
+  const place = (point) => ({ x: base.kx * point.x + base.ox, y: base.ky * point.y + base.oy })
+  const reach = (fromGlyph.size || 1) * 0.4
+  const pairs = []
+  const pairUp = (targets, sources) => {
+    const candidates = []
+    sources.forEach((source, sourceIndex) => {
+      const moved = place(source)
+      targets.forEach((target, targetIndex) => {
+        const distance = Math.hypot(moved.x - target.x, moved.y - target.y)
+        if (distance < reach) candidates.push({ sourceIndex, targetIndex, distance })
+      })
+    })
+    candidates.sort((x, y) => x.distance - y.distance)
+    const usedSource = new Set()
+    const usedTarget = new Set()
+    for (const candidate of candidates) {
+      if (usedSource.has(candidate.sourceIndex) || usedTarget.has(candidate.targetIndex)) continue
+      usedSource.add(candidate.sourceIndex)
+      usedTarget.add(candidate.targetIndex)
+      pairs.push({ source: sources[candidate.sourceIndex], target: targets[candidate.targetIndex] })
+    }
+  }
+  const ends = (glyph) => glyph.skeleton.terminals.map((tip) => tip.point)
+  const junctions = (glyph) => {
+    const tips = new Set(glyph.skeleton.terminals.map((tip) => `${tip.point.x},${tip.point.y}`))
+    const seen = new Map()
+    for (const branch of glyph.skeleton.branches) {
+      if (branch.closed) continue
+      for (const point of [branch.start, branch.end]) {
+        const key = `${point.x},${point.y}`
+        if (!tips.has(key)) seen.set(`${Math.round(point.x / (glyph.skeleton.cell * 3))},${Math.round(point.y / (glyph.skeleton.cell * 3))}`, point)
+      }
+    }
+    return [...seen.values()]
+  }
+  pairUp(ends(fromGlyph), ends(toGlyph))
+  pairUp(junctions(fromGlyph), junctions(toGlyph))
+  pairUp(describeHoles(fromGlyph).map((hole) => hole.center), describeHoles(toGlyph).map((hole) => hole.center))
+  return pairs
+}
+
+// options.method picks what the enabled parameters are fitted on:
+//   'closest'   (default) every centre-line point, trimmed closest-point fit
+//   'stem'      the dominant upright stroke of either glyph, top to bottom
+//   'landmarks' matched stroke ends, junctions and counter centres
+//   'iterative' the anchors the matching itself finds, refitted a few rounds
+//               (done in alignGlyphs; here it starts from 'closest')
 export function fitAlignment(fromGlyph, toGlyph, options = {}) {
   const a = fromGlyph.frame
-  const b = toGlyph.frame
+  const b = toGlyph.baseFrame ?? toGlyph.frame
   const base = {
     kx: a.sx / b.sx,
     ky: a.sy / b.sy,
@@ -947,6 +1065,19 @@ export function fitAlignment(fromGlyph, toGlyph, options = {}) {
   }
   const enabled = Boolean(options.xOffset || options.yOffset || options.xScale || options.yScale)
   if (!enabled || !fromGlyph.skeleton || !toGlyph.skeleton) return { ...base, fitted: false }
+
+  if (options.method === 'stem' || options.method === 'landmarks') {
+    let pairs = []
+    if (options.method === 'stem') {
+      const target = mainStem(fromGlyph.skeleton)
+      const source = mainStem(toGlyph.skeleton)
+      if (target && source) pairs = source.map((point, index) => ({ source: point, target: target[index] }))
+    } else pairs = landmarkPairs(fromGlyph, toGlyph, base)
+    if (pairs.length < 2) return { ...base, fitted: false, method: options.method }
+    const fit = placementFromPairs(pairs, base, base, options, b, fromGlyph.size || 1)
+    if (![fit.kx, fit.ky, fit.ox, fit.oy].every(Number.isFinite)) return { ...base, fitted: false }
+    return { ...fit, fitted: true, method: options.method, pairs: pairs.length }
+  }
 
   const target = skeletonSamples(fromGlyph.skeleton)
   const source = skeletonSamples(toGlyph.skeleton)
@@ -1087,22 +1218,69 @@ export function fitAlignment(fromGlyph, toGlyph, options = {}) {
 // two glyphs with `toGlyph` laid over `fromGlyph` by fitAlignment. Only the
 // frame the second glyph is described in changes; its outlines stay as drawn.
 export function alignGlyphs(fromGlyph, toGlyph, options = {}) {
-  const alignment = fitAlignment(fromGlyph, toGlyph, options)
-  toGlyph.alignment = alignment
-  if (!alignment.fitted) return alignment
-
-  const frame = {
-    cx: (fromGlyph.frame.cx - alignment.ox) / alignment.kx,
-    cy: (fromGlyph.frame.cy - alignment.oy) / alignment.ky,
-    sx: fromGlyph.frame.sx / alignment.kx,
-    sy: fromGlyph.frame.sy / alignment.ky
+  toGlyph.baseFrame = toGlyph.baseFrame ?? toGlyph.frame
+  const describeIn = (alignment) => {
+    const frame = {
+      cx: (fromGlyph.frame.cx - alignment.ox) / alignment.kx,
+      cy: (fromGlyph.frame.cy - alignment.oy) / alignment.ky,
+      sx: fromGlyph.frame.sx / alignment.kx,
+      sy: fromGlyph.frame.sy / alignment.ky
+    }
+    toGlyph.frame = frame
+    if (toGlyph.skeleton) toGlyph.skeleton.frame = frame
+    for (const contour of toGlyph.contours) {
+      for (const feature of contour.features) {
+        feature.skeleton.footNorm = normalizeToFrame(feature.skeleton.foot, frame)
+        feature.skeleton.pointNorm = normalizeToFrame(feature.point, frame)
+      }
+    }
   }
-  toGlyph.frame = frame
-  if (toGlyph.skeleton) toGlyph.skeleton.frame = frame
-  for (const contour of toGlyph.contours) {
-    for (const feature of contour.features) {
-      feature.skeleton.footNorm = normalizeToFrame(feature.skeleton.foot, frame)
-      feature.skeleton.pointNorm = normalizeToFrame(feature.point, frame)
+
+  let alignment = fitAlignment(fromGlyph, toGlyph, options)
+  toGlyph.alignment = alignment
+  if (!alignment.fitted && options.method !== 'iterative') return alignment
+  if (alignment.fitted) describeIn(alignment)
+
+  if (options.method === 'iterative' && fromGlyph.skeleton && toGlyph.skeleton &&
+    (options.xOffset || options.yOffset || options.xScale || options.yScale)) {
+    // Match, fit the placement on the matched anchors, describe the glyph in
+    // the new placement, match again.
+    const b = toGlyph.baseFrame
+    const base = {
+      kx: fromGlyph.frame.sx / b.sx,
+      ky: fromGlyph.frame.sy / b.sy,
+      ox: fromGlyph.frame.cx - (fromGlyph.frame.sx / b.sx) * b.cx,
+      oy: fromGlyph.frame.cy - (fromGlyph.frame.sy / b.sy) * b.cy
+    }
+    const anchorPairs = () => {
+      const branchMap = matchBranches(fromGlyph.skeleton, toGlyph.skeleton)
+      const pairs = []
+      const count = Math.min(fromGlyph.contours.length, toGlyph.contours.length)
+      for (let index = 0; index < count; index += 1) {
+        const from = fromGlyph.contours[index]
+        const to = toGlyph.contours[index]
+        if (from.hole !== to.hole) continue
+        for (const pair of matchFeatures(from.features, to.features, branchMap)) {
+          pairs.push({ source: to.features[pair.to].point, target: from.features[pair.from].point })
+        }
+      }
+      return pairs
+    }
+    let pairs = anchorPairs()
+    for (let round = 0; round < 3 && pairs.length >= 4; round += 1) {
+      const next = placementFromPairs(pairs, alignment, base, options, b, fromGlyph.size || 1)
+      if (![next.kx, next.ky, next.ox, next.oy].every(Number.isFinite) || !(next.kx > 0) || !(next.ky > 0)) break
+      const previous = alignment
+      describeIn(next)
+      const rematched = anchorPairs()
+      // A refit that loses anchors has made things worse: keep the last one.
+      if (rematched.length < pairs.length) {
+        describeIn(previous)
+        break
+      }
+      alignment = { ...next, fitted: true, method: 'iterative', pairs: rematched.length }
+      toGlyph.alignment = alignment
+      pairs = rematched
     }
   }
   return alignment
