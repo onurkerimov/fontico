@@ -901,6 +901,9 @@ function App() {
   const [copiedCss, setCopiedCss] = useState(false)
   const [imageUrl, setImageUrl] = useState('')
   const downloadRef = useRef(null)
+  // The variable font is built in a worker: { busy, done, total }.
+  const [fontExport, setFontExport] = useState({ busy: false, done: 0, total: 0 })
+  const exportWorkerRef = useRef(null)
   const liveCompositionRef = useRef(initial.composition)
   const isScrubbingRef = useRef(false)
 
@@ -1201,7 +1204,13 @@ function App() {
   const gridView = useMemo(() => {
     if (!gridMasters) return null
     const blended = blendTextMasters(gridMasters, [morphAmount / 100, grid.mix2 / 100])
-    return { ...blended, viewBox: `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
+    // The view box hugs the ink, as it does for the two-font morph, so the
+    // text is drawn at the same size in both modes.
+    const bounds = mergeBounds(blended.glyphs.map((glyph) => {
+      const own = pathBounds(glyph.d)
+      return own ? { x1: own.x1 + glyph.x, y1: own.y1, x2: own.x2 + glyph.x, y2: own.y2 } : null
+    }))
+    return { ...blended, viewBox: bounds ? viewBoxForBounds(bounds) : `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
   }, [gridMasters, morphAmount, grid.mix2])
   const skeletonDebug = skeletonOverlay !== 'off'
     ? interpolatorState.interpolator?.debug ?? null
@@ -1220,6 +1229,25 @@ function App() {
     return textPath(loadedB.font, originalTextB, { alignX: 'left', scale: specimenScales?.originalB })
   }, [fontB, loadedB, originalTextB, specimenScales])
   const originalViewBoxB = useMemo(() => viewBoxForBounds(pathBounds(originalPathB?.d ?? '')), [originalPathB])
+  // Four-font mode: the reference rows show all four corners.
+  const cornerSpecimens = useMemo(() => {
+    if (!gridFonts) return null
+    const corners = [
+      { key: 'a', family: activeFontA.family, font: gridFonts[0] },
+      { key: 'a2', family: cornerA2.family, font: gridFonts[2] },
+      { key: 'b', family: activeFontB.family, font: gridFonts[1] },
+      { key: 'b2', family: cornerB2.family, font: gridFonts[3] }
+    ]
+    return corners.map((corner) => {
+      let path = null
+      try {
+        path = textPath(corner.font, previewText || corner.family, { alignX: 'left' })
+      } catch {
+        path = null
+      }
+      return { ...corner, path, viewBox: viewBoxForBounds(pathBounds(path?.d ?? '')) }
+    })
+  }, [gridFonts, activeFontA, activeFontB, cornerA2, cornerB2, previewText])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
     if (loading.A || loading.B) return 'Loading font outlines...'
@@ -1232,6 +1260,8 @@ function App() {
   useEffect(() => {
     setImageUrl('')
   }, [activeFontA, activeFontB, composition, morph, palette])
+
+  useEffect(() => () => exportWorkerRef.current?.terminate(), [])
 
   useEffect(() => {
     if (!isScrubbing) return undefined
@@ -1315,47 +1345,96 @@ function App() {
     }
   }
 
-  // A real variable font: font A at 0, font B at 100 on one "MRPH" axis.
+  // A real variable font: font A at 0, font B at 100 on the "MRPH" axis and,
+  // with four fonts, A2 / B2 at 100 on "MRP2". Built in a worker so the page
+  // stays usable; the button shows how far it is.
   function downloadVariableFont() {
-    if (!loadedA?.font || !loadedB?.font || !downloadRef.current) return
-    setMessages(['Building the variable font...'])
-    window.setTimeout(() => {
+    if (fontExport.busy || !loadedA?.font || !loadedB?.font || !downloadRef.current) return
+    const masters = gridFonts ?? [loadedA.font, loadedB.font]
+    const options = {
+      familyName: gridFonts
+        ? `${activeFontA.family} ${activeFontB.family} ${cornerA2.family} ${cornerB2.family} Morph`
+        : `${activeFontA.family} ${activeFontB.family} Morph`,
+      instances: gridFonts
+        ? [
+            { name: activeFontA.family, location: [0, 0] },
+            { name: activeFontB.family, location: [100, 0] },
+            { name: cornerA2.family, location: [0, 100] },
+            { name: cornerB2.family, location: [100, 100] },
+            { name: 'Middle', location: [50, 50] }
+          ]
+        : [
+            { name: activeFontA.family, location: [0] },
+            { name: 'Half', location: [50] },
+            { name: activeFontB.family, location: [100] }
+          ],
+      align: { ...skeletonAlign, method: skeletonAlignMethod }
+    }
+    const fileName = `fontico-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}-variable.ttf`
+    const started = performance.now()
+    const finish = ({ bytes, glyphCount, skipped, flat = [] }) => {
+      const url = URL.createObjectURL(new Blob([bytes], { type: 'font/ttf' }))
+      downloadRef.current.href = url
+      downloadRef.current.download = fileName
+      downloadRef.current.click()
+      window.setTimeout(() => URL.revokeObjectURL(url), 0)
+      setMessages([
+        `Variable font: ${glyphCount} glyphs, ${Math.round(bytes.length / 1024)} KB, ${Math.round(performance.now() - started)} ms` +
+        (skipped.length ? `, ${skipped.length} characters skipped` : '') +
+        (flat.length ? `, ${flat.length} follow axis 1 only` : '')
+      ])
+    }
+    const onMainThread = () => {
       try {
-        const started = performance.now()
-        const { bytes, glyphCount, skipped } = (gridFonts
-          ? (options) => exportVariableFontGrid(gridFonts, options)
-          : (options) => exportVariableFont(loadedA.font, loadedB.font, options))({
-          familyName: gridFonts
-            ? `${activeFontA.family} ${activeFontB.family} ${cornerA2.family} ${cornerB2.family} Morph`
-            : `${activeFontA.family} ${activeFontB.family} Morph`,
-          instances: gridFonts
-            ? [
-                { name: activeFontA.family, location: [0, 0] },
-                { name: activeFontB.family, location: [100, 0] },
-                { name: cornerA2.family, location: [0, 100] },
-                { name: cornerB2.family, location: [100, 100] },
-                { name: 'Middle', location: [50, 50] }
-              ]
-            : [
-                { name: activeFontA.family, location: [0] },
-                { name: 'Half', location: [50] },
-                { name: activeFontB.family, location: [100] }
-              ],
-          align: { ...skeletonAlign, method: skeletonAlignMethod }
-        })
-        const url = URL.createObjectURL(new Blob([bytes], { type: 'font/ttf' }))
-        downloadRef.current.href = url
-        downloadRef.current.download = `fontico-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}-variable.ttf`
-        downloadRef.current.click()
-        window.setTimeout(() => URL.revokeObjectURL(url), 0)
-        setMessages([
-          `Variable font: ${glyphCount} glyphs, ${Math.round(bytes.length / 1024)} KB, ${Math.round(performance.now() - started)} ms` +
-          (skipped.length ? `, ${skipped.length} characters skipped` : '')
-        ])
+        finish(gridFonts ? exportVariableFontGrid(gridFonts, options) : exportVariableFont(loadedA.font, loadedB.font, options))
       } catch {
         setMessages(['Could not export a variable font for this pair.'])
       }
-    }, 30)
+      setFontExport({ busy: false, done: 0, total: 0 })
+    }
+
+    setFontExport({ busy: true, done: 0, total: 0 })
+    setMessages(['Building the variable font...'])
+    // The worker gets the font files (a master pinned on a weight axis is its
+    // source file plus the location) and parses them itself.
+    const buffers = []
+    const described = masters.map((font) => {
+      const buffer = (font.source ?? font).sourceBuffer
+      if (!buffer) return null
+      if (!buffers.includes(buffer)) buffers.push(buffer)
+      return { buffer: buffers.indexOf(buffer), location: font.source ? font.location : null }
+    })
+    let worker = null
+    try {
+      if (described.every(Boolean)) worker = new Worker(new URL('./export-worker.js', import.meta.url), { type: 'module' })
+    } catch {
+      worker = null
+    }
+    if (!worker) {
+      window.setTimeout(onMainThread, 30)
+      return
+    }
+    exportWorkerRef.current = worker
+    const stop = () => {
+      worker.terminate()
+      if (exportWorkerRef.current === worker) exportWorkerRef.current = null
+    }
+    worker.onmessage = ({ data }) => {
+      if (data.type === 'progress') {
+        setFontExport({ busy: true, done: data.done, total: data.total })
+        return
+      }
+      stop()
+      if (data.type === 'done') finish(data)
+      else setMessages(['Could not export a variable font for this pair.'])
+      setFontExport({ busy: false, done: 0, total: 0 })
+    }
+    worker.onerror = () => {
+      // The worker could not start (or load its code): build here instead.
+      stop()
+      onMainThread()
+    }
+    worker.postMessage({ buffers, fonts: described, options })
   }
 
   function downloadSvg() {
@@ -1395,9 +1474,19 @@ function App() {
         </header>
 
         <div className="composition-card">
-          <svg className="original-preview original-preview-top" viewBox={originalViewBoxA} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontA.family} original`}>
-            <GlyphPaths glyphs={originalPathA?.glyphs} maskPrefix="fontico-original-a" />
-          </svg>
+          {cornerSpecimens ? (
+            <div className="original-pair original-preview-top">
+              {cornerSpecimens.slice(0, 2).map((corner) => (
+                <svg key={corner.key} className="original-preview" viewBox={corner.viewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${corner.family} original`}>
+                  <GlyphPaths glyphs={corner.path?.glyphs} maskPrefix={`fontico-original-${corner.key}`} />
+                </svg>
+              ))}
+            </div>
+          ) : (
+            <svg className="original-preview original-preview-top" viewBox={originalViewBoxA} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontA.family} original`}>
+              <GlyphPaths glyphs={originalPathA?.glyphs} maskPrefix="fontico-original-a" />
+            </svg>
+          )}
           <svg className="morph-preview" viewBox={gridView?.viewBox ?? morphViewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${jointFontName} interpolated`}>
             {gridView ? gridView.glyphs.map((glyph, index) => (
               <path key={`grid-${index}`} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
@@ -1408,17 +1497,35 @@ function App() {
             )}
             <SkeletonOverlay debug={gridView ? null : skeletonDebug} mode={skeletonOverlay} amount={morphAmount} unit={overlayUnit} />
           </svg>
-          <svg className="original-preview original-preview-bottom" viewBox={originalViewBoxB} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontB.family} original`}>
-            <GlyphPaths glyphs={originalPathB?.glyphs} maskPrefix="fontico-original-b" />
-          </svg>
+          {cornerSpecimens ? (
+            <div className="original-pair original-preview-bottom">
+              {cornerSpecimens.slice(2).map((corner) => (
+                <svg key={corner.key} className="original-preview" viewBox={corner.viewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${corner.family} original`}>
+                  <GlyphPaths glyphs={corner.path?.glyphs} maskPrefix={`fontico-original-${corner.key}`} />
+                </svg>
+              ))}
+            </div>
+          ) : (
+            <svg className="original-preview original-preview-bottom" viewBox={originalViewBoxB} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontB.family} original`}>
+              <GlyphPaths glyphs={originalPathB?.glyphs} maskPrefix="fontico-original-b" />
+            </svg>
+          )}
           {!hasMorph ? <div className="stage-status">{statusMessage}</div> : null}
         </div>
 
-        <footer className="stage-footer">
-          <span>{100 - liveComposition}% {activeFontA.family}</span>
-          <span>{liveComposition}% {activeFontB.family}</span>
-          <span>{pointMapping}</span>
-        </footer>
+        {gridFonts ? (
+          <footer className="stage-footer stage-footer-grid">
+            <span>Axis 1 at {liveComposition}%: {activeFontA.family} → {activeFontB.family}</span>
+            <span>Axis 2 at {grid.mix2}%: {cornerA2.family} / {cornerB2.family}</span>
+            <span>{pointMapping}</span>
+          </footer>
+        ) : (
+          <footer className="stage-footer">
+            <span>{100 - liveComposition}% {activeFontA.family}</span>
+            <span>{liveComposition}% {activeFontB.family}</span>
+            <span>{pointMapping}</span>
+          </footer>
+        )}
       </section>
 
       <aside className="sidebar" aria-label="Composition controls">
@@ -1624,8 +1731,10 @@ function App() {
             <ActionButton icon={<Download size={16} />} onClick={downloadSvg}>
               SVG
             </ActionButton>
-            <ActionButton icon={<Download size={16} />} onClick={downloadVariableFont}>
-              Variable font
+            <ActionButton icon={<Download size={16} />} onClick={downloadVariableFont} disabled={fontExport.busy} aria-busy={fontExport.busy}>
+              {fontExport.busy
+                ? `Building ${fontExport.total ? Math.round((100 * fontExport.done) / fontExport.total) : 0}%`
+                : 'Variable font'}
             </ActionButton>
             <ActionButton
               copied={copiedLink}

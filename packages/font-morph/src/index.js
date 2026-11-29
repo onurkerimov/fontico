@@ -1304,6 +1304,7 @@ export function buildGlyphMasters(fontA, fontB, char, options = {}) {
 }
 
 // A variable font that morphs fontA into fontB along one axis (0..100).
+// options.onProgress(done, total) is called as the characters are built.
 // Returns { bytes: Uint8Array, glyphCount, skipped: [chars] }.
 export function exportVariableFont(fontA, fontB, {
   characters = defaultExportCharacters,
@@ -1314,14 +1315,14 @@ export function exportVariableFont(fontA, fontB, {
   const unitsPerEm = 1000
   const glyphs = []
   const skipped = []
-  for (const char of new Set([...characters])) {
+  const wanted = [...new Set([...characters])]
+  wanted.forEach((char, index) => {
+    options.onProgress?.(index, wanted.length)
     const masters = buildGlyphMasters(fontA, fontB, char, { ...options, unitsPerEm })
-    if (!masters) {
-      skipped.push(char)
-      continue
-    }
-    glyphs.push({ unicode: char.codePointAt(0), advances: masters.advances, contours: masters.contours })
-  }
+    if (!masters) skipped.push(char)
+    else glyphs.push({ unicode: char.codePointAt(0), advances: masters.advances, contours: masters.contours })
+  })
+  options.onProgress?.(wanted.length, wanted.length)
   const metric = (key, fallback) => Math.round(Math.max(
     Math.abs(fontA[key] ?? fallback) * (unitsPerEm / fontA.unitsPerEm),
     Math.abs(fontB[key] ?? fallback) * (unitsPerEm / fontB.unitsPerEm)
@@ -1443,7 +1444,11 @@ export function exportVariableFontGrid(fonts, {
   const glyphs = []
   const skipped = []
   const flat = []
-  for (const char of new Set([...characters])) {
+  const wanted = [...new Set([...characters])]
+  let built = 0
+  for (const char of wanted) {
+    options.onProgress?.(built, wanted.length)
+    built += 1
     let masters = buildGlyphMastersGrid(fonts, char, { ...options, unitsPerEm })
     if (!masters) {
       const pair = buildGlyphMasters(fonts[0], fonts[1], char, { ...options, unitsPerEm })
@@ -1459,6 +1464,7 @@ export function exportVariableFontGrid(fonts, {
     }
     glyphs.push({ unicode: char.codePointAt(0), advances: masters.advances, contours: masters.contours })
   }
+  options.onProgress?.(wanted.length, wanted.length)
   const metric = (key, fallback) => Math.round(Math.max(...fonts.map((font) => (
     Math.abs(font[key] ?? fallback) * (unitsPerEm / font.unitsPerEm)
   ))))
