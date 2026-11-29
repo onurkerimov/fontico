@@ -1301,23 +1301,44 @@ function nearestOnPolyline(points, target) {
   return best
 }
 
-// Free stroke ends of `glyph` with nothing comparable in `other`: no stroke
-// end of the other glyph sits anywhere near the same place in its frame while
-// heading a compatible way. Deliberately strict, because a stroke end that is
-// only displaced (a tail that curls a little further) should be morphed, not
-// retracted.
+// Free stroke ends of `glyph` with nothing comparable in `other`. A stroke that
+// both glyphs have must never be picked, however differently it ends (a ball
+// terminal against a flat cut, a serif against none), so all of these must
+// hold: no stroke end of the other glyph anywhere near the same place in its
+// frame, whichever way it is heading; no pruned serif spur there either; the
+// stroke was not paired with a stroke of the other glyph; and no stroke of the
+// other glyph runs through the same region in a similar direction.
 export function unmatchedStrokeEnds(glyph, other, reach = 0.45) {
-  const theirs = (other.skeleton?.terminals ?? []).map((tip) => ({ tip, norm: normalizeToFrame(tip.point, other.frame) }))
-  // Serif-like spurs are pruned from the centre line, but a stroke that ends
-  // in one on the other glyph is still a stroke end there.
-  const spurs = (other.skeleton?.prunedTips ?? []).map((point) => normalizeToFrame(point, other.frame))
-  return (glyph.skeleton?.terminals ?? []).filter((tip) => {
+  if (!glyph.skeleton || !other.skeleton) return []
+  const ends = [
+    ...other.skeleton.terminals.map((tip) => tip.point),
+    ...(other.skeleton.prunedTips ?? [])
+  ].map((point) => normalizeToFrame(point, other.frame))
+  const paired = new Set()
+  // matchBranches maps ids of its first argument to ids of its second.
+  for (const [ownId] of matchBranches(glyph.skeleton, other.skeleton)) paired.add(ownId)
+  for (const [, ownId] of matchBranches(other.skeleton, glyph.skeleton)) paired.add(ownId)
+  const describe = (skeleton, frame, branch) => ({
+    middle: normalizeToFrame(branch.middle, frame),
+    direction: branch.direction,
+    length: branch.length / Math.hypot(frame.sx, frame.sy)
+  })
+  const others = other.skeleton.branches.map((branch) => describe(other.skeleton, other.frame, branch))
+
+  return glyph.skeleton.terminals.filter((tip) => {
     const norm = normalizeToFrame(tip.point, glyph.frame)
-    if (spurs.some((spur) => Math.hypot(spur.x - norm.x, spur.y - norm.y) < reach)) return false
-    return !theirs.some((entry) => (
-      Math.hypot(entry.norm.x - norm.x, entry.norm.y - norm.y) < reach &&
-      entry.tip.direction.x * tip.direction.x + entry.tip.direction.y * tip.direction.y > -0.2
-    ))
+    if (ends.some((end) => Math.hypot(end.x - norm.x, end.y - norm.y) < reach)) return false
+    if (paired.has(tip.branch)) return false
+    const branch = glyph.skeleton.branches.find((candidate) => candidate.id === tip.branch)
+    if (!branch) return false
+    const own = describe(glyph.skeleton, glyph.frame, branch)
+    return !others.some((candidate) => {
+      if (!own.direction || !candidate.direction) return false
+      const along = Math.abs(own.direction.x * candidate.direction.x + own.direction.y * candidate.direction.y)
+      const ratio = candidate.length / Math.max(own.length, 1e-9)
+      return along > 0.7 && ratio > 0.4 && ratio < 2.5 &&
+        Math.hypot(own.middle.x - candidate.middle.x, own.middle.y - candidate.middle.y) < 0.3
+    })
   })
 }
 

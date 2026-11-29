@@ -319,3 +319,29 @@ test('strokes both glyphs have are never retracted', () => {
   assert.equal(markUnmatchedStrokes(from, to).length, 0)
   assert.ok(from.contours[0].features.every((feature) => !feature.retracts))
 })
+
+test('an arm both glyphs have is not retracted because it ends differently', () => {
+  // Stem with an arm cut off flat, against the same with the arm hooking down
+  // at its end (as a ball terminal does): the two arms stop heading different
+  // ways, but they are the same stroke.
+  const flat = [
+    { x: 300, y: 100 }, { x: 400, y: 100 }, { x: 400, y: 150 }, { x: 700, y: 150 }, { x: 700, y: 250 },
+    { x: 400, y: 250 }, { x: 400, y: 900 }, { x: 300, y: 900 }
+  ]
+  const hooked = [
+    { x: 300, y: 100 }, { x: 400, y: 100 }, { x: 400, y: 150 }, { x: 720, y: 150 }, { x: 720, y: 400 },
+    { x: 630, y: 400 }, { x: 630, y: 250 }, { x: 400, y: 250 }, { x: 400, y: 900 }, { x: 300, y: 900 }
+  ]
+  const from = glyph([flat])
+  const to = glyph([hooked])
+  assert.equal(unmatchedStrokeEnds(from, to).length, 0)
+  assert.equal(unmatchedStrokeEnds(to, from).length, 0)
+  assert.equal(markUnmatchedStrokes(from, to).length, 0)
+
+  const aligned = alignContours(from, 0, to, 0, { count: 96 })
+  const frame = aligned.fromPoints.map((point, index) => ({
+    x: (point.x + aligned.points[index].x) / 2,
+    y: (point.y + aligned.points[index].y) / 2
+  }))
+  assert.ok(Math.max(...frame.map((point) => point.x)) > 690, 'the arm is still there half-way')
+})

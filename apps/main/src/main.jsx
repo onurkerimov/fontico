@@ -619,7 +619,8 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
           ...pair,
           color: structurePalette[(index + 3) % structurePalette.length]
         })),
-        ops: glyph.structure?.ops ?? []
+        ops: glyph.structure?.ops ?? [],
+        retracting: glyph.structure?.retracting ?? []
       }
     })
 
@@ -697,6 +698,12 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
                 <line x1={pair.fromCenter.x} y1={pair.fromCenter.y} x2={pair.toCenter.x} y2={pair.toCenter.y} />
                 <circle cx={pair.fromCenter.x} cy={pair.fromCenter.y} r={unit * 5} />
                 <circle cx={pair.toCenter.x} cy={pair.toCenter.y} r={unit * 5} strokeDasharray={`${unit * 3} ${unit * 2}`} />
+              </g>
+            ))}
+            {glyph.retracting.map((stroke, index) => (
+              <g key={`retract-${index}`} stroke={skeletonOverlayColors.change} strokeWidth={unit * 1.6}>
+                <circle cx={stroke.tip.x} cy={stroke.tip.y} r={unit * 7} strokeDasharray={`${unit * 3} ${unit * 2}`} />
+                <circle cx={stroke.tip.x} cy={stroke.tip.y} r={unit * 2} fill={skeletonOverlayColors.change} />
               </g>
             ))}
             {glyph.ops.map((op, index) => (op.type === 'open' ? (
