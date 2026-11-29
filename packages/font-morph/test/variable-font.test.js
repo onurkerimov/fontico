@@ -224,3 +224,37 @@ test('exportVariableFontGrid writes two axes and falls back per character', () =
   assert.equal(sum, 0xb1b0afba)
   assert.throws(() => exportVariableFontGrid(fonts.slice(0, 3)))
 })
+
+test('fvar carries named instances and the name table their names', () => {
+  const a = fontFor({ D: bowl(100, -700, 0, 260, 420) })
+  const b = fontFor({ D: bowl(160, -750, 0, 400, 650) })
+  const { bytes } = exportVariableFont(a, b, {
+    characters: 'D',
+    familyName: 'Alpha Beta Morph',
+    instances: [{ name: 'Alpha', location: [0] }, { name: 'Half', location: [50] }, { name: 'Beta', location: [100] }]
+  })
+  const { view, tables } = readTables(bytes)
+  const fvar = tables.fvar.offset
+  assert.equal(view.getUint16(fvar + 12), 3, 'three instances')
+  assert.equal(view.getUint16(fvar + 14), 8, 'instance record size for one axis')
+  const first = fvar + 16 + 20
+  assert.deepEqual([0, 1, 2].map((index) => view.getInt32(first + index * 8 + 4) / 65536), [0, 50, 100])
+  assert.deepEqual([0, 1, 2].map((index) => view.getUint16(first + index * 8)), [257, 258, 259])
+  // Names: family, the axis, and the three instances.
+  const name = tables.name.offset
+  const strings = name + view.getUint16(name + 4)
+  const names = new Map()
+  for (let index = 0; index < view.getUint16(name + 2); index += 1) {
+    const record = name + 6 + index * 12
+    const start = strings + view.getUint16(record + 10)
+    let text = ''
+    for (let k = 0; k < view.getUint16(record + 8); k += 2) text += String.fromCharCode(view.getUint16(start + k))
+    names.set(view.getUint16(record + 6), text)
+  }
+  assert.equal(names.get(1), 'Alpha Beta Morph')
+  assert.equal(names.get(256), 'Morph')
+  assert.deepEqual([257, 258, 259].map((id) => names.get(id)), ['Alpha', 'Half', 'Beta'])
+  // Without explicit instances there are still some.
+  const plain = readTables(exportVariableFont(a, b, { characters: 'D' }).bytes)
+  assert.equal(plain.view.getUint16(plain.tables.fvar.offset + 12), 3)
+})

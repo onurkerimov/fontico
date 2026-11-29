@@ -155,10 +155,19 @@ function checksum(bytes) {
 
 // glyphs: [{ unicode, advances: [per master], contours: [{ masters: [pieces per master] }] }]
 // axes:   [{ tag, name }]  (K axes, 2^K masters; values run 0..100)
+// instances: [{ name, location: [0..100 per axis] }] named instances for font
+//         menus; by default the corners and the middle of the design space.
 // Returns a Uint8Array holding the font file.
-export function buildVariableFont({ glyphs, axes, familyName = 'Fontico Morph', unitsPerEm = 1000, ascender = 800, descender = -200 }) {
+export function buildVariableFont({ glyphs, axes, instances = null, familyName = 'Fontico Morph', unitsPerEm = 1000, ascender = 800, descender = -200 }) {
   const axisCount = axes.length
   const masterCount = 1 << axisCount
+  const named = instances ?? [
+    ...Array.from({ length: masterCount }, (_, mask) => ({
+      name: axes.map((axis, index) => `${axis.name} ${mask & (1 << index) ? 100 : 0}`).join(' '),
+      location: axes.map((_, index) => (mask & (1 << index) ? 100 : 0))
+    })),
+    { name: axes.map((axis) => `${axis.name} 50`).join(' '), location: axes.map(() => 50) }
+  ]
   const all = [{ unicode: null, advances: Array(masterCount).fill(Math.round(unitsPerEm / 2)), contours: [] }, ...glyphs]
   const built = all.map((glyph) => ({
     ...glyphPoints(glyph.contours.filter((contour) => contour.masters?.length === masterCount && contour.masters.every(Boolean)), masterCount),
@@ -245,9 +254,13 @@ export function buildVariableFont({ glyphs, axes, familyName = 'Fontico Morph', 
 
   // fvar, STAT
   const fvar = new Writer()
-  fvar.u16(1); fvar.u16(0); fvar.u16(16); fvar.u16(2); fvar.u16(axisCount); fvar.u16(20); fvar.u16(0); fvar.u16(4 + 4 * axisCount)
+  fvar.u16(1); fvar.u16(0); fvar.u16(16); fvar.u16(2); fvar.u16(axisCount); fvar.u16(20); fvar.u16(named.length); fvar.u16(4 + 4 * axisCount)
   axes.forEach((axis, index) => {
     fvar.tag(axis.tag); fvar.fixed(0); fvar.fixed(0); fvar.fixed(100); fvar.u16(0); fvar.u16(256 + index)
+  })
+  named.forEach((instance, index) => {
+    fvar.u16(256 + axisCount + index); fvar.u16(0)
+    for (let axis = 0; axis < axisCount; axis += 1) fvar.fixed(Math.max(0, Math.min(100, instance.location[axis] ?? 0)))
   })
   const stat = new Writer()
   stat.u16(1); stat.u16(1); stat.u16(8); stat.u16(axisCount); stat.u32(20); stat.u16(0); stat.u32(0); stat.u16(2)
@@ -327,7 +340,8 @@ export function buildVariableFont({ glyphs, axes, familyName = 'Fontico Morph', 
   const names = [
     [1, familyName], [2, 'Regular'], [3, `${postScript}-Variable-${stamp}`], [4, familyName],
     [5, 'Version 1.000'], [6, `${postScript}-Regular`],
-    ...axes.map((axis, index) => [256 + index, axis.name])
+    ...axes.map((axis, index) => [256 + index, axis.name]),
+    ...named.map((instance, index) => [256 + axisCount + index, instance.name])
   ]
   const name = new Writer()
   const strings = new Writer()

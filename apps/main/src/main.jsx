@@ -1295,7 +1295,22 @@ function App() {
         const { bytes, glyphCount, skipped } = (gridFonts
           ? (options) => exportVariableFontGrid(gridFonts, options)
           : (options) => exportVariableFont(loadedA.font, loadedB.font, options))({
-          familyName: `${activeFontA.family} ${activeFontB.family} Morph`,
+          familyName: gridFonts
+            ? `${activeFontA.family} ${activeFontB.family} ${loadedGrid.a2.family} ${loadedGrid.b2.family} Morph`
+            : `${activeFontA.family} ${activeFontB.family} Morph`,
+          instances: gridFonts
+            ? [
+                { name: activeFontA.family, location: [0, 0] },
+                { name: activeFontB.family, location: [100, 0] },
+                { name: loadedGrid.a2.family, location: [0, 100] },
+                { name: loadedGrid.b2.family, location: [100, 100] },
+                { name: 'Middle', location: [50, 50] }
+              ]
+            : [
+                { name: activeFontA.family, location: [0] },
+                { name: 'Half', location: [50] },
+                { name: activeFontB.family, location: [100] }
+              ],
           align: { ...skeletonAlign, method: skeletonAlignMethod }
         })
         const url = URL.createObjectURL(new Blob([bytes], { type: 'font/ttf' }))

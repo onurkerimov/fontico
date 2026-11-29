@@ -1299,6 +1299,7 @@ export function exportVariableFont(fontA, fontB, {
   const bytes = buildVariableFont({
     glyphs,
     axes: [axis],
+    instances: options.instances ?? [0, 50, 100].map((value) => ({ name: `${axis.name} ${value}`, location: [value] })),
     familyName,
     unitsPerEm,
     ascender: metric('ascender', 800),
@@ -1400,6 +1401,7 @@ export function exportVariableFontGrid(fonts, {
   const bytes = buildVariableFont({
     glyphs,
     axes,
+    instances: options.instances ?? null,
     familyName,
     unitsPerEm,
     ascender: metric('ascender', 800),
