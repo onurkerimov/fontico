@@ -304,7 +304,7 @@ function coverRuns(own, other, ownLists, otherLists, holeMap) {
     // badly it lines up (a hairline the centre line barely follows).
     const near = list.samples.map((sample) => {
       const hit = nearestSample(otherLists, sample.norm, null, 0, (candidate) => compatible(sample, candidate))
-      return Boolean(hit && hit.distance < 1.6 * (sample.rn + hit.sample.rn) + TAU * 2)
+      return Boolean(hit && hit.distance < 1.2 * (sample.rn + hit.sample.rn) + TAU)
     })
     result.push({ list, runs: kept, near })
   }
@@ -361,7 +361,7 @@ function tailsOf(coverage, minimumStroke, lone, otherEnds) {
       // flag of a "1" against a shorter one): only the part beyond reach of
       // every free end of the other glyph is really missing there.
       const tipNorm = samples[end.tip].norm
-      if (otherEnds.some((point) => Math.hypot(point.x - tipNorm.x, point.y - tipNorm.y) < 0.3)) continue
+      if (otherEnds.some((point) => Math.hypot(point.x - tipNorm.x, point.y - tipNorm.y) < 0.4)) continue
       tails.push({
         branch,
         list,
@@ -491,7 +491,7 @@ function sideAnchors(fromGlyph, toGlyph, match, spacing) {
         // them on each other (and handles serifs and spurs with its span
         // warp); anchors along them only pin what is not yet pinned: strokes
         // round paired counters, which are paired counter by counter.
-        if (globalThis.__allSides !== true && !(own.rings.length && partner.rings.length)) continue
+        if (!(own.rings.length && partner.rings.length)) continue
         // Keep clear of junctions and free ends: there the sides belong to
         // the junction or the cap.
         const clear = (sample, entry) => {
@@ -585,7 +585,7 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
   const otherList = otherLists.find((entry) => entry.branch.id === otherRoot.branch)
   const otherLast = otherList.samples.length - 1
   const atEnd = tail.matched && ((otherRoot.index <= 1 && otherList.branch.terminalStart) || (otherRoot.index >= otherLast - 1 && otherList.branch.terminalEnd))
-  const half = Math.min(otherContour.total * 0.08, (atEnd ? (globalThis.__capHalf ?? 0.9) : (globalThis.__sideHalf ?? 0.35)) * Math.min(otherRoot.r, rootStation.r))
+  const half = Math.min(otherContour.total * 0.08, (atEnd ? 0.9 : 0.35) * Math.min(otherRoot.r, rootStation.r))
   const landing = [target.arc - half, target.arc, target.arc + half]
 
   const anchors = []

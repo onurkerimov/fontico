@@ -967,7 +967,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     const indexPairs = (matches) => matches
       .map((match) => [fromContext.indexOf.get(match.from), toContext.indexOf.get(match.to)])
       .filter(([a, b]) => a !== undefined && b !== undefined)
-    const strokes = options.strokes === false || (typeof process !== "undefined" && process.env?.FONTICO_NOSTROKES)
+    const strokes = options.strokes === false
       ? null
       : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)])
 
@@ -1099,7 +1099,6 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
       if (points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))) break
 
       const folds = alignmentFoldCount(aligned.fromPoints, aligned.points)
-      if (globalThis.__fdebug) console.log('drop', drop, 'folds', folds, 'anchors', aligned.anchors, 'stroke', aligned.strokeAnchors, fromIndex, toIndex)
       // Blending control points must not fold where the point mapping does
       // not; such a contour keeps the polyline output.
       if (aligned.curves && curveFoldCount(aligned.curves) > folds) {
@@ -1222,17 +1221,18 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
   const curved = !options.polyline
   let aligned = alignBySkeletonCorners(from, to, context, curved)
 
-  // Anchors that fold on the way: the corner-only mapping and the best-turn
-  // mapping (no anchors, both end shapes exact) are tried too. They are
-  // compared by the folded share of the in-between outline, not by counting
-  // crossings: a sliver where a retracting tail leaves its stroke crosses the
-  // outline as often as a stroke turned inside out does. The stroke mapping
-  // keeps its place unless it folds clearly more.
+  // Corner anchors that fold on the way: the best-turn mapping (no anchors,
+  // both end shapes exact) when it folds less.
   if (aligned && !aligned.strokeAnchors && aligned.folds > 0) {
-    // Corner anchors only: the best-turn mapping when it folds less.
     const turned = alignBySkeletonCorners(from, to, context, curved, true)
     if (turned && turned.folds < aligned.folds) aligned = turned
-  } else if (!aligned || (aligned.folds > 0 && !globalThis.__nofallback)) {
+  } else if (!aligned || aligned.folds > 0) {
+    // Stroke anchors that fold (or no anchors at all): the corner-only and
+    // the best-turn mappings are tried too, compared by the folded share of
+    // the in-between outline rather than by counting crossings: a sliver
+    // where a retracting tail leaves its stroke crosses the outline as often
+    // as a stroke turned inside out does. The stroke mapping keeps its place
+    // unless it folds clearly more.
     const share = (candidate) => (candidate ? foldedShare(candidate.fromPoints, candidate.points) : Infinity)
     const own = share(aligned)
     const others = []
@@ -1250,7 +1250,6 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
     }
     const slack = aligned?.strokeAnchors ? 0.004 : 0
     if (best && (!aligned || bestShare + slack < own || (Math.abs(bestShare - own) <= 1e-9 && best.folds < aligned.folds))) aligned = best
-    if (globalThis.__fdebug) console.log('choose own', own, 'best', bestShare, best?.rotation, 'keep', aligned === best ? 'other' : 'own')
   }
   if (!aligned) return resampledFallback(from, to)
 

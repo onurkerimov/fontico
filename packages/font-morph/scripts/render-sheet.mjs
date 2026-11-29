@@ -3,14 +3,14 @@
 // the design space per glyph (or 5 steps for a 2-font job), black on white.
 //
 //   node scripts/render-sheet.mjs --job grid1 --chars '$&4Qb1g' --out DIR [--fonts DIR]
-//                                 [--steps 5] [--cell 180] [--label before]
+//                                 [--steps 5] [--cell 180] [--label before] [--src DIR]
 //
 // Needs Playwright (the global install is used when the package has none).
 
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { parseFont, buildGlyphMasters, buildGlyphMastersGrid, blendGlyphMasters } from '../src/index.js'
+import { pathToFileURL } from 'node:url'
 import { JOBS } from './detect-artifacts.mjs'
 import { loadPlaywright } from './playwright.mjs'
 
@@ -25,6 +25,10 @@ const cell = Number(args.cell ?? 180)
 const out = args.out ?? '.'
 const label = args.label ?? ''
 fs.mkdirSync(out, { recursive: true })
+// --src renders with another copy of the engine (say, a checkout of an older
+// commit) for before / after sheets.
+const src = path.resolve(args.src ?? path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src'))
+const { parseFont, buildGlyphMasters, buildGlyphMastersGrid, blendGlyphMasters } = await import(pathToFileURL(path.join(src, 'index.js')).href)
 
 // --ids a,b[,c,d] renders fonts that are not a job.
 const ids = args.ids ? args.ids.split(',') : JOBS[job]

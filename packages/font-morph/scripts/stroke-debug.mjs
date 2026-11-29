@@ -24,7 +24,6 @@ const fonts = ids.map((id) => {
 })
 const texts = fonts.map((font) => textPath(font, char))
 const options = args.strokes === 'off' ? { strokes: false } : {}
-if (args.nofallback) globalThis.__nofallback = true
 const morph = buildTextInterpolator(texts[0], texts[1], options)
 const debug = morph.debug[0]
 const strokes = debug?.structure?.strokes
