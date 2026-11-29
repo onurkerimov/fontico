@@ -16,9 +16,12 @@ import {
 } from 'lucide-react'
 import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
 import {
+  blendTextMasters,
   buildTextInterpolator,
+  buildTextMastersGrid,
   canvasSize,
   exportVariableFont,
+  exportVariableFontGrid,
   leftAlignInset,
   morphFrameHasPaths,
   morphFramePaths,
@@ -80,6 +83,12 @@ const defaultState = {
 }
 
 const fontMap = new Map(bundledGoogleFonts.map((font) => [font.id, font]))
+// Choices for the two extra fonts of the four-font mode: the most used ones.
+const gridFontOptions = bundledGoogleFonts
+  .filter((font) => font.directory && font.fileName && font.subsets?.includes('latin'))
+  .sort((a, b) => (a.popularity ?? 9999) - (b.popularity ?? 9999))
+  .slice(0, 250)
+  .sort((a, b) => a.family.localeCompare(b.family))
 const fallbackFonts = [
   { id: 'inter', family: 'Inter', category: 'Sans Serif', directory: 'inter', fileName: 'Inter[opsz,wght].ttf', popularity: 1, subsets: ['latin'], axes: ['opsz', 'wght'] },
   { id: 'playfair-display', family: 'Playfair Display', category: 'Serif', directory: 'playfairdisplay', fileName: 'PlayfairDisplay[wght].ttf', popularity: 31, subsets: ['latin'], axes: ['wght'] },
@@ -283,7 +292,7 @@ function decodeSkeletonAlign(value) {
   return Object.fromEntries(skeletonAlignOptions.map((option) => [option.value, codes.includes(option.code)]))
 }
 
-function encodeState({ palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod }) {
+function encodeState({ palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod, grid }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -297,6 +306,12 @@ function encodeState({ palette, fontA, fontB, customText, composition, constrain
   if (encodeSkeletonAlign(skeletonAlign)) {
     params.set('align', encodeSkeletonAlign(skeletonAlign))
     if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
+  }
+  if (grid?.on) {
+    params.set('fonts', '4')
+    params.set('a2', grid.a2)
+    params.set('b2', grid.b2)
+    params.set('mix2', String(grid.mix2))
   }
   params.set('ac', constraints.A.category)
   params.set('at', constraints.A.trait)
@@ -369,6 +384,12 @@ function decodeInitialState() {
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
+    grid: {
+      on: params.get('fonts') === '4',
+      a2: fontMap.has(params.get('a2')) ? params.get('a2') : 'roboto',
+      b2: fontMap.has(params.get('b2')) ? params.get('b2') : 'merriweather',
+      mix2: decodeComposition(params.get('mix2'), 0)
+    },
     constraints: {
       A: {
         category: decodeCategory(params.get('ac'), defaultState.constraints.A.category),
@@ -832,6 +853,9 @@ function App() {
   const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
+  // Four-font mode: fonts A2 and B2 sit at the far end of a second axis.
+  const [grid, setGrid] = useState(initial.grid)
+  const [loadedGrid, setLoadedGrid] = useState({ a2: null, b2: null })
   const [constraints, setConstraints] = useState(initial.constraints)
   const skipHistoryPushRef = useRef(true)
   const lastHistoryPushRef = useRef(0)
@@ -896,7 +920,8 @@ function App() {
     constraints,
     skeletonOverlay,
     skeletonAlign,
-    skeletonAlignMethod
+    skeletonAlignMethod,
+    grid
   })}`
   const css = `--composition-bg: ${toHex(previewPalette.background)};
 --composition-text: ${toHex(previewPalette.foreground)};
@@ -966,7 +991,8 @@ function App() {
       constraints,
       skeletonOverlay,
       skeletonAlign,
-      skeletonAlignMethod
+      skeletonAlignMethod,
+      grid
     })}`
     const currentUrl = `${window.location.pathname}${window.location.search}`
     if (nextUrl === currentUrl) {
@@ -986,7 +1012,7 @@ function App() {
       window.history.pushState(null, '', nextUrl)
     }
     lastHistoryPushRef.current = now
-  }, [palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod])
+  }, [palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod, grid])
 
   useEffect(() => {
     const onPopState = () => {
@@ -1002,6 +1028,7 @@ function App() {
       setSkeletonOverlay(next.skeletonOverlay)
       setSkeletonAlign(next.skeletonAlign)
       setSkeletonAlignMethod(next.skeletonAlignMethod)
+      setGrid(next.grid)
       setConstraints(next.constraints)
     }
     window.addEventListener('popstate', onPopState)
@@ -1107,6 +1134,45 @@ function App() {
       : mergeBounds(morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)]))
   ), [endpointCenterPath, morphPaths])
   const morphViewBox = useMemo(() => viewBoxForBounds(centerPathBounds), [centerPathBounds])
+
+  useEffect(() => {
+    if (!grid.on) return undefined
+    let cancelled = false
+    for (const key of ['a2', 'b2']) {
+      const option = fontMap.get(grid[key])
+      if (!option) continue
+      loadGoogleFont(option)
+        .then((font) => {
+          if (!cancelled) setLoadedGrid((current) => ({ ...current, [key]: font }))
+        })
+        .catch(() => {
+          if (!cancelled) setMessages([`Could not load ${option.family}.`])
+        })
+    }
+    return () => {
+      cancelled = true
+    }
+  }, [grid.on, grid.a2, grid.b2])
+  const gridFonts = useMemo(() => {
+    const ready = grid.on && loadedA?.id === fontA && loadedB?.id === fontB &&
+      loadedGrid.a2?.id === grid.a2 && loadedGrid.b2?.id === grid.b2
+    return ready ? [loadedA.font, loadedB.font, loadedGrid.a2.font, loadedGrid.b2.font] : null
+  }, [grid.on, grid.a2, grid.b2, fontA, fontB, loadedA, loadedB, loadedGrid])
+  const gridMasters = useMemo(() => {
+    if (!gridFonts) return null
+    try {
+      return buildTextMastersGrid(gridFonts, compositionText.replace(/\n/g, ' '), {
+        align: { ...skeletonAlign, method: skeletonAlignMethod }
+      })
+    } catch {
+      return null
+    }
+  }, [gridFonts, compositionText, skeletonAlign, skeletonAlignMethod])
+  const gridView = useMemo(() => {
+    if (!gridMasters) return null
+    const blended = blendTextMasters(gridMasters, [morphAmount / 100, grid.mix2 / 100])
+    return { ...blended, viewBox: `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
+  }, [gridMasters, morphAmount, grid.mix2])
   const skeletonDebug = skeletonOverlay !== 'off'
     ? interpolatorState.interpolator?.debug ?? null
     : null
@@ -1226,7 +1292,9 @@ function App() {
     window.setTimeout(() => {
       try {
         const started = performance.now()
-        const { bytes, glyphCount, skipped } = exportVariableFont(loadedA.font, loadedB.font, {
+        const { bytes, glyphCount, skipped } = (gridFonts
+          ? (options) => exportVariableFontGrid(gridFonts, options)
+          : (options) => exportVariableFont(loadedA.font, loadedB.font, options))({
           familyName: `${activeFontA.family} ${activeFontB.family} Morph`,
           align: { ...skeletonAlign, method: skeletonAlignMethod }
         })
@@ -1285,13 +1353,15 @@ function App() {
           <svg className="original-preview original-preview-top" viewBox={originalViewBoxA} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontA.family} original`}>
             <GlyphPaths glyphs={originalPathA?.glyphs} maskPrefix="fontico-original-a" />
           </svg>
-          <svg className="morph-preview" viewBox={morphViewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${jointFontName} interpolated`}>
-            {endpointCenterPath ? (
+          <svg className="morph-preview" viewBox={gridView?.viewBox ?? morphViewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${jointFontName} interpolated`}>
+            {gridView ? gridView.glyphs.map((glyph, index) => (
+              <path key={`grid-${index}`} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
+            )) : endpointCenterPath ? (
               <GlyphPaths glyphs={endpointCenterPath.glyphs} maskPrefix="fontico-center-endpoint" />
             ) : (
               <GlyphPaths glyphs={morphPaths} maskPrefix="fontico-morph" />
             )}
-            <SkeletonOverlay debug={skeletonDebug} mode={skeletonOverlay} amount={morphAmount} unit={overlayUnit} />
+            <SkeletonOverlay debug={gridView ? null : skeletonDebug} mode={skeletonOverlay} amount={morphAmount} unit={overlayUnit} />
           </svg>
           <svg className="original-preview original-preview-bottom" viewBox={originalViewBoxB} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontB.family} original`}>
             <GlyphPaths glyphs={originalPathB?.glyphs} maskPrefix="fontico-original-b" />
@@ -1387,6 +1457,42 @@ function App() {
             <span>Interpolation</span>
             <SlidersHorizontal size={16} />
           </div>
+            <div className="mapper-field">
+              <span>Fonts</span>
+              <div className="mapper-grid" role="group" aria-label="Number of fonts">
+                <button type="button" className={grid.on ? '' : 'active'} aria-pressed={!grid.on} onClick={() => setGrid((current) => ({ ...current, on: false }))}>
+                  2 fonts
+                </button>
+                <button type="button" className={grid.on ? 'active' : ''} aria-pressed={grid.on} onClick={() => setGrid((current) => ({ ...current, on: true }))}>
+                  4 fonts (2 axes)
+                </button>
+              </div>
+            </div>
+            {grid.on ? (
+              <>
+                {[['a2', 'Font A2 (axis 2 from A)'], ['b2', 'Font B2 (axis 2 from B)']].map(([key, label]) => (
+                  <label key={key}>
+                    <span>{label}</span>
+                    <select value={grid[key]} onChange={(event) => setGrid((current) => ({ ...current, [key]: event.target.value }))}>
+                      {gridFontOptions.map((font) => (
+                        <option key={font.id} value={font.id}>{font.family}</option>
+                      ))}
+                    </select>
+                  </label>
+                ))}
+                <label className="range-field">
+                  <span>Axis 2: {grid.mix2}%</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    value={grid.mix2}
+                    aria-label="Second axis"
+                    onChange={(event) => setGrid((current) => ({ ...current, mix2: Number(event.target.value) }))}
+                  />
+                </label>
+              </>
+            ) : null}
             <label>
               <span>Skeleton Overlay</span>
               <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>

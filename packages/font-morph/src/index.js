@@ -1407,3 +1407,45 @@ export function exportVariableFontGrid(fonts, {
   })
   return { bytes, glyphCount: glyphs.length + 1, skipped, flat }
 }
+
+// Compatible outlines for every character of a text in four fonts (see
+// exportVariableFontGrid for the corner order). A character whose outlines
+// cannot share one structure follows the first axis only; one a font lacks
+// is null.
+export function buildTextMastersGrid(fonts, text, options = {}) {
+  const cache = new Map()
+  return [...text].map((char) => {
+    if (!cache.has(char)) {
+      let masters = buildGlyphMastersGrid(fonts, char, options)
+      if (!masters) {
+        const pair = buildGlyphMasters(fonts[0], fonts[1], char, options)
+        masters = pair
+          ? {
+              flat: true,
+              advances: [...pair.advances, ...pair.advances],
+              contours: pair.contours.map((contour) => ({ masters: [...contour.masters, ...contour.masters] }))
+            }
+          : null
+      }
+      cache.set(char, masters)
+    }
+    return cache.get(char)
+  })
+}
+
+// The text at one point of the design space: outlines (y down, baseline at 0,
+// 1000 units per em) with their x positions, and the total width.
+export function blendTextMasters(glyphs, location) {
+  let cursor = 0
+  const placed = []
+  for (const glyph of glyphs) {
+    if (!glyph) {
+      cursor += 300
+      continue
+    }
+    const blended = blendGlyphMasters(glyph, location)
+    if (blended.d) placed.push({ d: blended.d, x: cursor })
+    cursor += blended.advance
+  }
+  return { glyphs: placed, width: cursor }
+}
