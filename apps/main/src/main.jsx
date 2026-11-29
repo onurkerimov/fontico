@@ -838,6 +838,132 @@ function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, lo
   )
 }
 
+const xyPadSnapPoints = [0, 25, 50, 75, 100]
+
+function snapPadValue(value) {
+  const near = xyPadSnapPoints.find((point) => Math.abs(point - value) <= 2)
+  return near ?? value
+}
+
+// A sample word blended at one point of the design space, with the glyphs
+// placed side by side as the engine lays them out.
+function PadSample({ masters, point, viewBox, className }) {
+  const blended = useMemo(() => {
+    if (!masters) return null
+    try {
+      return blendTextMasters(masters, point)
+    } catch {
+      return null
+    }
+  }, [masters, point[0], point[1]])
+  if (!blended || !viewBox) return null
+  return (
+    <svg className={className} viewBox={viewBox} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
+      {blended.glyphs.map((glyph, index) => (
+        <path key={index} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
+      ))}
+    </svg>
+  )
+}
+
+// Four-font design space: font A bottom-left, B bottom-right, A2 top-left,
+// B2 top-right. x is axis 1 (A → B), y is axis 2 (A → A2).
+function XYPad({ x, y, corners, masters, viewBox, onMove, onStart, onCommit }) {
+  const fieldRef = useRef(null)
+  const draggingRef = useRef(false)
+  const fx = x / 100
+  const fy = y / 100
+  const weights = {
+    a: (1 - fx) * (1 - fy),
+    b: fx * (1 - fy),
+    a2: (1 - fx) * fy,
+    b2: fx * fy
+  }
+
+  function pointFromEvent(event) {
+    const rect = fieldRef.current.getBoundingClientRect()
+    const px = Math.min(Math.max((event.clientX - rect.left) / rect.width, 0), 1) * 100
+    const py = Math.min(Math.max(1 - (event.clientY - rect.top) / rect.height, 0), 1) * 100
+    return [snapPadValue(Math.round(px)), snapPadValue(Math.round(py))]
+  }
+
+  function handlePointerDown(event) {
+    if (event.button !== 0) return
+    event.preventDefault()
+    fieldRef.current.setPointerCapture(event.pointerId)
+    draggingRef.current = true
+    onStart()
+    onMove(...pointFromEvent(event))
+  }
+
+  function handlePointerMove(event) {
+    if (!draggingRef.current) return
+    onMove(...pointFromEvent(event))
+  }
+
+  function endDrag() {
+    if (!draggingRef.current) return
+    draggingRef.current = false
+    onCommit()
+  }
+
+  function handleKeyDown(event) {
+    const step = event.shiftKey ? 10 : 1
+    const moves = { ArrowLeft: [-step, 0], ArrowRight: [step, 0], ArrowUp: [0, step], ArrowDown: [0, -step] }
+    const move = moves[event.key]
+    if (!move) return
+    event.preventDefault()
+    const clamp = (value) => Math.min(Math.max(value, 0), 100)
+    onMove(clamp(x + move[0]), clamp(y + move[1]))
+    onCommit()
+  }
+
+  return (
+    <div className="xy-pad">
+      <div
+        ref={fieldRef}
+        className="xy-pad-field"
+        role="slider"
+        tabIndex="0"
+        aria-label="Four-font blend"
+        aria-valuetext={`Axis 1 ${x}%, axis 2 ${y}%`}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={endDrag}
+        onPointerCancel={endDrag}
+        onLostPointerCapture={endDrag}
+        onKeyDown={handleKeyDown}
+        onDoubleClick={() => {
+          onMove(50, 50)
+          onCommit()
+        }}
+        style={{ '--pad-x': `${x}%`, '--pad-y': `${100 - y}%` }}
+      >
+        <span className="xy-pad-axis xy-pad-axis-x" aria-hidden="true" />
+        <span className="xy-pad-axis xy-pad-axis-y" aria-hidden="true" />
+        {corners.map((corner) => {
+          const share = Math.round(weights[corner.key] * 100)
+          return (
+            <div key={corner.key} className={`xy-pad-corner xy-pad-corner-${corner.key}`} style={{ '--share': weights[corner.key] }}>
+              <PadSample className="xy-pad-corner-sample" masters={masters} point={corner.point} viewBox={viewBox} />
+              <span className="xy-pad-corner-name">{corner.family}</span>
+              <strong className="xy-pad-corner-share">{share}%</strong>
+            </div>
+          )
+        })}
+        <div className="xy-pad-puck" aria-hidden="true">
+          <PadSample className="xy-pad-puck-sample" masters={masters} point={[fx, fy]} viewBox={viewBox} />
+        </div>
+      </div>
+      <div className="xy-pad-readout">
+        <span>Axis 1 <strong>{x}%</strong></span>
+        <span>Axis 2 <strong>{y}%</strong></span>
+        <button type="button" onClick={() => { onMove(50, 50); onCommit() }}>Center</button>
+      </div>
+    </div>
+  )
+}
+
 function ActionButton({ copied, icon, copiedIcon = <Check size={16} />, children, ...props }) {
   return (
     <button className="action-button" type="button" {...props}>
@@ -1201,6 +1327,32 @@ function App() {
       return null
     }
   }, [gridFonts, compositionText, skeletonAlign, skeletonAlignMethod])
+  // A short sample for the XY pad, with one view box that fits all four
+  // corners so the puck's sample does not jump in size while dragging.
+  const padMasters = useMemo(() => {
+    if (!gridFonts) return null
+    try {
+      return buildTextMastersGrid(gridFonts, 'Ag', { align: { ...skeletonAlign, method: skeletonAlignMethod } })
+    } catch {
+      return null
+    }
+  }, [gridFonts, skeletonAlign, skeletonAlignMethod])
+  const padViewBox = useMemo(() => {
+    if (!padMasters) return null
+    const bounds = mergeBounds([[0, 0], [1, 0], [0, 1], [1, 1], [0.5, 0.5]].flatMap((point) => {
+      try {
+        return blendTextMasters(padMasters, point).glyphs.map((glyph) => {
+          const own = pathBounds(glyph.d)
+          return own ? { x1: own.x1 + glyph.x, y1: own.y1, x2: own.x2 + glyph.x, y2: own.y2 } : null
+        })
+      } catch {
+        return []
+      }
+    }))
+    if (!bounds) return null
+    const pad = Math.max(bounds.x2 - bounds.x1, bounds.y2 - bounds.y1) * 0.08
+    return `${bounds.x1 - pad} ${bounds.y1 - pad} ${bounds.x2 - bounds.x1 + pad * 2} ${bounds.y2 - bounds.y1 + pad * 2}`
+  }, [padMasters])
   const gridView = useMemo(() => {
     if (!gridMasters) return null
     const blended = blendTextMasters(gridMasters, [morphAmount / 100, grid.mix2 / 100])
@@ -1566,7 +1718,34 @@ function App() {
           </label>
         </section>
 
-        <section className="control-group">
+        {grid.on ? (
+          <section className="control-group">
+            <div className="group-heading">
+              <span>Font Composition</span>
+              <strong>{liveComposition}% · {grid.mix2}%</strong>
+            </div>
+            <XYPad
+              x={liveComposition}
+              y={grid.mix2}
+              masters={padMasters}
+              viewBox={padViewBox}
+              corners={[
+                { key: 'a2', family: cornerA2?.family ?? 'A2', point: [0, 1] },
+                { key: 'b2', family: cornerB2?.family ?? 'B2', point: [1, 1] },
+                { key: 'a', family: activeFontA.family, point: [0, 0] },
+                { key: 'b', family: activeFontB.family, point: [1, 0] }
+              ]}
+              onStart={startScrubbing}
+              onMove={(nextX, nextY) => {
+                const next = updateLiveComposition(nextX)
+                if (!isScrubbingRef.current) setComposition(next)
+                setGrid((current) => (current.mix2 === nextY ? current : { ...current, mix2: nextY }))
+              }}
+              onCommit={() => commitComposition()}
+            />
+          </section>
+        ) : null}
+        <section className="control-group" hidden={grid.on}>
           <div className="group-heading">
             <span>Font Composition</span>
             <strong>{100 - liveComposition}/{liveComposition}</strong>
@@ -1648,17 +1827,6 @@ function App() {
                     </label>
                   )
                 })}
-                <label className="range-field">
-                  <span>Axis 2: {grid.mix2}%</span>
-                  <input
-                    type="range"
-                    min="0"
-                    max="100"
-                    value={grid.mix2}
-                    aria-label="Second axis"
-                    onChange={(event) => setGrid((current) => ({ ...current, mix2: Number(event.target.value) }))}
-                  />
-                </label>
               </>
             ) : null}
             <label>
