@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { buildGlyphMasters, exportVariableFont } from '../src/index.js'
+import { blendGlyphMasters, buildGlyphMasters, buildGlyphMastersGrid, exportVariableFont, exportVariableFontGrid } from '../src/index.js'
 import { buildVariableFont, compatibleQuadratics } from '../src/variable-font.js'
 
 const KAPPA = 0.5522847498
@@ -141,4 +141,86 @@ test('two axes: four corner masters are stored as three delta sets', () => {
   const item = store + view.getUint32(store + 8)
   const deltas = [0, 1, 2].map((index) => view.getInt16(item + 6 + 6 + 6 + index * 2))
   assert.deepEqual(deltas, [100, 20, 80])
+})
+
+function polygon(points, advance) {
+  return {
+    advance,
+    commands: [...points.map(([x, y], index) => ({ type: index ? 'L' : 'M', x, y })), { type: 'Z' }]
+  }
+}
+
+function pathBox(d) {
+  const values = d.match(/-?\d+(?:\.\d+)?/g).map(Number)
+  const xs = values.filter((_, index) => index % 2 === 0)
+  const ys = values.filter((_, index) => index % 2 === 1)
+  return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+}
+
+test('four masters share one structure although their pairings cut the reference differently', () => {
+  // The reference is a smooth bowl. One master is a bowl too (few, shared
+  // nodes), the others are polygons whose corners fall at other places, so
+  // each pairing cuts the reference outline at its own set of points.
+  const fonts = [
+    fontFor({ D: bowl(100, -700, 0, 260, 420) }),
+    fontFor({ D: bowl(80, -750, 0, 400, 560) }),
+    fontFor({ D: polygon([[100, 0], [100, -700], [300, -620], [380, -350], [300, -80]], 450) }),
+    fontFor({ D: polygon([[60, 0], [60, -760], [420, -760], [520, -500], [520, -200], [420, 0]], 640) })
+  ]
+  const pairCuts = fonts.slice(1).map((font) => buildGlyphMasters(fonts[0], font, 'D').contours[0].masters[0].length)
+  const grid = buildGlyphMastersGrid(fonts, 'D')
+  assert.ok(grid, 'the pairings merge')
+  assert.equal(grid.contours.length, 1)
+  const counts = grid.contours[0].masters.map((pieces) => pieces.length)
+  assert.equal(new Set(counts).size, 1, `piece counts ${counts}`)
+  assert.ok(counts[0] > Math.max(...pairCuts), 'the merged structure has the cuts of every pairing')
+
+  // Every corner of the design space is that font, drawn exactly.
+  const corners = [[0, 0], [1, 0], [0, 1], [1, 1]]
+  corners.forEach((location, index) => {
+    const own = buildGlyphMasters(fonts[index], fonts[index], 'D')
+    const expected = pathBox(blendGlyphMasters(own, [0]).d)
+    const actual = pathBox(blendGlyphMasters(grid, location).d)
+    expected.forEach((value, k) => assert.ok(Math.abs(value - actual[k]) < 0.6, `corner ${location}: ${actual} vs ${expected}`))
+    assert.ok(Math.abs(blendGlyphMasters(grid, location).advance - grid.advances[index]) < 1e-9)
+  })
+  // Each master's pieces join up into a closed outline.
+  for (const pieces of grid.contours[0].masters) {
+    pieces.forEach((piece, index) => {
+      const previous = pieces[(index - 1 + pieces.length) % pieces.length]
+      assert.ok(Math.hypot(piece[0] - previous[6], piece[1] - previous[7]) < 0.5)
+    })
+  }
+  // Inside the space the blend is multilinear.
+  const middle = blendGlyphMasters(grid, [0.5, 0.5])
+  assert.ok(Math.abs(middle.advance - (420 + 560 + 450 + 640) / 4) < 1e-9)
+  assert.ok(Math.abs(blendGlyphMasters(grid, [0.25, 0.75]).advance - (0.1875 * 420 + 0.0625 * 560 + 0.5625 * 450 + 0.1875 * 640)) < 1e-9)
+
+  // With two fonts the grid is the pairwise result.
+  const two = buildGlyphMastersGrid(fonts.slice(0, 2), 'D')
+  const pairwise = buildGlyphMasters(fonts[0], fonts[1], 'D')
+  for (const location of [[0], [0.4], [1]]) {
+    const a = pathBox(blendGlyphMasters(two, location).d)
+    const b = pathBox(blendGlyphMasters(pairwise, location).d)
+    a.forEach((value, k) => assert.ok(Math.abs(value - b[k]) < 0.6))
+  }
+})
+
+test('exportVariableFontGrid writes two axes and falls back per character', () => {
+  const fonts = [
+    fontFor({ D: bowl(100, -700, 0, 260, 420), o: bowl(100, -500, 0, 200, 400) }),
+    fontFor({ D: bowl(80, -750, 0, 400, 560), o: bowl(100, -520, 0, 260, 460) }),
+    fontFor({ D: polygon([[100, 0], [100, -700], [300, -620], [380, -350], [300, -80]], 450), o: bowl(90, -500, 0, 220, 410) }),
+    fontFor({ D: polygon([[60, 0], [60, -760], [420, -760], [520, -500], [520, -200], [420, 0]], 640) })
+  ]
+  const { bytes, glyphCount, skipped, flat } = exportVariableFontGrid(fonts, { characters: 'Dox' })
+  assert.equal(glyphCount, 3)
+  assert.deepEqual(skipped, ['x'])
+  assert.deepEqual(flat, ['o'], 'a character one corner lacks follows the first axis only')
+  const { view, tables } = readTables(bytes)
+  assert.equal(view.getUint16(tables.fvar.offset + 8), 2)
+  let sum = 0
+  for (let offset = 0; offset < bytes.length; offset += 4) sum = (sum + view.getUint32(offset)) >>> 0
+  assert.equal(sum, 0xb1b0afba)
+  assert.throws(() => exportVariableFontGrid(fonts.slice(0, 3)))
 })

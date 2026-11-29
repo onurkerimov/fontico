@@ -2331,6 +2331,9 @@ export function resampleCurvesByAnchors(from, to, anchors, count) {
   const toSource = curveSource(to)
   const fromCurves = []
   const toCurves = []
+  // Where every piece sits on either outline (arc positions, not wrapped), so
+  // several alignments that share an outline can be merged later.
+  const ranges = []
   const ordered = [...anchors].sort((a, b) => a.fromArc - b.fromArc)
 
   for (let index = 0; index < ordered.length; index += 1) {
@@ -2365,6 +2368,12 @@ export function resampleCurvesByAnchors(from, to, anchors, count) {
     cuts.push(1)
 
     for (let cut = 0; cut < cuts.length - 1; cut += 1) {
+      ranges.push({
+        a0: current.fromArc + warpValue(warp.a, warp.p, cuts[cut]) * fromLength,
+        a1: current.fromArc + warpValue(warp.a, warp.p, cuts[cut + 1]) * fromLength,
+        b0: current.toArc + warpValue(warp.b, warp.p, cuts[cut]) * toLength,
+        b1: current.toArc + warpValue(warp.b, warp.p, cuts[cut + 1]) * toLength
+      })
       fromCurves.push(pieceBetween(
         fromSource, from.cum,
         current.fromArc + warpValue(warp.a, warp.p, cuts[cut]) * fromLength,
@@ -2383,8 +2392,101 @@ export function resampleCurvesByAnchors(from, to, anchors, count) {
   return {
     fromCurves,
     toCurves,
+    ranges,
     smooth: fromSmooth.map((flag, index) => flag && toSmooth[index])
   }
+}
+
+// One shared structure for N masters. pairs[k] = { curves, fromShape, toShape }
+// are alignments of the SAME reference outline (fromShape) with N - 1 other
+// outlines. Every cut any pair makes on the reference is made in all of them,
+// so each master ends up with the same number of cubic pieces; a stretch only
+// one master has becomes a zero-length piece in the others.
+// Returns [referencePieces, pieces1, ..., piecesN-1], or null if the pairs
+// cannot be merged.
+export function mergeCurveAlignments(pairs) {
+  if (!pairs.length || pairs.some((pair) => !pair?.curves?.ranges?.length)) return null
+  const reference = pairs[0].fromShape
+  const total = reference.total
+  const eps = total * 1e-7
+  const wrap = (value) => {
+    const wrapped = ((value % total) + total) % total
+    return wrapped > total - eps ? 0 : wrapped
+  }
+  const intervals = pairs.map((pair) => pair.curves.ranges.map((range) => {
+    const start = wrap(range.a0)
+    const length = Math.max(0, range.a1 - range.a0)
+    return { start, end: start + length, b0: range.b0, b1: range.b1, zero: length < eps }
+  }))
+  const cuts = []
+  const addCut = (value) => {
+    const wrapped = wrap(value)
+    if (!cuts.some((cut) => Math.abs(cut - wrapped) < eps)) cuts.push(wrapped)
+  }
+  for (const list of intervals) {
+    for (const interval of list) {
+      addCut(interval.start)
+      if (!interval.zero) addCut(interval.end)
+    }
+  }
+  cuts.sort((a, b) => a - b)
+  if (cuts.length < 2) return null
+
+  const lookup = (index, from, to) => {
+    for (const interval of intervals[index]) {
+      if (interval.zero) continue
+      for (const shift of [0, total, -total]) {
+        const start = interval.start + shift
+        const end = interval.end + shift
+        if (start <= from + eps && end >= to - eps) return { interval, start, end }
+      }
+    }
+    return null
+  }
+  const near = (a, b) => Math.abs(a - b) < eps || Math.abs(Math.abs(a - b) - total) < eps
+  const referenceSource = curveSource(reference)
+  const sources = pairs.map((pair) => curveSource(pair.toShape))
+  const degenerate = (shape, arc) => {
+    const point = pointAtArc(shape.points, shape.cum, arc)
+    return [point.x, point.y, point.x, point.y, point.x, point.y, point.x, point.y]
+  }
+  const masters = [[], ...pairs.map(() => [])]
+  let failed = false
+  const placeOn = (index, from, to) => {
+    const hit = lookup(index, from, to)
+    if (!hit) {
+      failed = true
+      return [0, 0]
+    }
+    const span = hit.end - hit.start
+    const reach = hit.interval.b1 - hit.interval.b0
+    return [hit.interval.b0 + (reach * (from - hit.start)) / span, hit.interval.b0 + (reach * (to - hit.start)) / span]
+  }
+
+  for (let index = 0; index < cuts.length; index += 1) {
+    const from = cuts[index]
+    const to = index + 1 < cuts.length ? cuts[index + 1] : cuts[0] + total
+    // Stretches that exist in one master only, attached at this cut.
+    pairs.forEach((pair, owner) => {
+      for (const interval of intervals[owner]) {
+        if (!interval.zero || !near(interval.start, from)) continue
+        if (interval.b1 - interval.b0 < pair.toShape.total * 1e-7) continue
+        masters[0].push(degenerate(reference, from))
+        pairs.forEach((other, k) => {
+          if (k === owner) masters[k + 1].push(pieceBetween(sources[k], other.toShape.cum, interval.b0, interval.b1))
+          else masters[k + 1].push(degenerate(other.toShape, placeOn(k, from, from)[0]))
+        })
+      }
+    })
+    masters[0].push(pieceBetween(referenceSource, reference.cum, from, to))
+    pairs.forEach((pair, k) => {
+      const [b0, b1] = placeOn(k, from, to)
+      masters[k + 1].push(b1 - b0 < pair.toShape.total * 1e-7
+        ? degenerate(pair.toShape, b0)
+        : pieceBetween(sources[k], pair.toShape.cum, b0, b1))
+    })
+  }
+  return failed ? null : masters
 }
 
 // Interpolated cubic pieces of a curve alignment at amount 0..1. Control
@@ -2596,6 +2698,8 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     points: resampled.toPoints,
     cost,
     curves: curves ? resampleCurvesByAnchors(from, to, anchors, count) : null,
+    fromShape: from,
+    toShape: to,
     anchors: rotation ? anchors.length : pairs.length,
     rotation,
     pairs: pairs.map((pair) => ({
