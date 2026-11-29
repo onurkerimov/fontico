@@ -25,8 +25,13 @@ export const pointMappingOptions = [
   { value: 'skeleton-curves', label: 'Skeleton curves' }
 ]
 
+export { canInstanceFont, fontVariationAxes, instanceFont } from './instance-font.js'
+
 export function parseFont(buffer) {
-  return opentype.parse(buffer)
+  const font = opentype.parse(buffer)
+  // Kept for instanceFont, which reads the variation tables itself.
+  Object.defineProperty(font, 'sourceBuffer', { value: buffer, enumerable: false })
+  return font
 }
 
 function formatNumber(value) {

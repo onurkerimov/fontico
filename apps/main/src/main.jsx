@@ -22,6 +22,8 @@ import {
   canvasSize,
   exportVariableFont,
   exportVariableFontGrid,
+  fontVariationAxes,
+  instanceFont,
   leftAlignInset,
   morphFrameHasPaths,
   morphFramePaths,
@@ -89,6 +91,10 @@ const gridFontOptions = bundledGoogleFonts
   .sort((a, b) => (a.popularity ?? 9999) - (b.popularity ?? 9999))
   .slice(0, 250)
   .sort((a, b) => a.family.localeCompare(b.family))
+// A corner of the four-font mode can be "the same family as A / B at another
+// weight": the value is then "@700" instead of a font id.
+const weightSteps = [100, 200, 300, 400, 500, 600, 700, 800, 900]
+const cornerWeight = (value) => (/^@\d{1,4}$/.test(value ?? '') ? Number(value.slice(1)) : null)
 const fallbackFonts = [
   { id: 'inter', family: 'Inter', category: 'Sans Serif', directory: 'inter', fileName: 'Inter[opsz,wght].ttf', popularity: 1, subsets: ['latin'], axes: ['opsz', 'wght'] },
   { id: 'playfair-display', family: 'Playfair Display', category: 'Serif', directory: 'playfairdisplay', fileName: 'PlayfairDisplay[wght].ttf', popularity: 31, subsets: ['latin'], axes: ['wght'] },
@@ -386,8 +392,8 @@ function decodeInitialState() {
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
     grid: {
       on: params.get('fonts') === '4',
-      a2: fontMap.has(params.get('a2')) ? params.get('a2') : 'roboto',
-      b2: fontMap.has(params.get('b2')) ? params.get('b2') : 'merriweather',
+      a2: fontMap.has(params.get('a2')) || cornerWeight(params.get('a2')) ? params.get('a2') : 'roboto',
+      b2: fontMap.has(params.get('b2')) || cornerWeight(params.get('b2')) ? params.get('b2') : 'merriweather',
       mix2: decodeComposition(params.get('mix2'), 0)
     },
     constraints: {
@@ -841,6 +847,28 @@ function ActionButton({ copied, icon, copiedIcon = <Check size={16} />, children
   )
 }
 
+// Weights the loaded font can be pinned at, other than its default.
+function weightOptions(loaded) {
+  const axis = loaded?.font ? fontVariationAxes(loaded.font).find((candidate) => candidate.tag === 'wght') : null
+  if (!axis) return []
+  return weightSteps.filter((weight) => weight >= axis.min && weight <= axis.max && weight !== axis.default)
+}
+
+// value: a font id (then `loaded` is that font once fetched) or "@700" (then
+// the corner is `base` pinned at that weight).
+function resolveCorner(value, base, loaded) {
+  const weight = cornerWeight(value)
+  if (weight === null) return loaded?.id === value ? loaded : null
+  if (!base?.font) return null
+  const variable = weightOptions(base).length > 0
+  return {
+    id: `${base.id}${value}`,
+    family: variable ? `${base.family} ${weight}` : base.family,
+    font: variable ? instanceFont(base.font, { wght: weight }) : base.font,
+    weight: variable ? weight : null
+  }
+}
+
 function App() {
   const initial = useMemo(decodeInitialState, [])
   const [palette, setPalette] = useState(initial.palette)
@@ -1153,11 +1181,13 @@ function App() {
       cancelled = true
     }
   }, [grid.on, grid.a2, grid.b2])
+  // The two far corners: a font of their own, or font A / B at another weight.
+  const cornerA2 = useMemo(() => resolveCorner(grid.a2, loadedA?.id === fontA ? loadedA : null, loadedGrid.a2), [grid.a2, fontA, loadedA, loadedGrid.a2])
+  const cornerB2 = useMemo(() => resolveCorner(grid.b2, loadedB?.id === fontB ? loadedB : null, loadedGrid.b2), [grid.b2, fontB, loadedB, loadedGrid.b2])
   const gridFonts = useMemo(() => {
-    const ready = grid.on && loadedA?.id === fontA && loadedB?.id === fontB &&
-      loadedGrid.a2?.id === grid.a2 && loadedGrid.b2?.id === grid.b2
-    return ready ? [loadedA.font, loadedB.font, loadedGrid.a2.font, loadedGrid.b2.font] : null
-  }, [grid.on, grid.a2, grid.b2, fontA, fontB, loadedA, loadedB, loadedGrid])
+    const ready = grid.on && loadedA?.id === fontA && loadedB?.id === fontB && cornerA2 && cornerB2
+    return ready ? [loadedA.font, loadedB.font, cornerA2.font, cornerB2.font] : null
+  }, [grid.on, fontA, fontB, loadedA, loadedB, cornerA2, cornerB2])
   const gridMasters = useMemo(() => {
     if (!gridFonts) return null
     try {
@@ -1296,14 +1326,14 @@ function App() {
           ? (options) => exportVariableFontGrid(gridFonts, options)
           : (options) => exportVariableFont(loadedA.font, loadedB.font, options))({
           familyName: gridFonts
-            ? `${activeFontA.family} ${activeFontB.family} ${loadedGrid.a2.family} ${loadedGrid.b2.family} Morph`
+            ? `${activeFontA.family} ${activeFontB.family} ${cornerA2.family} ${cornerB2.family} Morph`
             : `${activeFontA.family} ${activeFontB.family} Morph`,
           instances: gridFonts
             ? [
                 { name: activeFontA.family, location: [0, 0] },
                 { name: activeFontB.family, location: [100, 0] },
-                { name: loadedGrid.a2.family, location: [0, 100] },
-                { name: loadedGrid.b2.family, location: [100, 100] },
+                { name: cornerA2.family, location: [0, 100] },
+                { name: cornerB2.family, location: [100, 100] },
                 { name: 'Middle', location: [50, 50] }
               ]
             : [
@@ -1485,16 +1515,32 @@ function App() {
             </div>
             {grid.on ? (
               <>
-                {[['a2', 'Font A2 (axis 2 from A)'], ['b2', 'Font B2 (axis 2 from B)']].map(([key, label]) => (
-                  <label key={key}>
-                    <span>{label}</span>
-                    <select value={grid[key]} onChange={(event) => setGrid((current) => ({ ...current, [key]: event.target.value }))}>
-                      {gridFontOptions.map((font) => (
-                        <option key={font.id} value={font.id}>{font.family}</option>
-                      ))}
-                    </select>
-                  </label>
-                ))}
+                {[['a2', 'Font A2 (axis 2 from A)', loadedA, activeFontA], ['b2', 'Font B2 (axis 2 from B)', loadedB, activeFontB]].map(([key, label, base, active]) => {
+                  const weights = weightOptions(base?.id === active.id ? base : null)
+                  const chosen = cornerWeight(grid[key])
+                  return (
+                    <label key={key}>
+                      <span>{label}</span>
+                      <select value={grid[key]} onChange={(event) => setGrid((current) => ({ ...current, [key]: event.target.value }))}>
+                        {weights.length ? (
+                          <optgroup label={`${active.family} at another weight`}>
+                            {weights.map((weight) => (
+                              <option key={weight} value={`@${weight}`}>{active.family} {weight}</option>
+                            ))}
+                          </optgroup>
+                        ) : null}
+                        {chosen !== null && !weights.includes(chosen) ? (
+                          <option value={grid[key]}>{active.family} (weight {chosen} not available)</option>
+                        ) : null}
+                        <optgroup label="Another font">
+                          {gridFontOptions.map((font) => (
+                            <option key={font.id} value={font.id}>{font.family}</option>
+                          ))}
+                        </optgroup>
+                      </select>
+                    </label>
+                  )
+                })}
                 <label className="range-field">
                   <span>Axis 2: {grid.mix2}%</span>
                   <input
