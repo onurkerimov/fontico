@@ -1509,6 +1509,13 @@ export function unmatchedStrokeEnds(glyph, other, reach = 0.45) {
     if (paired.has(tip.branch)) return false
     const branch = glyph.skeleton.branches.find((candidate) => candidate.id === tip.branch)
     if (!branch) return false
+    // A stroke that grows out of a place where the other glyph's stroke simply
+    // ends is that stroke's serif or terminal (a slab foot under a plain
+    // stem), however far it reaches: it is morphed, not retracted.
+    const startsAtTip = Math.hypot(branch.start.x - tip.point.x, branch.start.y - tip.point.y) <
+      Math.hypot(branch.end.x - tip.point.x, branch.end.y - tip.point.y)
+    const root = normalizeToFrame(startsAtTip ? branch.end : branch.start, glyph.frame)
+    if (ends.some((end) => Math.hypot(end.x - root.x, end.y - root.y) < 0.2)) return false
     const own = describe(glyph.skeleton, glyph.frame, branch)
     return !others.some((candidate) => {
       if (!own.direction || !candidate.direction) return false

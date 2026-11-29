@@ -345,3 +345,39 @@ test('an arm both glyphs have is not retracted because it ends differently', () 
   }))
   assert.ok(Math.max(...frame.map((point) => point.x)) > 690, 'the arm is still there half-way')
 })
+
+test('a wide slab foot is a serif, not a stroke to retract', () => {
+  // A stem with an arm at the top, and the same standing on a slab that
+  // reaches far to the right: the outer end of that half of the foot is
+  // nowhere near any stroke end of the plain form.
+  const plain = [
+    { x: 200, y: 100 }, { x: 800, y: 100 }, { x: 800, y: 180 }, { x: 280, y: 180 },
+    { x: 280, y: 900 }, { x: 200, y: 900 }
+  ]
+  const footed = [
+    { x: 200, y: 100 }, { x: 800, y: 100 }, { x: 800, y: 180 }, { x: 280, y: 180 },
+    { x: 280, y: 790 }, { x: 640, y: 790 }, { x: 640, y: 900 }, { x: 60, y: 900 },
+    { x: 60, y: 790 }, { x: 200, y: 790 }
+  ]
+  const from = glyph([plain])
+  const to = glyph([footed])
+  assert.ok(to.skeleton.branches.length >= 3, 'the long half of the foot is a stroke of its own')
+  assert.equal(markUnmatchedStrokes(from, to).length, 0)
+  assert.ok(to.contours[0].features.every((feature) => !feature.retracts))
+
+  const aligned = alignContours(from, 0, to, 0, { count: 96 })
+  for (const amount of [0.25, 0.5, 0.75]) {
+    const frame = aligned.fromPoints.map((point, index) => ({
+      x: point.x + (aligned.points[index].x - point.x) * amount,
+      y: point.y + (aligned.points[index].y - point.y) * amount
+    }))
+    assert.equal(properCrossings(frame), 0)
+    // No hairline sticking out of the stem: where the foot reaches, it has
+    // real thickness.
+    const right = frame.filter((point) => point.x > 300 && point.y > 500)
+    if (!right.length) continue
+    const reach = Math.max(...right.map((point) => point.x)) - 280
+    const thickness = Math.max(...right.map((point) => point.y)) - Math.min(...right.map((point) => point.y))
+    assert.ok(thickness > Math.min(60, reach * 0.25), `foot ${reach} long but ${thickness} thick at ${amount}`)
+  }
+})
