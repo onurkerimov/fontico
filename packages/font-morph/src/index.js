@@ -1,5 +1,6 @@
 import opentype from 'opentype.js'
 import paper from 'paper'
+import { buildVariableFont } from './variable-font.js'
 import {
   alignContours,
   alignGlyphs,
@@ -975,6 +976,19 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
   }
 }
 
+// A closed polygon as straight cubic pieces [x0,y0,x1,y1,x2,y2,x3,y3].
+function linePieces(points) {
+  return points.map((point, index) => {
+    const previous = points[(index - 1 + points.length) % points.length]
+    return [
+      previous.x, previous.y,
+      previous.x + (point.x - previous.x) / 3, previous.y + (point.y - previous.y) / 3,
+      previous.x + ((point.x - previous.x) * 2) / 3, previous.y + ((point.y - previous.y) * 2) / 3,
+      point.x, point.y
+    ]
+  })
+}
+
 // Evenly spaced points round a closed polyline.
 function resampleClosed(points, count) {
   const lengths = [0]
@@ -1029,6 +1043,7 @@ function resampledFallback(from, to) {
       folds: null,
       skeleton: false,
       curves: false,
+      masters: [linePieces(a), linePieces(turned)],
       interpolate: (amount) => ringToPath(interpolatePoints(a, turned, amount))
     }
   } catch {
@@ -1065,6 +1080,10 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
     skeleton: true,
     debug: aligned,
     curves: Boolean(curved && aligned.curves),
+    // The two end outlines cut into the same pieces: what a font file needs.
+    masters: curved && aligned.curves
+      ? [aligned.curves.fromCurves, aligned.curves.toCurves]
+      : [linePieces(aligned.fromPoints), linePieces(aligned.points)],
     interpolate: curved && aligned.curves
       ? (amount) => curvesToPath(interpolateCurves(aligned.curves, amount))
       : (amount) => ringToPath(interpolatePoints(aligned.fromPoints, aligned.points, amount))
@@ -1087,6 +1106,7 @@ function buildCompoundGlyphInterpolator(from, to, options = {}) {
     .filter((count) => typeof count === 'number')
 
   return {
+    masters: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.masters ?? null),
     debug: context
       ? {
           from: context.from?.analysis ?? null,
@@ -1214,4 +1234,69 @@ export function morphFrameToSvg(frame, {
     paths,
     '</svg>'
   ].join('')
+}
+
+// The printable ASCII range: letters, digits and basic punctuation.
+export const defaultExportCharacters = Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index)).join('')
+
+// Compatible outlines of one character in two fonts, in a 1000-unit em with
+// y pointing down: { advances: [a, b], contours: [{ masters: [piecesA, piecesB] }] }
+// or null when either font lacks the character.
+export function buildGlyphMasters(fontA, fontB, char, options = {}) {
+  const unitsPerEm = options.unitsPerEm ?? 1000
+  const sides = [fontA, fontB].map((font) => {
+    const glyph = font.charToGlyph(char)
+    if (!glyph || (glyph.index === 0 && char.trim())) return null
+    const scale = unitsPerEm / font.unitsPerEm
+    const commands = glyph.getPath(0, 0, font.unitsPerEm).commands
+    return {
+      advance: (glyph.advanceWidth ?? font.unitsPerEm / 2) * scale,
+      d: commands.length ? pathDataFromCommands(commands, scale, 0, 0) : ''
+    }
+  })
+  if (sides.some((side) => !side)) return null
+  const advances = sides.map((side) => side.advance)
+  if (!sides[0].d && !sides[1].d) return { advances, contours: [] }
+  if (!sides[0].d || !sides[1].d) return null
+  try {
+    const built = buildCompoundGlyphInterpolator(normalizeGlyph(sides[0].d), normalizeGlyph(sides[1].d), options)
+    if (built.masters.some((masters) => !masters)) return null
+    return { advances, contours: built.masters.map((masters) => ({ masters })) }
+  } catch {
+    return null
+  }
+}
+
+// A variable font that morphs fontA into fontB along one axis (0..100).
+// Returns { bytes: Uint8Array, glyphCount, skipped: [chars] }.
+export function exportVariableFont(fontA, fontB, {
+  characters = defaultExportCharacters,
+  familyName = 'Fontico Morph',
+  axis = { tag: 'MRPH', name: 'Morph' },
+  ...options
+} = {}) {
+  const unitsPerEm = 1000
+  const glyphs = []
+  const skipped = []
+  for (const char of new Set([...characters])) {
+    const masters = buildGlyphMasters(fontA, fontB, char, { ...options, unitsPerEm })
+    if (!masters) {
+      skipped.push(char)
+      continue
+    }
+    glyphs.push({ unicode: char.codePointAt(0), advances: masters.advances, contours: masters.contours })
+  }
+  const metric = (key, fallback) => Math.round(Math.max(
+    Math.abs(fontA[key] ?? fallback) * (unitsPerEm / fontA.unitsPerEm),
+    Math.abs(fontB[key] ?? fallback) * (unitsPerEm / fontB.unitsPerEm)
+  ))
+  const bytes = buildVariableFont({
+    glyphs,
+    axes: [axis],
+    familyName,
+    unitsPerEm,
+    ascender: metric('ascender', 800),
+    descender: -metric('descender', 200)
+  })
+  return { bytes, glyphCount: glyphs.length + 1, skipped }
 }

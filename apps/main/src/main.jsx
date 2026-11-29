@@ -18,6 +18,7 @@ import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
 import {
   buildTextInterpolator,
   canvasSize,
+  exportVariableFont,
   leftAlignInset,
   morphFrameHasPaths,
   morphFramePaths,
@@ -1218,6 +1219,32 @@ function App() {
     }
   }
 
+  // A real variable font: font A at 0, font B at 100 on one "MRPH" axis.
+  function downloadVariableFont() {
+    if (!loadedA?.font || !loadedB?.font || !downloadRef.current) return
+    setMessages(['Building the variable font...'])
+    window.setTimeout(() => {
+      try {
+        const started = performance.now()
+        const { bytes, glyphCount, skipped } = exportVariableFont(loadedA.font, loadedB.font, {
+          familyName: `${activeFontA.family} ${activeFontB.family} Morph`,
+          align: { ...skeletonAlign, method: skeletonAlignMethod }
+        })
+        const url = URL.createObjectURL(new Blob([bytes], { type: 'font/ttf' }))
+        downloadRef.current.href = url
+        downloadRef.current.download = `fontico-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}-variable.ttf`
+        downloadRef.current.click()
+        window.setTimeout(() => URL.revokeObjectURL(url), 0)
+        setMessages([
+          `Variable font: ${glyphCount} glyphs, ${Math.round(bytes.length / 1024)} KB, ${Math.round(performance.now() - started)} ms` +
+          (skipped.length ? `, ${skipped.length} characters skipped` : '')
+        ])
+      } catch {
+        setMessages(['Could not export a variable font for this pair.'])
+      }
+    }, 30)
+  }
+
   function downloadSvg() {
     if (!morph || !downloadRef.current) return
     try {
@@ -1429,6 +1456,9 @@ function App() {
             </ActionButton>
             <ActionButton icon={<Download size={16} />} onClick={downloadSvg}>
               SVG
+            </ActionButton>
+            <ActionButton icon={<Download size={16} />} onClick={downloadVariableFont}>
+              Variable font
             </ActionButton>
             <ActionButton
               copied={copiedLink}
