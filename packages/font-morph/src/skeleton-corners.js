@@ -58,10 +58,9 @@ function dedupePoints(points) {
     const previous = result[result.length - 1]
     if (previous && Math.abs(previous.x - point.x) < 1e-7 && Math.abs(previous.y - point.y) < 1e-7) continue
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue
-    // seg / t tie a flattened vertex back to its source curve segment.
-    result.push(point.seg === undefined
-      ? { x: point.x, y: point.y }
-      : { x: point.x, y: point.y, seg: point.seg, t: point.t })
+    // seg / t tie a flattened vertex back to its source curve segment;
+    // dx / dy hold the drawn position of a vertex that is analysed elsewhere.
+    result.push({ ...point })
   }
   while (
     result.length > 1 &&
@@ -162,7 +161,7 @@ export function detectCorners(rawPoints, { size, hole = false, ...overrides } = 
   const options = { ...DEFAULTS, ...overrides }
   const points = dedupePoints(rawPoints)
   const count = points.length
-  if (count < 3) return { points, cum: cumulativeLengths(points), features: [], sharp: [] }
+  if (count < 3) return { points, cum: cumulativeLengths(points), features: [], sharp: [], sharpIndex: [] }
 
   const cum = cumulativeLengths(points)
   const total = cum[count]
@@ -173,12 +172,16 @@ export function detectCorners(rawPoints, { size, hole = false, ...overrides } = 
   const fineWindow = window / 5
   const coarse = new Array(count)
   const sharp = []
+  const sharpIndex = []
 
   for (let index = 0; index < count; index += 1) {
     coarse[index] = turnAt(points, cum, cum[index], window)
     const fine = turnAt(points, cum, cum[index], fineWindow)
     coarse[index].sharp = fine.angle >= options.sharpAngle
-    if (coarse[index].sharp) sharp.push(cum[index])
+    if (coarse[index].sharp) {
+      sharp.push(cum[index])
+      sharpIndex.push(index)
+    }
   }
 
   const inkConvex = (cross) => ((Math.sign(cross) || orient) === orient) !== hole
@@ -288,7 +291,7 @@ export function detectCorners(rawPoints, { size, hole = false, ...overrides } = 
   }
 
   const features = [...corners, ...extrema].sort((a, b) => a.arc - b.arc)
-  return { points, cum, features, sharp }
+  return { points, cum, features, sharp, sharpIndex }
 }
 
 // ---------------------------------------------------------------------------
@@ -686,6 +689,13 @@ export function buildSkeleton(contours, overrides = {}) {
     y: originY + (Math.floor(pixel / width) + 0.5) * cell
   })
 
+  // How many branch ends meet at each graph node: 1 means a free stroke end.
+  const incidence = new Map()
+  for (const branch of rawBranches) {
+    if (branch.pixels.length < 2) continue
+    for (const end of [branch.a, branch.b]) incidence.set(end, (incidence.get(end) ?? 0) + 1)
+  }
+
   let x1 = Infinity
   let y1 = Infinity
   let x2 = -Infinity
@@ -693,6 +703,9 @@ export function buildSkeleton(contours, overrides = {}) {
   const branches = rawBranches.map((branch, id) => {
     let pixels = branch.pixels
     let points = pixels.map(toWorld)
+    const open = !branch.closed && branch.a !== branch.b
+    let terminalStart = open && incidence.get(branch.a) === 1
+    let terminalEnd = open && incidence.get(branch.b) === 1
     const first = points[0]
     const last = points[points.length - 1]
     const dx = last.x - first.x
@@ -701,6 +714,7 @@ export function buildSkeleton(contours, overrides = {}) {
     if (!branch.closed && (Math.abs(dy) >= Math.abs(dx) ? dy < 0 : dx < 0)) {
       pixels = [...pixels].reverse()
       points = [...points].reverse()
+      ;[terminalStart, terminalEnd] = [terminalEnd, terminalStart]
     }
     const radii = pixels.map((pixel) => distance[pixel] * cell)
     const along = [0]
@@ -732,6 +746,8 @@ export function buildSkeleton(contours, overrides = {}) {
       start,
       end,
       middle: points[middle],
+      terminalStart,
+      terminalEnd,
       direction: branch.closed || spanLength < 1e-9
         ? null
         : { x: (end.x - start.x) / spanLength, y: (end.y - start.y) / spanLength }
@@ -747,7 +763,26 @@ export function buildSkeleton(contours, overrides = {}) {
     sy: Math.max(frameHeight, frameWidth * 0.35)
   }
 
-  return { branches, frame, cell, size, bounds: { x1, y1, x2, y2 } }
+  // Free stroke ends, with the direction the stroke is heading when it stops.
+  const terminals = []
+  for (const branch of branches) {
+    const count = branch.points.length
+    if (count < 2) continue
+    const back = Math.min(count - 1, 8)
+    const tipAt = (tip, inner) => {
+      const length = Math.hypot(tip.x - inner.x, tip.y - inner.y) || 1
+      terminals.push({
+        branch: branch.id,
+        point: tip,
+        radius: branch.radius,
+        direction: { x: (tip.x - inner.x) / length, y: (tip.y - inner.y) / length }
+      })
+    }
+    if (branch.terminalStart) tipAt(branch.points[0], branch.points[back])
+    if (branch.terminalEnd) tipAt(branch.points[count - 1], branch.points[count - 1 - back])
+  }
+
+  return { branches, terminals, frame, cell, size, bounds: { x1, y1, x2, y2 } }
 }
 
 function normalizeToFrame(point, frame) {
@@ -815,21 +850,31 @@ export function analyzeGlyph(contours, overrides = {}) {
   return {
     size,
     skeleton,
+    frame: skeleton?.frame ?? fallbackFrame,
     contours: cleaned.map((contour) => {
       const detected = detectCorners(contour.points, { size, hole: contour.hole, ...overrides })
+      // Vertices of an opened loop are analysed with the gap held open (so the
+      // centre line and corners see a real opening) but drawn closed.
+      const moved = detected.points.some((point) => point.dx !== undefined)
+      const points = moved
+        ? detected.points.map((point) => (point.dx === undefined ? point : { ...point, x: point.dx, y: point.dy }))
+        : detected.points
+      const cum = moved ? cumulativeLengths(points) : detected.cum
       const features = detected.features.map((feature) => ({
         ...feature,
+        arc: cum[feature.index],
+        point: points[feature.index],
         skeleton: describePoint(feature.point, skeleton, fallbackFrame)
       }))
       return {
         hole: contour.hole,
         curves: contour.curves,
-        points: detected.points,
-        cum: detected.cum,
-        total: detected.cum[detected.points.length] || 0,
-        area: detected.points.length >= 3 ? signedArea(detected.points) : 0,
-        features,
-        sharp: detected.sharp
+        points,
+        cum,
+        total: cum[points.length] || 0,
+        area: points.length >= 3 ? signedArea(points) : 0,
+        features: moved ? features.sort((a, b) => a.arc - b.arc) : features,
+        sharp: moved ? detected.sharpIndex.map((index) => cum[index]) : detected.sharp
       }
     })
   }
@@ -874,7 +919,7 @@ export function matchBranches(fromSkeleton, toSkeleton) {
   candidates.sort((a, b) => a.cost - b.cost)
   const usedTo = new Set()
   for (const candidate of candidates) {
-    if (candidate.cost > 1.1) break
+    if (candidate.cost > 1.7) break
     if (result.has(fromSkeleton.branches[candidate.fromIndex].id) || usedTo.has(candidate.toIndex)) continue
     usedTo.add(candidate.toIndex)
     result.set(fromSkeleton.branches[candidate.fromIndex].id, toSkeleton.branches[candidate.toIndex].id)
@@ -919,7 +964,10 @@ export function matchFeatures(fromFeatures, toFeatures, branchMap = null, overri
   const n = toFeatures.length
   if (!m || !n) return []
 
+  const forced = overrides.forced ?? []
+  const isForced = (i, j) => forced.some((pair) => pair.from === fromFeatures[i] && pair.to === toFeatures[j])
   const gain = Array.from({ length: m }, (_, i) => Array.from({ length: n }, (_, j) => {
+    if (forced.length && isForced(i, j)) return 10
     const cost = featureCost(fromFeatures[i], toFeatures[j], branchMap, overrides)
     const scale = fromFeatures[i].kind === 'corner' ? 1 : 0.6
     return cost < threshold ? (threshold - cost + 0.05) * scale : 0
@@ -956,8 +1004,358 @@ export function matchFeatures(fromFeatures, toFeatures, branchMap = null, overri
 
   return best.pairs.map((pair) => ({
     ...pair,
-    cost: featureCost(fromFeatures[pair.from], toFeatures[pair.to], branchMap, overrides)
+    cost: isForced(pair.from, pair.to) ? 0 : featureCost(fromFeatures[pair.from], toFeatures[pair.to], branchMap, overrides)
   }))
+}
+
+// ---------------------------------------------------------------------------
+// Glyph structure: which counters / strokes of two glyphs correspond
+// ---------------------------------------------------------------------------
+
+function mapBetweenFrames(point, fromFrame, toFrame) {
+  const normalized = normalizeToFrame(point, fromFrame)
+  return {
+    x: toFrame.cx + (normalized.x - 0.5) * toFrame.sx,
+    y: toFrame.cy + (normalized.y - 0.5) * toFrame.sy
+  }
+}
+
+function describeHoles(glyph) {
+  return glyph.contours
+    .map((contour, index) => ({ contour, index }))
+    .filter(({ contour }) => contour.hole && contour.points.length >= 3 && contour.total > 0)
+    .map(({ contour, index }) => {
+      const bounds = boundsOf([contour.points])
+      const center = { x: (bounds.x1 + bounds.x2) / 2, y: (bounds.y1 + bounds.y2) / 2 }
+      return {
+        index,
+        contour,
+        center,
+        norm: normalizeToFrame(center, glyph.frame),
+        width: (bounds.x2 - bounds.x1) / glyph.frame.sx,
+        height: (bounds.y2 - bounds.y1) / glyph.frame.sy
+      }
+    })
+}
+
+function nearestVertexIndex(points, target) {
+  let best = 0
+  let bestDistance = Infinity
+  for (let index = 0; index < points.length; index += 1) {
+    const dx = points[index].x - target.x
+    const dy = points[index].y - target.y
+    const distance = dx * dx + dy * dy
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = index
+    }
+  }
+  return best
+}
+
+// Closest point on a closed polyline (on its edges, not only its vertices).
+function nearestOnPolyline(points, target) {
+  let best = { index: 0, fraction: 0, point: points[0], distance: Infinity }
+  for (let index = 0; index < points.length; index += 1) {
+    const a = points[index]
+    const b = points[(index + 1) % points.length]
+    const dx = b.x - a.x
+    const dy = b.y - a.y
+    const lengthSquared = dx * dx + dy * dy
+    const fraction = lengthSquared > 0
+      ? Math.max(0, Math.min(1, ((target.x - a.x) * dx + (target.y - a.y) * dy) / lengthSquared))
+      : 0
+    const point = { x: a.x + dx * fraction, y: a.y + dy * fraction }
+    const distance = Math.hypot(point.x - target.x, point.y - target.y)
+    if (distance < best.distance) best = { index, fraction, point, distance }
+  }
+  return best
+}
+
+// A counter with no partner: does the other glyph have a free stroke end
+// where this glyph's loop runs closed? Then the loop opens there, cut across
+// its stroke at the thinnest nearby spot. Otherwise the counter shrinks to a
+// point on the other glyph's centre line (always inside its ink).
+function planUnmatchedHole(side, glyph, other, hole) {
+  const size = glyph.size || 1
+  const outers = glyph.contours
+    .map((contour, index) => ({ contour, index }))
+    .filter(({ contour }) => !contour.hole && contour.points.length >= 3)
+  const ownTips = (glyph.skeleton?.terminals ?? []).map((tip) => normalizeToFrame(tip.point, glyph.frame))
+  const tips = (other.skeleton?.terminals ?? []).filter((tip) => {
+    const norm = normalizeToFrame(tip.point, other.frame)
+    return !ownTips.some((own) => Math.hypot(own.x - norm.x, own.y - norm.y) < 0.2)
+  })
+
+  const gap = Math.min(size * 0.05, hole.contour.total / 6)
+  let best = null
+  if (tips.length && outers.length && gap > 0) {
+    const samples = 160
+    const candidates = []
+    for (let sample = 0; sample < samples; sample += 1) {
+      const b = pointAtArc(hole.contour.points, hole.contour.cum, (hole.contour.total * sample) / samples)
+      let nearest = null
+      for (const outer of outers) {
+        const hit = nearestOnPolyline(outer.contour.points, b)
+        if (!nearest || hit.distance < nearest.thickness) nearest = { outer: outer.index, a: hit.point, thickness: hit.distance }
+      }
+      if (nearest && glyph.contours[nearest.outer].total > gap * 6) candidates.push({ b, ...nearest })
+    }
+
+    for (const tip of tips) {
+      const ahead = {
+        x: tip.point.x + tip.direction.x * tip.radius * 1.5,
+        y: tip.point.y + tip.direction.y * tip.radius * 1.5
+      }
+      const target = mapBetweenFrames(ahead, other.frame, glyph.frame)
+      for (const candidate of candidates) {
+        const reach = Math.hypot(
+          (candidate.a.x + candidate.b.x) / 2 - target.x,
+          (candidate.a.y + candidate.b.y) / 2 - target.y
+        ) / size
+        if (reach > 0.25) continue
+        const cost = reach + (1.5 * candidate.thickness) / size
+        if (!best || cost < best.cost) best = { cost, tip, ...candidate }
+      }
+    }
+  }
+
+  if (best) {
+    return {
+      type: 'open',
+      side,
+      hole: hole.index,
+      outer: best.outer,
+      a: { x: best.a.x, y: best.a.y },
+      b: { x: best.b.x, y: best.b.y },
+      gap,
+      tip: { point: best.tip.point, direction: best.tip.direction, radius: best.tip.radius },
+      center: hole.center
+    }
+  }
+
+  let target = mapBetweenFrames(hole.center, glyph.frame, other.frame)
+  if (other.skeleton) {
+    let bestDistance = Infinity
+    let nearest = target
+    for (const branch of other.skeleton.branches) {
+      for (const point of branch.points) {
+        const distance = (point.x - target.x) ** 2 + (point.y - target.y) ** 2
+        if (distance < bestDistance) {
+          bestDistance = distance
+          nearest = point
+        }
+      }
+    }
+    target = { x: nearest.x, y: nearest.y }
+  }
+  return { type: 'point', side, hole: hole.index, target, center: hole.center }
+}
+
+// Decides how the counters of two analysed glyphs correspond before any
+// outline points are matched. Counters are paired by where they sit in the
+// glyph's centre-line frame and by their size there. Returns
+//   holePairs: [{ from, to }]   contour indices of counters that correspond
+//   ops:       what happens to every counter left without a partner
+//              { type: 'open', side, hole, outer, a, b, gap } or
+//              { type: 'point', side, hole, target }
+export function planStructure(fromGlyph, toGlyph) {
+  const fromHoles = describeHoles(fromGlyph)
+  const toHoles = describeHoles(toGlyph)
+  const candidates = []
+  for (const from of fromHoles) {
+    for (const to of toHoles) {
+      const cost = 2 * Math.hypot(from.norm.x - to.norm.x, from.norm.y - to.norm.y) +
+        0.5 * (Math.abs(from.width - to.width) + Math.abs(from.height - to.height))
+      if (cost < 0.6) candidates.push({ from, to, cost })
+    }
+  }
+
+  // Best total assignment; counters are few, so try every combination.
+  let best = { total: Infinity, count: -1, pairs: [] }
+  const search = (start, pairs, total, usedTo) => {
+    if (pairs.length > best.count || (pairs.length === best.count && total < best.total)) {
+      best = { total, count: pairs.length, pairs: [...pairs] }
+    }
+    for (let index = start; index < fromHoles.length; index += 1) {
+      for (const candidate of candidates) {
+        if (candidate.from !== fromHoles[index] || usedTo.has(candidate.to)) continue
+        usedTo.add(candidate.to)
+        pairs.push(candidate)
+        search(index + 1, pairs, total + candidate.cost, usedTo)
+        pairs.pop()
+        usedTo.delete(candidate.to)
+      }
+    }
+  }
+  if (fromHoles.length <= 6 && toHoles.length <= 6) search(0, [], 0, new Set())
+  else {
+    const usedFrom = new Set()
+    const usedTo = new Set()
+    for (const candidate of [...candidates].sort((a, b) => a.cost - b.cost)) {
+      if (usedFrom.has(candidate.from) || usedTo.has(candidate.to)) continue
+      usedFrom.add(candidate.from)
+      usedTo.add(candidate.to)
+      best.pairs.push(candidate)
+    }
+  }
+
+  const pairedFrom = new Set(best.pairs.map((pair) => pair.from))
+  const pairedTo = new Set(best.pairs.map((pair) => pair.to))
+  return {
+    holePairs: best.pairs.map((pair) => ({
+      from: pair.from.index,
+      to: pair.to.index,
+      fromCenter: pair.from.center,
+      toCenter: pair.to.center,
+      cost: pair.cost
+    })),
+    ops: [
+      ...fromHoles.filter((hole) => !pairedFrom.has(hole)).map((hole) => planUnmatchedHole('from', fromGlyph, toGlyph, hole)),
+      ...toHoles.filter((hole) => !pairedTo.has(hole)).map((hole) => planUnmatchedHole('to', toGlyph, fromGlyph, hole))
+    ]
+  }
+}
+
+function lineCurve(a, b) {
+  return [
+    a.x, a.y,
+    a.x + (b.x - a.x) / 3, a.y + (b.y - a.y) / 3,
+    a.x + ((b.x - a.x) * 2) / 3, a.y + ((b.y - a.y) * 2) / 3,
+    b.x, b.y
+  ]
+}
+
+// Cuts one closed contour open at the vertex nearest to `at`. Returns the
+// curves reordered to start at the cut, the vertices that stay when `gap` is
+// cleared around the cut, and where the two gap edges sit.
+function cutContour(contour, at, gap) {
+  const points = dedupePoints(contour.points).map((point) => (
+    point.dx === undefined ? point : { ...point, x: point.dx, y: point.dy, dx: undefined, dy: undefined }
+  ))
+  const cum = cumulativeLengths(points)
+  const total = cum[points.length]
+  const source = curveSource({ points, curves: contour.curves ?? null })
+  const hit = nearestOnPolyline(points, at)
+  const cutArc = cum[hit.index] + (cum[hit.index + 1] - cum[hit.index]) * hit.fraction
+  const cut = locateOnCurves(source.points, cum, cutArc)
+  const count = source.curves.length
+  const split = cut.t > 1e-6
+  const curves = []
+  if (split) curves.push(subCurve(source.curves[cut.seg], cut.t, 1))
+  for (let step = split ? 1 : 0; step < count; step += 1) curves.push(source.curves[(cut.seg + step) % count])
+  if (split) curves.push(subCurve(source.curves[cut.seg], 0, cut.t))
+
+  const kept = []
+  for (let step = 1; step <= points.length; step += 1) {
+    const index = (hit.index + step) % points.length
+    let offset = cum[index] - cutArc
+    if (offset < 0) offset += total
+    if (offset <= gap / 2 || offset >= total - gap / 2) continue
+    const vertex = source.points[index]
+    let seg = (vertex.seg - cut.seg + count) % count
+    let t = vertex.t
+    if (split && vertex.seg === cut.seg) {
+      if (vertex.t > cut.t) {
+        seg = 0
+        t = (vertex.t - cut.t) / (1 - cut.t)
+      } else {
+        seg = count
+        t = vertex.t / cut.t
+      }
+    }
+    kept.push({ x: points[index].x, y: points[index].y, seg, t })
+  }
+
+  return {
+    at: { x: hit.point.x, y: hit.point.y },
+    curves,
+    kept,
+    after: pointAtArc(points, cum, cutArc + gap / 2),
+    before: pointAtArc(points, cum, cutArc - gap / 2),
+    points
+  }
+}
+
+// Joins a counter to the contour around it through a zero-width cut across
+// the stroke (outer vertex nearest `a` to hole vertex nearest `b`), turning a
+// closed loop into one open outline that draws the same shape. The returned
+// vertices are placed with the cut held `gap` wide for analysis and carry
+// their drawn position (on the cut) in dx / dy.
+export function openLoop(outer, hole, a, b, gap) {
+  let inner = hole
+  const outerArea = signedArea(dedupePoints(outer.points))
+  if (Math.sign(outerArea) === Math.sign(signedArea(dedupePoints(hole.points)))) {
+    // The counter must run against the outer contour for the join to work.
+    inner = { points: [...hole.points].reverse().map((point) => ({ x: point.dx ?? point.x, y: point.dy ?? point.y })), curves: null }
+  }
+  const outerCut = cutContour(outer, a, gap)
+  const holeCut = cutContour(inner, b, gap)
+  const A = outerCut.at
+  const B = holeCut.at
+  const outerCount = outerCut.curves.length
+  const holeOffset = outerCount + 1
+  const closing = holeOffset + holeCut.curves.length
+
+  return {
+    hole: false,
+    curves: [...outerCut.curves, lineCurve(A, B), ...holeCut.curves, lineCurve(B, A)],
+    points: [
+      { x: outerCut.after.x, y: outerCut.after.y, dx: A.x, dy: A.y, seg: 0, t: 0 },
+      ...outerCut.kept,
+      { x: outerCut.before.x, y: outerCut.before.y, dx: A.x, dy: A.y, seg: outerCount, t: 0 },
+      { x: holeCut.after.x, y: holeCut.after.y, dx: B.x, dy: B.y, seg: holeOffset, t: 0 },
+      ...holeCut.kept.map((point) => ({ ...point, seg: point.seg + holeOffset })),
+      { x: holeCut.before.x, y: holeCut.before.y, dx: B.x, dy: B.y, seg: closing, t: 0 }
+    ]
+  }
+}
+
+// After a loop was opened: the cut edge that ends the arm heading the same way
+// as the other glyph's free stroke end must land on that stroke end's cap.
+// Returns [{ opened, other }] feature pairs to force as anchors (possibly none
+// when either side has no corners there, e.g. a round terminal).
+export function loopOpeningAnchors(openedContour, op, otherGlyph) {
+  const near = (point, target) => Math.hypot(point.x - target.x, point.y - target.y) < 1e-6
+  const corners = openedContour.features.filter((feature) => feature.kind === 'corner')
+  const atA = corners.filter((feature) => near(feature.point, op.a)).sort((x, y) => x.index - y.index)
+  const atB = corners.filter((feature) => near(feature.point, op.b)).sort((x, y) => x.index - y.index)
+  if (atA.length !== 2 || atB.length !== 2) return []
+
+  // Vertex order is [A2, outer..., A1, B1, hole..., B2]: the outer contour
+  // arrives at A1, so the arm capped by A1 -> B1 heads along that direction.
+  const [a2, a1] = atA
+  const [b1, b2] = atB
+  const points = openedContour.points
+  const before = points[(a1.index - 1 + points.length) % points.length]
+  const heading = { x: a1.point.x - before.x, y: a1.point.y - before.y }
+  const forward = heading.x * op.tip.direction.x + heading.y * op.tip.direction.y > 0
+  const cap = forward ? [a1, b1] : [b2, a2]
+
+  let best = null
+  otherGlyph.contours.forEach((contour) => {
+    if (contour.hole) return
+    const candidates = contour.features
+      .filter((feature) => feature.kind === 'corner')
+      .map((feature) => ({ feature, distance: Math.hypot(feature.point.x - op.tip.point.x, feature.point.y - op.tip.point.y) }))
+      .filter((candidate) => candidate.distance < op.tip.radius * 4)
+      .sort((x, y) => x.distance - y.distance)
+      .slice(0, 2)
+    if (candidates.length < 2) return
+    const total = candidates[0].distance + candidates[1].distance
+    if (best && total >= best.total) return
+    let [first, second] = candidates.map((candidate) => candidate.feature)
+    let forwardArc = second.arc - first.arc
+    if (forwardArc < 0) forwardArc += contour.total
+    if (forwardArc > contour.total / 2) [first, second] = [second, first]
+    best = { total, first, second }
+  })
+  if (!best) return []
+
+  return [
+    { opened: cap[0], other: best.first },
+    { opened: cap[1], other: best.second }
+  ]
 }
 
 // ---------------------------------------------------------------------------

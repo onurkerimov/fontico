@@ -47,9 +47,11 @@ const morphModeOptions = [
 const skeletonOverlayOptions = [
   { value: 'off', label: 'Off' },
   { value: 'skeleton', label: 'Center line' },
-  { value: 'anchors', label: 'Center line + anchors' }
+  { value: 'anchors', label: 'Center line + anchors' },
+  { value: 'structure', label: 'Structure match' }
 ]
-const skeletonOverlayColors = { from: '#2f7bff', to: '#ff4d6d', pair: '#12a150' }
+const skeletonOverlayColors = { from: '#2f7bff', to: '#ff4d6d', pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
+const structurePalette = ['#2f7bff', '#ff8a00', '#12a150', '#ff4d6d', '#8b5cf6', '#00a7b5', '#c9a100', '#d6336c']
 const specimenBox = 880
 const defaultState = {
   palette: createPalette({ minContrast: 6, preferDarkBackground: false }),
@@ -577,7 +579,30 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
     ))
     const parts = glyphs.flatMap((glyph) => glyph.parts.filter(Boolean))
 
+    // Structure view: strokes and counters that were matched across the two
+    // fonts share a colour; anything without a partner is grey and dashed.
+    const structure = glyphs.map((glyph) => {
+      const pairs = glyph.structure?.branchPairs ?? []
+      const fromColor = new Map(pairs.map(([fromId], index) => [fromId, structurePalette[index % structurePalette.length]]))
+      const toColor = new Map(pairs.map(([, toId], index) => [toId, structurePalette[index % structurePalette.length]]))
+      const strokes = (side, colors) => (glyph[side]?.skeleton?.branches ?? []).map((branch) => ({
+        d: polylinePath(branch.points, branch.closed),
+        color: colors.get(branch.id) ?? null
+      }))
+
+      return {
+        from: strokes('from', fromColor),
+        to: strokes('to', toColor),
+        holePairs: (glyph.structure?.holePairs ?? []).map((pair, index) => ({
+          ...pair,
+          color: structurePalette[(index + 3) % structurePalette.length]
+        })),
+        ops: glyph.structure?.ops ?? []
+      }
+    })
+
     return {
+      structure,
       fromLine: centerLine('from'),
       toLine: centerLine('to'),
       fromFeatures: features('from'),
@@ -603,6 +628,48 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
     return feature.kind === 'corner'
       ? <circle key={key} {...common} cx={feature.point.x} cy={feature.point.y} r={unit * 3} />
       : <rect key={key} {...common} x={feature.point.x - unit * 2.6} y={feature.point.y - unit * 2.6} width={unit * 5.2} height={unit * 5.2} />
+  }
+
+  if (mode === 'structure') {
+    return (
+      <g className="skeleton-overlay" fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
+        {layers.structure.map((glyph, glyphIndex) => (
+          <g key={`structure-${glyphIndex}`}>
+            {['from', 'to'].flatMap((side) => glyph[side].map((stroke, index) => (
+              <path
+                key={`${side}-${index}`}
+                d={stroke.d}
+                stroke={stroke.color ?? skeletonOverlayColors.unmatched}
+                strokeWidth={unit * (stroke.color ? 2.2 : 1.6)}
+                strokeDasharray={stroke.color
+                  ? (side === 'to' ? `${unit * 5} ${unit * 3}` : undefined)
+                  : `${unit * 1.5} ${unit * 3}`}
+              />
+            )))}
+            {glyph.holePairs.map((pair, index) => (
+              <g key={`hole-${index}`} stroke={pair.color} strokeWidth={unit * 1.4}>
+                <line x1={pair.fromCenter.x} y1={pair.fromCenter.y} x2={pair.toCenter.x} y2={pair.toCenter.y} />
+                <circle cx={pair.fromCenter.x} cy={pair.fromCenter.y} r={unit * 5} />
+                <circle cx={pair.toCenter.x} cy={pair.toCenter.y} r={unit * 5} strokeDasharray={`${unit * 3} ${unit * 2}`} />
+              </g>
+            ))}
+            {glyph.ops.map((op, index) => (op.type === 'open' ? (
+              <g key={`op-${index}`} stroke={skeletonOverlayColors.change} strokeWidth={unit * 3}>
+                <line x1={op.a.x} y1={op.a.y} x2={op.b.x} y2={op.b.y} />
+                <circle cx={op.center.x} cy={op.center.y} r={unit * 5} strokeWidth={unit * 1.4} strokeDasharray={`${unit * 2} ${unit * 2}`} />
+              </g>
+            ) : (
+              <g key={`op-${index}`} stroke={skeletonOverlayColors.change} strokeWidth={unit * 1.4}>
+                <line x1={op.center.x} y1={op.center.y} x2={op.target.x} y2={op.target.y} strokeDasharray={`${unit * 2} ${unit * 2}`} />
+                <circle cx={op.center.x} cy={op.center.y} r={unit * 5} strokeDasharray={`${unit * 2} ${unit * 2}`} />
+                <line x1={op.target.x - unit * 4} y1={op.target.y - unit * 4} x2={op.target.x + unit * 4} y2={op.target.y + unit * 4} />
+                <line x1={op.target.x - unit * 4} y1={op.target.y + unit * 4} x2={op.target.x + unit * 4} y2={op.target.y - unit * 4} />
+              </g>
+            )))}
+          </g>
+        ))}
+      </g>
+    )
   }
 
   return (

@@ -1,7 +1,16 @@
 import flubber from 'flubber'
 import opentype from 'opentype.js'
 import paper from 'paper'
-import { alignContours, analyzeGlyph, curvesToPath, interpolateCurves } from './skeleton-corners.js'
+import {
+  alignContours,
+  analyzeGlyph,
+  curvesToPath,
+  interpolateCurves,
+  loopOpeningAnchors,
+  matchBranches,
+  openLoop,
+  planStructure
+} from './skeleton-corners.js'
 
 const { interpolate, splitPathString } = flubber
 
@@ -351,30 +360,50 @@ function normalizeGlyph(pathData, mode) {
     }
 
     let outerItems = rawOuters
-    let unionHoles = []
+    let holeItems = rawHoles.filter((hole) => rawOuters.some((outer) => outer.contains(hole.bounds.center)))
 
     if (mode === 'union') {
-      // unite() without an operand resolves a contour that overlaps itself
-      // (variable fonts draw e.g. the bar of an "e" across its own bowl).
-      let unioned = rawOuters[0].clone({ insert: false })
-      unioned = unioned.unite(null, { insert: false }) ?? unioned
-
-      for (const contour of rawOuters.slice(1)) {
-        unioned = unioned.unite(contour, { insert: false })
+      // Resolve the whole glyph at once under the non-zero rule: contours that
+      // overlap themselves or each other (a bar drawn across a bowl, a stem
+      // drawn into a counter, one inner contour describing both counters of a
+      // "B") become clean outlines with every counter as its own hole.
+      let united = null
+      try {
+        const resolved = compound.clone({ insert: false }).unite(null, { insert: false })
+        const classified = classifyParts(childrenFromItem(resolved))
+        const inkArea = classified.outers.reduce((sum, outer) => sum + Math.abs(outer.area), 0)
+        if (classified.outers.length) {
+          united = {
+            outers: classified.outers,
+            holes: classified.holes.filter((hole) => Math.abs(hole.area) > inkArea * 0.0005)
+          }
+        }
+      } catch {
+        united = null
       }
 
-      // Uniting overlapping strokes (a bowl drawn over a stem) can enclose a
-      // counter; keep it as a hole instead of filling it in as another outer.
-      const united = classifyParts(childrenFromItem(unioned))
-      outerItems = united.outers.length ? united.outers : childrenFromItem(unioned)
-      unionHoles = united.outers.length ? united.holes : []
+      if (united) {
+        outerItems = united.outers
+        holeItems = united.holes
+      } else {
+        let unioned = rawOuters[0].clone({ insert: false })
+        unioned = unioned.unite(null, { insert: false }) ?? unioned
+
+        for (const contour of rawOuters.slice(1)) {
+          unioned = unioned.unite(contour, { insert: false })
+        }
+
+        const fallback = classifyParts(childrenFromItem(unioned))
+        outerItems = fallback.outers.length ? fallback.outers : childrenFromItem(unioned)
+        holeItems = [
+          ...rawHoles.filter((hole) => outerItems.some((outer) => outer.contains(hole.bounds.center))),
+          ...(fallback.outers.length ? fallback.holes : [])
+        ]
+      }
     }
 
     const outerParts = outerItems.map((outer) => createPart(outer, true))
-    const holeParts = [
-      ...rawHoles.filter((hole) => outerItems.some((outer) => outer.contains(hole.bounds.center))),
-      ...unionHoles
-    ].map((hole) => createPart(hole, false))
+    const holeParts = holeItems.map((hole) => createPart(hole, false))
 
     return {
       d: [...outerParts, ...holeParts].map((part) => part.d).join(' '),
@@ -1950,9 +1979,8 @@ function flattenContour(scope, pathData, step) {
   return { points, curves }
 }
 
-// Centre line + skeleton-relative corner descriptors for a whole normalized
-// glyph. Returns { analysis, indexOf: Map(part -> contour index) } or null.
-function skeletonContextForGlyph(glyph) {
+// Flattened contours of a normalized glyph: [{ part, hole, contour }] or null.
+function flattenGlyphParts(glyph) {
   const parts = [
     ...glyph.outers.map((part) => ({ part, hole: false })),
     ...glyph.holes.map((part) => ({ part, hole: true }))
@@ -1965,19 +1993,142 @@ function skeletonContextForGlyph(glyph) {
   try {
     const envelope = partsEnvelope(parts.map(({ part }) => part))
     const size = Math.max(envelope.x2 - envelope.x1, envelope.y2 - envelope.y1, 1e-3)
-    const contours = parts.map(({ part, hole }) => ({
-      ...flattenContour(scope, part.d, size / 110),
-      hole
+    return parts.map(({ part, hole }) => ({
+      part,
+      hole,
+      contour: { ...flattenContour(scope, part.d, size / 110), hole }
     }))
-
-    return {
-      analysis: analyzeGlyph(contours),
-      indexOf: new Map(parts.map(({ part }, index) => [part, index]))
-    }
   } catch {
     return null
   } finally {
     scope.project.remove()
+  }
+}
+
+// Centre line + skeleton-relative corner descriptors for a list of flattened
+// contours. Returns { analysis, indexOf: Map(part -> contour index), records }.
+function skeletonContextForRecords(records) {
+  if (!records?.length) return null
+
+  try {
+    return {
+      records,
+      analysis: analyzeGlyph(records.map((record) => record.contour)),
+      indexOf: new Map(records.map((record, index) => [record.part, index]))
+    }
+  } catch {
+    return null
+  }
+}
+
+function skeletonContextForGlyph(glyph) {
+  return skeletonContextForRecords(flattenGlyphParts(glyph))
+}
+
+// Stand-in part for a contour that only exists as analysed points (an outer
+// contour joined to one of its counters).
+function partFromPoints(points) {
+  const xs = points.map((point) => point.x)
+  const ys = points.map((point) => point.y)
+  const bounds = { x1: Math.min(...xs), y1: Math.min(...ys), x2: Math.max(...xs), y2: Math.max(...ys) }
+
+  return {
+    d: ringToPath(points),
+    area: Math.abs(signedPolygonArea(points)),
+    center: { x: (bounds.x1 + bounds.x2) / 2, y: (bounds.y1 + bounds.y2) / 2 },
+    bounds
+  }
+}
+
+// Decides the structure correspondence of two glyphs from their centre lines
+// before any outline points are matched: which counters pair up, which loop
+// opens into an open stroke of the other glyph, and where a counter without a
+// partner shrinks to. Returns the contexts and part matches to interpolate, or
+// null when the glyphs cannot be analysed (the caller then pairs parts by
+// their bounding boxes as before).
+function planGlyphStructure(from, to) {
+  try {
+    let fromContext = skeletonContextForGlyph(from)
+    let toContext = skeletonContextForGlyph(to)
+    if (!fromContext || !toContext) return null
+
+    const plan = planStructure(fromContext.analysis, toContext.analysis)
+    const original = { from: fromContext.records, to: toContext.records }
+    const holeMatches = plan.holePairs.map((pair) => ({
+      from: original.from[pair.from].part,
+      to: original.to[pair.to].part
+    }))
+
+    for (const side of ['from', 'to']) {
+      const context = side === 'from' ? fromContext : toContext
+      let records = [...context.records]
+      let changed = false
+
+      for (const op of plan.ops.filter((candidate) => candidate.side === side)) {
+        const holeRecord = original[side][op.hole]
+
+        if (op.type === 'open') {
+          const outerOriginal = original[side][op.outer]
+          // An outer contour that was already joined to another counter is
+          // found through the record that replaced it.
+          const outerRecord = records.find((record) => record === outerOriginal || record.replaces?.includes(outerOriginal))
+          if (outerRecord && records.includes(holeRecord)) {
+            const merged = openLoop(outerRecord.contour, holeRecord.contour, op.a, op.b, op.gap)
+            const drawn = merged.points.map((point) => ({ x: point.dx ?? point.x, y: point.dy ?? point.y }))
+            const replacement = {
+              part: partFromPoints(drawn),
+              hole: false,
+              contour: merged,
+              replaces: [outerOriginal, ...(outerRecord.replaces ?? [])]
+            }
+            records = records.filter((record) => record !== holeRecord).map((record) => (record === outerRecord ? replacement : record))
+            changed = true
+            op.record = replacement
+            continue
+          }
+          op.type = 'point'
+          op.target = op.center
+        }
+
+        const ghost = ghostPartAt(op.target)
+        holeMatches.push(side === 'from' ? { from: holeRecord.part, to: ghost } : { from: ghost, to: holeRecord.part })
+      }
+
+      if (changed) {
+        const rebuilt = skeletonContextForRecords(records)
+        if (!rebuilt) return null
+        if (side === 'from') fromContext = rebuilt
+        else toContext = rebuilt
+      }
+    }
+
+    // The cut of an opened loop lands on the cap of the stroke end it mirrors.
+    const forced = []
+    for (const op of plan.ops) {
+      if (op.type !== 'open' || !op.record) continue
+      const own = op.side === 'from' ? fromContext : toContext
+      const other = op.side === 'from' ? toContext : fromContext
+      const index = own.records.findIndex((record) => record === op.record || record.replaces?.some((old) => op.record.replaces.includes(old)))
+      if (index < 0) continue
+      for (const pair of loopOpeningAnchors(own.analysis.contours[index], op, other.analysis)) {
+        forced.push(op.side === 'from' ? { from: pair.opened, to: pair.other } : { from: pair.other, to: pair.opened })
+      }
+      delete op.record
+    }
+
+    const outersOf = (context) => context.records.filter((record) => !record.hole).map((record) => record.part)
+    return {
+      context: { from: fromContext, to: toContext, forced },
+      outerMatches: matchShapeParts(outersOf(fromContext), outersOf(toContext)),
+      holeMatches,
+      structure: {
+        holePairs: plan.holePairs,
+        ops: plan.ops,
+        branchPairs: [...matchBranches(fromContext.analysis.skeleton, toContext.analysis.skeleton)]
+      }
+    }
+  } catch {
+    return null
   }
 }
 
@@ -2027,7 +2178,8 @@ function alignBySkeletonCorners(from, to, context, curves = false) {
       const aligned = alignContours(fromContext.analysis, fromIndex, toContext.analysis, toIndex, {
         count: pointCount,
         drop,
-        curves
+        curves,
+        forced: context?.forced ?? []
       })
       if (!aligned) break
       const points = [...aligned.fromPoints, ...aligned.points]
@@ -2169,11 +2321,12 @@ function buildPointInterpolator(from, to, requestedMapping, context = null) {
 }
 
 function buildCompoundGlyphInterpolator(from, to, pointMapping) {
-  const outerMatches = matchShapeParts(from.outers, to.outers)
-  const holeMatches = matchShapeParts(from.holes, to.holes)
-  const context = isSkeletonMapping(pointMapping)
+  const structured = isSkeletonMapping(pointMapping) ? planGlyphStructure(from, to) : null
+  const outerMatches = structured?.outerMatches ?? matchShapeParts(from.outers, to.outers)
+  const holeMatches = structured?.holeMatches ?? matchShapeParts(from.holes, to.holes)
+  const context = structured?.context ?? (isSkeletonMapping(pointMapping)
     ? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
-    : null
+    : null)
   const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping, context))
   const holeInterpolators = holeMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping, context))
   const costs = [...outerInterpolators, ...holeInterpolators]
@@ -2188,6 +2341,7 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping) {
       ? {
           from: context.from?.analysis ?? null,
           to: context.to?.analysis ?? null,
+          structure: structured?.structure ?? null,
           parts: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.debug ?? null)
         }
       : null,
