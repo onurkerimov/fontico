@@ -58,6 +58,11 @@ const skeletonAlignOptions = [
   { value: 'yScale', code: 'ys', label: 'Y scale' }
 ]
 const noSkeletonAlign = { xOffset: false, yOffset: false, xScale: false, yScale: false }
+const skeletonAlignMethods = [
+  { value: 'closest', label: 'Closest points' },
+  { value: 'stem', label: 'Main stem' },
+  { value: 'landmarks', label: 'Landmarks' }
+]
 const skeletonOverlayColors = { from: '#2f7bff', to: '#ff4d6d', pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
 const structurePalette = ['#2f7bff', '#ff8a00', '#12a150', '#ff4d6d', '#8b5cf6', '#00a7b5', '#c9a100', '#d6336c']
 const specimenBox = 880
@@ -70,6 +75,7 @@ const defaultState = {
   pointMapping: 'flubber',
   skeletonOverlay: 'off',
   skeletonAlign: noSkeletonAlign,
+  skeletonAlignMethod: 'closest',
   morphMode: 'union',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
@@ -281,7 +287,7 @@ function decodeSkeletonAlign(value) {
   return Object.fromEntries(skeletonAlignOptions.map((option) => [option.value, codes.includes(option.code)]))
 }
 
-function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign }) {
+function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -296,6 +302,7 @@ function encodeState({ palette, fontA, fontB, customText, composition, constrain
   }
   if (pointMapping.startsWith('skeleton-') && encodeSkeletonAlign(skeletonAlign)) {
     params.set('align', encodeSkeletonAlign(skeletonAlign))
+    if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
   }
   params.set('ac', constraints.A.category)
   params.set('at', constraints.A.trait)
@@ -368,6 +375,7 @@ function decodeInitialState() {
     pointMapping: decodeOption(params.get('mapper'), pointMappingOptions, defaultState.pointMapping),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
+    skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
     morphMode: decodeOption(params.get('mode'), morphModeOptions, defaultState.morphMode),
     constraints: {
       A: {
@@ -833,6 +841,7 @@ function App() {
   const [morphMode, setMorphMode] = useState(initial.morphMode)
   const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
+  const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
   const [constraints, setConstraints] = useState(initial.constraints)
   const skipHistoryPushRef = useRef(true)
   const lastHistoryPushRef = useRef(0)
@@ -898,7 +907,8 @@ function App() {
     pointMapping,
     morphMode,
     skeletonOverlay,
-    skeletonAlign
+    skeletonAlign,
+    skeletonAlignMethod
   })}`
   const css = `--composition-bg: ${toHex(previewPalette.background)};
 --composition-text: ${toHex(previewPalette.foreground)};
@@ -969,7 +979,8 @@ function App() {
       pointMapping,
       morphMode,
       skeletonOverlay,
-      skeletonAlign
+      skeletonAlign,
+      skeletonAlignMethod
     })}`
     const currentUrl = `${window.location.pathname}${window.location.search}`
     if (nextUrl === currentUrl) {
@@ -989,7 +1000,7 @@ function App() {
       window.history.pushState(null, '', nextUrl)
     }
     lastHistoryPushRef.current = now
-  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign])
+  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign, skeletonAlignMethod])
 
   useEffect(() => {
     const onPopState = () => {
@@ -1006,6 +1017,7 @@ function App() {
       setMorphMode(next.morphMode)
       setSkeletonOverlay(next.skeletonOverlay)
       setSkeletonAlign(next.skeletonAlign)
+      setSkeletonAlignMethod(next.skeletonAlignMethod)
       setConstraints(next.constraints)
     }
     window.addEventListener('popstate', onPopState)
@@ -1048,7 +1060,9 @@ function App() {
         }
 
         const interpolator = buildTextInterpolator(pathA, pathB, morphMode, pointMapping, {
-          align: pointMapping.startsWith('skeleton-') ? skeletonAlign : noSkeletonAlign
+          align: pointMapping.startsWith('skeleton-')
+            ? { ...skeletonAlign, method: skeletonAlignMethod }
+            : noSkeletonAlign
         })
 
         if (!cancelled) {
@@ -1075,7 +1089,7 @@ function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, morphMode, pointMapping, skeletonAlign, specimenScales])
+  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, morphMode, pointMapping, skeletonAlign, skeletonAlignMethod, specimenScales])
 
   const renderedMorph = useMemo(() => {
     if (!interpolatorState.interpolator) return { frame: null, error: '' }
@@ -1418,6 +1432,16 @@ function App() {
                 ))}
               </div>
             </div>
+          ) : null}
+          {pointMapping.startsWith('skeleton-') ? (
+            <label>
+              <span>Alignment Method</span>
+              <select value={skeletonAlignMethod} onChange={(event) => setSkeletonAlignMethod(event.target.value)}>
+                {skeletonAlignMethods.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </label>
           ) : null}
           <p className="status-line">{statusMessage}</p>
         </section>
