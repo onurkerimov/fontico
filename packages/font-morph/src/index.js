@@ -15,6 +15,7 @@ import {
   openLoop,
   planStructure
 } from './skeleton-corners.js'
+import { decomposeStrokes, matchStrokes, strokeAnchors } from './stroke-match.js'
 
 
 export const canvasSize = 1000
@@ -798,13 +799,83 @@ function partFromPoints(points) {
   }
 }
 
+// Per-stroke pairing of two analysed glyphs (stroke-match.js): stores the
+// outline anchors it yields on the first glyph for alignContours, keeps the
+// corners of retracting tails out of the corner matching, and returns what
+// the overlays draw. Never throws; returns null when there is nothing to add.
+function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs) {
+  try {
+    const match = matchStrokes(fromGlyph, toGlyph, holePairs)
+    if (!match) return null
+    const { anchors, stretches } = strokeAnchors(fromGlyph, toGlyph, match, contourPairs)
+    fromGlyph.strokeAnchors = anchors
+    for (const [glyph, list] of [[fromGlyph, stretches.from], [toGlyph, stretches.to]]) {
+      for (const stretch of list) {
+        const contour = glyph.contours[stretch.contour]
+        const length = ((stretch.end - stretch.start) % contour.total + contour.total) % contour.total
+        const inside = (arc) => {
+          const offset = ((arc - stretch.start) % contour.total + contour.total) % contour.total
+          return offset > 1e-6 && offset < length - 1e-6
+        }
+        for (const feature of contour.features) if (inside(feature.arc)) feature.retracts = true
+        // A tail laid onto the other outline is no longer collapsed as a detour.
+        contour.detours = (contour.detours ?? []).filter((detour) => !inside(detour.start) && !inside(detour.end) &&
+          !inside((detour.start + ((detour.end - detour.start + contour.total) % contour.total) / 2) % contour.total))
+      }
+    }
+    const partsFor = (glyph, lists, column) => (decomposeStrokes(glyph) ?? []).flatMap((entry) => entry.parts.map((part) => ({
+      kind: part.kind,
+      side: part.side,
+      branch: part.branch,
+      points: Array.from({ length: part.count }, (_, index) => entry.samples[(part.first + index) % entry.samples.length].point)
+    })))
+    const runsFor = (coverage) => coverage.flatMap(({ list, runs }) => runs.map((run) => ({
+      branch: list.branch.id,
+      otherBranch: run.otherBranch,
+      points: list.samples.slice(run.first, run.last + 1).map((sample) => sample.point)
+    })))
+    const tailsFor = (tails) => tails.map((tail) => ({
+      branch: tail.branch.id,
+      points: tail.list.samples.slice(Math.min(tail.root, tail.tip), Math.max(tail.root, tail.tip) + 1).map((sample) => sample.point)
+    }))
+    return {
+      anchors: anchors.length,
+      parts: { from: partsFor(fromGlyph), to: partsFor(toGlyph) },
+      runs: { from: runsFor(match.from), to: runsFor(match.to) },
+      tails: { from: tailsFor(match.tails.from), to: tailsFor(match.tails.to) },
+      anchorPoints: anchors.map((anchor) => ({
+        kind: anchor.kind,
+        from: pointOnContour(fromGlyph.contours[anchor.fromContour], anchor.fromArc),
+        to: pointOnContour(toGlyph.contours[anchor.toContour], anchor.toArc)
+      }))
+    }
+  } catch {
+    fromGlyph.strokeAnchors = null
+    return null
+  }
+}
+
+function pointOnContour(contour, arc) {
+  if (!contour) return null
+  const count = contour.points.length
+  const total = contour.total
+  let s = ((arc % total) + total) % total
+  let index = 0
+  while (index < count - 1 && contour.cum[index + 1] < s) index += 1
+  const a = contour.points[index]
+  const b = contour.points[(index + 1) % count]
+  const span = contour.cum[index + 1] - contour.cum[index]
+  const f = span > 0 ? (s - contour.cum[index]) / span : 0
+  return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }
+}
+
 // Decides the structure correspondence of two glyphs from their centre lines
 // before any outline points are matched: which counters pair up, which loop
 // opens into an open stroke of the other glyph, and where a counter without a
 // partner shrinks to. Returns the contexts and part matches to interpolate, or
 // null when the glyphs cannot be analysed (the caller then pairs parts by
 // their bounding boxes as before).
-function planGlyphStructure(from, to, align = null, forceOpen = null) {
+function planGlyphStructure(from, to, align = null, forceOpen = null, options = {}) {
   try {
     let fromContext = skeletonContextForGlyph(from)
     let toContext = skeletonContextForGlyph(to)
@@ -891,19 +962,27 @@ function planGlyphStructure(from, to, align = null, forceOpen = null) {
     }
 
     const retracting = markUnmatchedStrokes(fromContext.analysis, toContext.analysis)
-
     const outersOf = (context) => context.records.filter((record) => !record.hole).map((record) => record.part)
+    const outerMatches = matchShapeParts(outersOf(fromContext), outersOf(toContext))
+    const indexPairs = (matches) => matches
+      .map((match) => [fromContext.indexOf.get(match.from), toContext.indexOf.get(match.to)])
+      .filter(([a, b]) => a !== undefined && b !== undefined)
+    const strokes = options.strokes === false || (typeof process !== "undefined" && process.env?.FONTICO_NOSTROKES)
+      ? null
+      : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)])
+
     return {
       retracting,
       originals: original,
       context: { from: fromContext, to: toContext, forced },
-      outerMatches: matchShapeParts(outersOf(fromContext), outersOf(toContext)),
+      outerMatches,
       holeMatches,
       structure: {
         holePairs: plan.holePairs,
         ops: plan.ops,
         retracting,
-        branchPairs: [...matchBranches(fromContext.analysis.skeleton, toContext.analysis.skeleton)]
+        branchPairs: [...matchBranches(fromContext.analysis.skeleton, toContext.analysis.skeleton)],
+        strokes
       }
     }
   } catch {
@@ -919,6 +998,60 @@ function alignmentFoldCount(fromPoints, toPoints) {
   return [0.25, 0.5, 0.75].reduce((sum, amount) => (
     sum + Math.max(0, selfIntersectionCount(interpolatePoints(fromPoints, toPoints, amount)) - baseline)
   ), 0)
+}
+
+// Share of the ink box of an in-between ring that is folded (winding against
+// the ring's own direction; ink covered twice over counts a quarter), at the worst of 25 / 50 / 75 %,
+// beyond what the two end rings have. Crossing counts alone cannot tell a
+// sliver at a junction from a stroke turned inside out.
+function foldedShare(fromPoints, toPoints, cells = 40) {
+  const share = (points) => {
+    let x1 = Infinity
+    let y1 = Infinity
+    let x2 = -Infinity
+    let y2 = -Infinity
+    for (const point of points) {
+      if (point.x < x1) x1 = point.x
+      if (point.x > x2) x2 = point.x
+      if (point.y < y1) y1 = point.y
+      if (point.y > y2) y2 = point.y
+    }
+    const width = x2 - x1
+    const height = y2 - y1
+    if (!(width > 0) || !(height > 0)) return 0
+    const sign = Math.sign(signedPolygonArea(points)) || 1
+    const count = points.length
+    let folded = 0
+    for (let row = 0; row < cells; row += 1) {
+      const y = y1 + ((row + 0.5) * height) / cells
+      // Crossings of this scan line, with their direction.
+      const crossings = []
+      for (let index = 0; index < count; index += 1) {
+        const a = points[index]
+        const b = points[(index + 1) % count]
+        if ((a.y <= y) === (b.y <= y)) continue
+        crossings.push({ x: a.x + ((y - a.y) * (b.x - a.x)) / (b.y - a.y), dir: b.y > a.y ? 1 : -1 })
+      }
+      crossings.sort((p, q) => p.x - q.x)
+      for (let column = 0; column < cells; column += 1) {
+        const x = x1 + ((column + 0.5) * width) / cells
+        let winding = 0
+        for (const crossing of crossings) {
+          if (crossing.x > x) break
+          winding += crossing.dir
+        }
+        // y down: a positive (clockwise on screen) ring winds negatively here.
+        const w = -winding * sign
+        // Ink covered twice over is drawn the same (non-zero fill); ink wound
+        // backwards is a stroke turned inside out.
+        if (w < 0) folded += 1
+        else if (w > 1) folded += 0.25
+      }
+    }
+    return folded / (cells * cells)
+  }
+  const ends = Math.max(share(fromPoints), share(toPoints))
+  return Math.max(0, ...[0.25, 0.5, 0.75].map((amount) => share(interpolatePoints(fromPoints, toPoints, amount)) - ends))
 }
 
 // Start and mid point of every cubic piece: a polygon close enough to the
@@ -942,7 +1075,7 @@ function curveFoldCount(curves) {
 
 // Skeleton-relative corner matching. Returns null when either contour has no
 // usable centre line / anchors so the caller can fall back to another mapper.
-function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = false) {
+function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = false, strokes = true) {
   try {
     const fromContext = context?.from?.indexOf.has(from) ? context.from : skeletonContextForGlyph({ outers: [from], holes: [] })
     const toContext = context?.to?.indexOf.has(to) ? context.to : skeletonContextForGlyph({ outers: [to], holes: [] })
@@ -958,6 +1091,7 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
         count: pointCount,
         drop,
         curves,
+        strokes,
         forced: context?.forced ?? []
       })
       if (!aligned) break
@@ -965,6 +1099,7 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
       if (points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))) break
 
       const folds = alignmentFoldCount(aligned.fromPoints, aligned.points)
+      if (globalThis.__fdebug) console.log('drop', drop, 'folds', folds, 'anchors', aligned.anchors, 'stroke', aligned.strokeAnchors, fromIndex, toIndex)
       // Blending control points must not fold where the point mapping does
       // not; such a contour keeps the polyline output.
       if (aligned.curves && curveFoldCount(aligned.curves) > folds) {
@@ -1087,11 +1222,35 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
   const curved = !options.polyline
   let aligned = alignBySkeletonCorners(from, to, context, curved)
 
-  // No usable anchors, or anchors that fold on the way: try the best-turn
-  // mapping, which also reproduces both end shapes exactly.
-  if (!aligned || aligned.folds > 0) {
+  // Anchors that fold on the way: the corner-only mapping and the best-turn
+  // mapping (no anchors, both end shapes exact) are tried too. They are
+  // compared by the folded share of the in-between outline, not by counting
+  // crossings: a sliver where a retracting tail leaves its stroke crosses the
+  // outline as often as a stroke turned inside out does. The stroke mapping
+  // keeps its place unless it folds clearly more.
+  if (aligned && !aligned.strokeAnchors && aligned.folds > 0) {
+    // Corner anchors only: the best-turn mapping when it folds less.
     const turned = alignBySkeletonCorners(from, to, context, curved, true)
-    if (turned && (!aligned || turned.folds < aligned.folds)) aligned = turned
+    if (turned && turned.folds < aligned.folds) aligned = turned
+  } else if (!aligned || (aligned.folds > 0 && !globalThis.__nofallback)) {
+    const share = (candidate) => (candidate ? foldedShare(candidate.fromPoints, candidate.points) : Infinity)
+    const own = share(aligned)
+    const others = []
+    if (aligned?.strokeAnchors) others.push(alignBySkeletonCorners(from, to, context, curved, false, false))
+    others.push(alignBySkeletonCorners(from, to, context, curved, true))
+    let best = null
+    let bestShare = Infinity
+    for (const candidate of others) {
+      if (!candidate) continue
+      const value = share(candidate)
+      if (value < bestShare - 1e-9 || (Math.abs(value - bestShare) <= 1e-9 && candidate.folds < best.folds)) {
+        best = candidate
+        bestShare = value
+      }
+    }
+    const slack = aligned?.strokeAnchors ? 0.004 : 0
+    if (best && (!aligned || bestShare + slack < own || (Math.abs(bestShare - own) <= 1e-9 && best.folds < aligned.folds))) aligned = best
+    if (globalThis.__fdebug) console.log('choose own', own, 'best', bestShare, best?.rotation, 'keep', aligned === best ? 'other' : 'own')
   }
   if (!aligned) return resampledFallback(from, to)
 
@@ -1120,7 +1279,7 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
 
 function buildCompoundGlyphInterpolator(from, to, options = {}) {
   const pointMapping = 'skeleton-curves'
-  const structured = planGlyphStructure(from, to, options.align, options.forceOpen ?? null)
+  const structured = planGlyphStructure(from, to, options.align, options.forceOpen ?? null, options)
   const outerMatches = structured?.outerMatches ?? matchShapeParts(from.outers, to.outers)
   const holeMatches = structured?.holeMatches ?? matchShapeParts(from.holes, to.holes)
   const context = structured?.context ?? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
