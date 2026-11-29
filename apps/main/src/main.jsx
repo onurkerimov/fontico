@@ -834,6 +834,8 @@ function App() {
   const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [constraints, setConstraints] = useState(initial.constraints)
+  const skipHistoryPushRef = useRef(true)
+  const lastHistoryPushRef = useRef(0)
   const [loadedA, setLoadedA] = useState(null)
   const [loadedB, setLoadedB] = useState(null)
   const [loading, setLoading] = useState({ A: false, B: false })
@@ -969,8 +971,46 @@ function App() {
       skeletonOverlay,
       skeletonAlign
     })}`
-    window.history.replaceState(null, '', nextUrl)
+    const currentUrl = `${window.location.pathname}${window.location.search}`
+    if (nextUrl === currentUrl) {
+      skipHistoryPushRef.current = false
+      return
+    }
+
+    // Every state change gets its own history entry so Back restores it, except
+    // the URL normalisation on first load / after Back, and bursts of rapid
+    // changes (typing, dragging), which are folded into the latest entry.
+    const now = Date.now()
+    const coalesce = skipHistoryPushRef.current || now - lastHistoryPushRef.current < 700
+    skipHistoryPushRef.current = false
+    if (coalesce) {
+      window.history.replaceState(null, '', nextUrl)
+    } else {
+      window.history.pushState(null, '', nextUrl)
+    }
+    lastHistoryPushRef.current = now
   }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign])
+
+  useEffect(() => {
+    const onPopState = () => {
+      const next = decodeInitialState()
+      skipHistoryPushRef.current = true
+      lastHistoryPushRef.current = 0
+      setPalette(next.palette)
+      setFontA(next.fontA)
+      setFontB(next.fontB)
+      setCustomText(next.customText)
+      setComposition(next.composition)
+      setLiveComposition(next.composition)
+      setPointMapping(next.pointMapping)
+      setMorphMode(next.morphMode)
+      setSkeletonOverlay(next.skeletonOverlay)
+      setSkeletonAlign(next.skeletonAlign)
+      setConstraints(next.constraints)
+    }
+    window.addEventListener('popstate', onPopState)
+    return () => window.removeEventListener('popstate', onPopState)
+  }, [])
 
   useEffect(() => {
     let cancelled = false
