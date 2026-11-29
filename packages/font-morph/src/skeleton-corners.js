@@ -1399,6 +1399,204 @@ function spanLength(start, end, total) {
   return length > 1e-9 ? length : length + total
 }
 
+// How two spans (the stretches of both outlines between the same two anchors)
+// run alongside each other. Plain arc-length proportion makes a detour that
+// only one outline takes (the top edge of a slab serif, a spur) drag the rest
+// of the span along: the stem beside the serif flares into a wedge. Here the
+// spans are compared by the direction they travel in; a stretch of one
+// outline that heads somewhere the other never does is collapsed onto a
+// single point of the other outline, and everything between such detours
+// keeps a plain proportional mapping (so straight edges stay straight).
+// Returns { a, b }: matching monotone positions (0..1) along either span.
+export function spanWarp(from, fromStart, fromLength, to, toStart, toLength, cells = 40) {
+  const identity = { a: [0, 1], b: [0, 1], p: [0, 1] }
+  if (!(fromLength > 1e-6) || !(toLength > 1e-6)) return identity
+
+  const directions = (shape, start, length) => {
+    const result = []
+    let previous = pointAtArc(shape.points, shape.cum, start)
+    for (let index = 1; index <= cells; index += 1) {
+      const point = pointAtArc(shape.points, shape.cum, start + (length * index) / cells)
+      const dx = point.x - previous.x
+      const dy = point.y - previous.y
+      const size = Math.hypot(dx, dy)
+      result.push(size > 1e-9 ? { x: dx / size, y: dy / size } : null)
+      previous = point
+    }
+    return result
+  }
+  const fromDirections = directions(from, fromStart, fromLength)
+  const toDirections = directions(to, toStart, toLength)
+  const turn = (i, j) => {
+    const a = fromDirections[i]
+    const b = toDirections[j]
+    return a && b ? 1 - (a.x * b.x + a.y * b.y) : 0.5
+  }
+  // Steps: 1 both advance; 2 / 3 one side advances at a different pace (still
+  // matched); 4 / 5 a cell of one side is skipped as a detour.
+  const skip = 0.3
+  const pace = 0.02
+  const stride = cells + 1
+  const cost = new Float64Array(stride * stride).fill(Infinity)
+  const step = new Uint8Array(stride * stride)
+  cost[0] = 0
+  const relax = (index, value, kind) => {
+    if (value < cost[index]) {
+      cost[index] = value
+      step[index] = kind
+    }
+  }
+
+  for (let i = 0; i <= cells; i += 1) {
+    for (let j = 0; j <= cells; j += 1) {
+      const here = cost[i * stride + j]
+      if (here === Infinity) continue
+      const drift = (0.05 * Math.abs(i - j)) / cells
+      if (i < cells && j < cells) relax((i + 1) * stride + j + 1, here + turn(i, j) + drift, 1)
+      if (i < cells) {
+        relax((i + 1) * stride + j, here + turn(i, Math.max(0, j - 1)) + pace + drift, 2)
+        relax((i + 1) * stride + j, here + skip + drift, 4)
+      }
+      if (j < cells) {
+        relax(i * stride + j + 1, here + turn(Math.max(0, i - 1), j) + pace + drift, 3)
+        relax(i * stride + j + 1, here + skip + drift, 5)
+      }
+    }
+  }
+
+  // Walk back and collect the detours (runs of skipped cells).
+  const runs = []
+  let i = cells
+  let j = cells
+  let run = null
+  while (i > 0 || j > 0) {
+    const kind = step[i * stride + j]
+    if (!kind) return identity
+    if (kind === 4 || kind === 5) {
+      if (run && run.kind === kind) run.start = kind === 4 ? i - 1 : j - 1
+      else {
+        run = kind === 4 ? { kind, start: i - 1, end: i, other: j } : { kind, start: j - 1, end: j, other: i }
+        runs.push(run)
+      }
+    } else run = null
+    if (kind === 1) {
+      i -= 1
+      j -= 1
+    } else if (kind === 2 || kind === 4) i -= 1
+    else j -= 1
+  }
+  runs.reverse()
+
+  const sharpFractions = (shape, start, length) => shape.sharp
+    .map((arc) => {
+      let offset = arc - start
+      if (offset < 0) offset += shape.total
+      return offset / length
+    })
+    .filter((fraction) => fraction > 1e-6 && fraction < 1 - 1e-6)
+  const fromSharp = sharpFractions(from, fromStart, fromLength)
+  const toSharp = sharpFractions(to, toStart, toLength)
+  // A detour only counts when it runs from one sharp vertex to another (an
+  // edge of a serif, a spur); a smooth curve that merely bends differently is
+  // left to the proportional mapping.
+  const snap = (fraction, sharp) => {
+    let best = null
+    let bestDistance = 1.5 / cells
+    for (const candidate of [0, 1, ...sharp]) {
+      if (Math.abs(candidate - fraction) < bestDistance) {
+        bestDistance = Math.abs(candidate - fraction)
+        best = candidate
+      }
+    }
+    return best
+  }
+
+  // Keep the detours that run between sharp vertices, then map what is left
+  // of both spans onto each other in proportion: each detour ends up on the
+  // point of the other span that the stretch before it leads to.
+  const detours = { 4: [], 5: [] }
+  for (const detour of runs) {
+    if (detour.end - detour.start < 2) continue
+    const sharp = detour.kind === 4 ? fromSharp : toSharp
+    const start = snap(detour.start / cells, sharp)
+    const end = snap(detour.end / cells, sharp)
+    const list = detours[detour.kind]
+    if (start === null || end === null || !(end > start)) continue
+    if (list.length && start < list[list.length - 1].end) continue
+    list.push({ start, end })
+  }
+  const skipped = (list) => list.reduce((sum, detour) => sum + detour.end - detour.start, 0)
+  const rest = { 4: 1 - skipped(detours[4]), 5: 1 - skipped(detours[5]) }
+  if (!(rest[4] > 0.05) || !(rest[5] > 0.05)) return identity
+  // Share of the non-detour length that lies before `position`.
+  const progress = (list, total, position) => {
+    let before = position
+    for (const detour of list) before -= Math.max(0, Math.min(position, detour.end) - detour.start)
+    return before / total
+  }
+  // Position on a span at which `value` of its non-detour length is passed.
+  const locate = (list, total, value) => {
+    let position = value * total
+    for (const detour of list) {
+      if (position > detour.start + 1e-12) position += detour.end - detour.start
+    }
+    return Math.min(1, position)
+  }
+  const events = [
+    ...detours[4].map((detour) => {
+      const where = locate(detours[5], rest[5], progress(detours[4], rest[4], detour.start))
+      return { order: progress(detours[4], rest[4], detour.start), a: [detour.start, detour.end], b: [where, where] }
+    }),
+    ...detours[5].map((detour) => {
+      const where = locate(detours[4], rest[4], progress(detours[5], rest[5], detour.start))
+      return { order: progress(detours[5], rest[5], detour.start), a: [where, where], b: [detour.start, detour.end] }
+    })
+  ].sort((x, y) => x.order - y.order)
+
+  const a = [0]
+  const b = [0]
+  for (const event of events) {
+    for (let index = 0; index < 2; index += 1) {
+      a.push(Math.max(a[a.length - 1], event.a[index]))
+      b.push(Math.max(b[b.length - 1], event.b[index]))
+    }
+  }
+  if (a.length === 1) return identity
+  a.push(1)
+  b.push(1)
+  // Parameter along the pair of spans: each stretch gets a share equal to the
+  // outline length it covers, so even sampling stays even on the outlines.
+  const p = [0]
+  for (let index = 1; index < a.length; index += 1) {
+    p.push(p[index - 1] + (a[index] - a[index - 1] + b[index] - b[index - 1]) / 2)
+  }
+  return { a, b, p: p.map((value) => value / p[p.length - 1]) }
+}
+
+function warpValue(knots, parameters, s) {
+  const last = knots.length - 1
+  const clamped = Math.max(0, Math.min(1, s))
+  for (let index = 0; index < last; index += 1) {
+    if (parameters[index + 1] >= clamped) {
+      const span = parameters[index + 1] - parameters[index]
+      return knots[index] + (knots[index + 1] - knots[index]) * (span > 1e-12 ? (clamped - parameters[index]) / span : 0)
+    }
+  }
+  return knots[last]
+}
+
+// First parameter at which the monotone knot sequence reaches `value`.
+function warpSolve(knots, parameters, value) {
+  const last = knots.length - 1
+  for (let index = 0; index < last; index += 1) {
+    if (knots[index + 1] >= value) {
+      const span = knots[index + 1] - knots[index]
+      return parameters[index] + (parameters[index + 1] - parameters[index]) * (span > 1e-12 ? (value - knots[index]) / span : 0)
+    }
+  }
+  return 1
+}
+
 // Resamples two contours span by span between matched anchors.
 //   anchors: [{ fromArc, toArc }] in cyclic order on both contours.
 // Every sharp vertex of either contour becomes an explicit sample, so
@@ -1417,19 +1615,20 @@ export function resampleByAnchors(from, to, anchors, count) {
     const toLength = ordered.length === 1 ? to.total : spanLength(current.toArc, next.toArc, to.total)
     const share = (fromLength / from.total + toLength / to.total) / 2
     const steps = Math.max(1, Math.round(count * share))
+    const warp = spanWarp(from, current.fromArc, fromLength, to, current.toArc, toLength)
     const fractions = []
     for (let step = 0; step < steps; step += 1) fractions.push(step / steps)
 
-    const addSharp = (shape, startArc, length) => {
+    const addSharp = (shape, startArc, length, knots) => {
       for (const arc of shape.sharp) {
         let offset = arc - startArc
         if (offset < 0) offset += shape.total
         if (offset <= 1e-6 || offset >= length - 1e-6) continue
-        fractions.push(offset / length)
+        fractions.push(warpSolve(knots, warp.p, offset / length))
       }
     }
-    addSharp(from, current.fromArc, fromLength)
-    addSharp(to, current.toArc, toLength)
+    addSharp(from, current.fromArc, fromLength, warp.a)
+    addSharp(to, current.toArc, toLength, warp.b)
     fractions.sort((a, b) => a - b)
 
     anchorIndices.push(fromPoints.length)
@@ -1437,8 +1636,8 @@ export function resampleByAnchors(from, to, anchors, count) {
     for (const fraction of fractions) {
       if (fraction - previous < 1e-7) continue
       previous = fraction
-      fromPoints.push(pointAtArc(from.points, from.cum, current.fromArc + fraction * fromLength))
-      toPoints.push(pointAtArc(to.points, to.cum, current.toArc + fraction * toLength))
+      fromPoints.push(pointAtArc(from.points, from.cum, current.fromArc + warpValue(warp.a, warp.p, fraction) * fromLength))
+      toPoints.push(pointAtArc(to.points, to.cum, current.toArc + warpValue(warp.b, warp.p, fraction) * toLength))
     }
   }
 
@@ -1546,9 +1745,14 @@ function endTangent(piece) {
 }
 
 function smoothJoints(pieces) {
+  const count = pieces.length
   return pieces.map((piece, index) => {
-    const incoming = endTangent(pieces[(index - 1 + pieces.length) % pieces.length])
-    const outgoing = startTangent(piece)
+    // A piece collapsed to a point has no direction of its own; the outline
+    // is smooth there if the pieces around it line up.
+    let incoming = null
+    for (let back = 1; back <= 6 && !incoming; back += 1) incoming = endTangent(pieces[(index - back + count * 6) % count])
+    let outgoing = null
+    for (let ahead = 0; ahead < 6 && !outgoing; ahead += 1) outgoing = startTangent(pieces[(index + ahead) % count])
     if (!incoming || !outgoing) return false
     return incoming.x * outgoing.x + incoming.y * outgoing.y > 0.998
   })
@@ -1573,20 +1777,21 @@ export function resampleCurvesByAnchors(from, to, anchors, count) {
     const toLength = ordered.length === 1 ? to.total : spanLength(current.toArc, next.toArc, to.total)
     const share = (fromLength / from.total + toLength / to.total) / 2
     const steps = Math.max(1, Math.round((count * share) / 3))
+    const warp = spanWarp(from, current.fromArc, fromLength, to, current.toArc, toLength)
     const fractions = []
     for (let step = 0; step < steps; step += 1) fractions.push(step / steps)
 
-    const addNodes = (shape, source, startArc, length) => {
+    const addNodes = (shape, source, startArc, length, knots) => {
       source.points.forEach((point, pointIndex) => {
         if (point.t !== 0) return
         let offset = shape.cum[pointIndex] - startArc
         if (offset < 0) offset += shape.total
         if (offset <= 1e-6 || offset >= length - 1e-6) return
-        fractions.push(offset / length)
+        fractions.push(warpSolve(knots, warp.p, offset / length))
       })
     }
-    addNodes(from, fromSource, current.fromArc, fromLength)
-    addNodes(to, toSource, current.toArc, toLength)
+    addNodes(from, fromSource, current.fromArc, fromLength, warp.a)
+    addNodes(to, toSource, current.toArc, toLength, warp.b)
     fractions.sort((a, b) => a - b)
 
     const cuts = []
@@ -1599,13 +1804,13 @@ export function resampleCurvesByAnchors(from, to, anchors, count) {
     for (let cut = 0; cut < cuts.length - 1; cut += 1) {
       fromCurves.push(pieceBetween(
         fromSource, from.cum,
-        current.fromArc + cuts[cut] * fromLength,
-        current.fromArc + cuts[cut + 1] * fromLength
+        current.fromArc + warpValue(warp.a, warp.p, cuts[cut]) * fromLength,
+        current.fromArc + warpValue(warp.a, warp.p, cuts[cut + 1]) * fromLength
       ))
       toCurves.push(pieceBetween(
         toSource, to.cum,
-        current.toArc + cuts[cut] * toLength,
-        current.toArc + cuts[cut + 1] * toLength
+        current.toArc + warpValue(warp.b, warp.p, cuts[cut]) * toLength,
+        current.toArc + warpValue(warp.b, warp.p, cuts[cut + 1]) * toLength
       ))
     }
   }

@@ -11,7 +11,8 @@ import {
   analyzeGlyph,
   buildSkeleton,
   detectCorners,
-  matchFeatures
+  matchFeatures,
+  spanWarp
 } from '../src/skeleton-corners.js'
 
 const sansI = [
@@ -271,5 +272,70 @@ test('skeleton-corners mapper falls back instead of throwing on degenerate input
       assert.ok(paths.length >= 1)
       assert.ok(paths.every((glyph) => !/NaN|Infinity/.test(glyph.fillPath)))
     }
+  }
+})
+
+test('a slab serif shrinks as a slab instead of flaring the stem into a wedge', () => {
+  const stem = [{ x: 460, y: 100 }, { x: 540, y: 100 }, { x: 540, y: 900 }, { x: 460, y: 900 }]
+  const slab = [
+    { x: 460, y: 100 }, { x: 540, y: 100 }, { x: 540, y: 780 }, { x: 620, y: 780 },
+    { x: 620, y: 900 }, { x: 380, y: 900 }, { x: 380, y: 780 }, { x: 460, y: 780 }
+  ]
+  const from = analyzeGlyph([{ points: slab, hole: false }])
+  const to = analyzeGlyph([{ points: stem, hole: false }])
+  const aligned = alignContours(from, 0, to, 0, { count: 96 })
+  assert.equal(aligned.anchors, 4)
+
+  // The top edge of each foot has no counterpart on the plain stem: it is
+  // collapsed onto one point of the stem side, at the height of the foot.
+  aligned.fromPoints.forEach((point, index) => {
+    if (Math.abs(point.y - 780) > 1e-6 || Math.abs(point.x - 500) < 40 - 1e-6) return
+    const target = aligned.points[index]
+    assert.ok(Math.abs(target.y - 780) < 25, `foot top at x=${point.x} lands at y=${target.y}`)
+  })
+
+  for (const amount of [0.25, 0.5, 0.75]) {
+    const frame = aligned.fromPoints.map((point, index) => ({
+      x: point.x + (aligned.points[index].x - point.x) * amount,
+      y: point.y + (aligned.points[index].y - point.y) * amount
+    }))
+    assert.equal(properSelfIntersections(frame), 0)
+    // Every edge of the in-between shape is still (nearly) upright or level.
+    frame.forEach((point, index) => {
+      const next = frame[(index + 1) % frame.length]
+      const dx = Math.abs(next.x - point.x)
+      const dy = Math.abs(next.y - point.y)
+      if (Math.hypot(dx, dy) < 4) return
+      assert.ok(Math.min(dx, dy) / Math.max(dx, dy) < 0.2, `slanted edge ${point.x},${point.y} -> ${next.x},${next.y} at ${amount}`)
+    })
+    const width = Math.max(...frame.map((point) => point.x)) - Math.min(...frame.map((point) => point.x))
+    assert.ok(Math.abs(width - (240 - 160 * amount)) < 2, `foot width ${width} at ${amount}`)
+  }
+})
+
+test('spanWarp leaves matching spans alone and collapses a one-sided detour', () => {
+  const stem = [{ x: 460, y: 100 }, { x: 540, y: 100 }, { x: 540, y: 900 }, { x: 460, y: 900 }]
+  const slab = [
+    { x: 460, y: 100 }, { x: 540, y: 100 }, { x: 540, y: 780 }, { x: 620, y: 780 },
+    { x: 620, y: 900 }, { x: 380, y: 900 }, { x: 380, y: 780 }, { x: 460, y: 780 }
+  ]
+  const plain = analyzeGlyph([{ points: stem, hole: false }]).contours[0]
+  const footed = analyzeGlyph([{ points: slab, hole: false }]).contours[0]
+
+  // Right side, top corner to bottom corner: 800 long on the stem,
+  // 680 + 80 + 120 on the slab serif.
+  const same = spanWarp(plain, 80, 800, plain, 80, 800)
+  assert.deepEqual(same.a, [0, 1])
+  assert.deepEqual(same.b, [0, 1])
+
+  const warp = spanWarp(footed, 80, 880, plain, 80, 800)
+  assert.ok(warp.a.length > 2, 'the foot top edge is a detour')
+  const flat = warp.a.findIndex((value, index) => index > 0 && warp.b[index] === warp.b[index - 1] && value > warp.a[index - 1])
+  assert.ok(flat > 0)
+  // The collapsed stretch is exactly the level edge between the two corners.
+  assert.ok(Math.abs(warp.a[flat - 1] - 680 / 880) < 1e-9)
+  assert.ok(Math.abs(warp.a[flat] - 760 / 880) < 1e-9)
+  for (let index = 1; index < warp.a.length; index += 1) {
+    assert.ok(warp.a[index] >= warp.a[index - 1] && warp.b[index] >= warp.b[index - 1], 'monotone')
   }
 })
