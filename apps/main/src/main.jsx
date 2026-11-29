@@ -52,7 +52,8 @@ const skeletonOverlayOptions = [
   { value: 'skeleton', label: 'Center line' },
   { value: 'anchors', label: 'Center line + anchors' },
   { value: 'structure', label: 'Structure match' },
-  { value: 'aligned', label: 'Aligned center lines' }
+  { value: 'aligned', label: 'Aligned center lines' },
+  { value: 'parts', label: 'Stroke parts' }
 ]
 const skeletonAlignOptions = [
   { value: 'xOffset', code: 'xo', label: 'X offset' },
@@ -647,7 +648,8 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
           color: structurePalette[(index + 3) % structurePalette.length]
         })),
         ops: glyph.structure?.ops ?? [],
-        retracting: glyph.structure?.retracting ?? []
+        retracting: glyph.structure?.retracting ?? [],
+        strokes: glyph.structure?.strokes ?? null
       }
     })
 
@@ -692,6 +694,59 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
     return feature.kind === 'corner'
       ? <circle key={key} {...common} cx={feature.point.x} cy={feature.point.y} r={unit * 3} />
       : <rect key={key} {...common} x={feature.point.x - unit * 2.6} y={feature.point.y - unit * 2.6} width={unit * 5.2} height={unit * 5.2} />
+  }
+
+  if (mode === 'parts') {
+    // Per-stroke pairing: outline parts (sides blue / orange by side, caps
+    // magenta, junctions dotted), matched stretches of centre line in the
+    // colour of their pair, retracting tails red, and the outline anchors the
+    // pairing adds (first font filled, second font hollow).
+    const pairColor = (a, b) => structurePalette[Math.abs(a * 7 + b * 13) % structurePalette.length]
+    return (
+      <g className="skeleton-overlay" fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
+        {layers.structure.map((glyph, glyphIndex) => {
+          const strokes = glyph.strokes
+          if (!strokes) return null
+          return (
+            <g key={`parts-${glyphIndex}`}>
+              {['from', 'to'].flatMap((side) => strokes.parts[side].map((part, index) => (
+                <path
+                  key={`${side}-part-${index}`}
+                  d={polylinePath(part.points)}
+                  stroke={part.kind === 'cap' ? skeletonOverlayColors.change : part.kind === 'junction' ? '#111111' : part.side > 0 ? '#7fb2ff' : '#ffb26b'}
+                  strokeWidth={unit * (part.kind === 'side' ? 2.2 : 3)}
+                  strokeDasharray={part.kind === 'junction' ? `${unit * 0.5} ${unit * 4}` : side === 'to' ? `${unit * 5} ${unit * 3}` : undefined}
+                  opacity={side === 'to' ? 0.7 : 1}
+                />
+              )))}
+              {['from', 'to'].flatMap((side) => strokes.runs[side].map((run, index) => (
+                <path
+                  key={`${side}-run-${index}`}
+                  d={polylinePath(run.points)}
+                  stroke={side === 'from' ? pairColor(run.branch, run.otherBranch) : pairColor(run.otherBranch, run.branch)}
+                  strokeWidth={lineWidth * 1.6}
+                  strokeDasharray={side === 'to' ? `${unit * 4} ${unit * 3}` : undefined}
+                />
+              )))}
+              {['from', 'to'].flatMap((side) => strokes.tails[side].map((tail, index) => (
+                <path key={`${side}-tail-${index}`} d={polylinePath(tail.points)} stroke="#e03131" strokeWidth={lineWidth * 2.4} opacity="0.6" />
+              )))}
+              {strokes.anchorPoints.flatMap((anchor, index) => ['from', 'to'].map((side) => anchor[side] && (
+                <circle
+                  key={`${side}-anchor-${index}`}
+                  cx={anchor[side].x}
+                  cy={anchor[side].y}
+                  r={unit * 2.2}
+                  fill={side === 'from' ? (anchor.kind === 'tail' ? '#e03131' : structurePalette[index % structurePalette.length]) : 'none'}
+                  stroke={anchor.kind === 'tail' ? '#e03131' : structurePalette[index % structurePalette.length]}
+                  strokeWidth={unit}
+                />
+              )))}
+            </g>
+          )
+        })}
+      </g>
+    )
   }
 
   if (mode === 'aligned') {

@@ -823,7 +823,7 @@ export function buildSkeleton(contours, overrides = {}) {
   return { branches, terminals, prunedTips: pruned.map(toWorld), frame, cell, size, bounds: { x1, y1, x2, y2 } }
 }
 
-function normalizeToFrame(point, frame) {
+export function normalizeToFrame(point, frame) {
   return { x: (point.x - frame.cx) / frame.sx + 0.5, y: (point.y - frame.cy) / frame.sy + 0.5 }
 }
 
@@ -935,7 +935,8 @@ function skeletonSamples(skeleton, limit = 160) {
 // Each enabled option lets the fit refine that one parameter against the
 // centre-line points themselves (trimmed, two-way closest-point fit), so a
 // stroke that only one glyph has no longer shifts or stretches the rest.
-// options: { xOffset, yOffset, xScale, yScale }
+// options: { xOffset, yOffset, xScale, yScale, samples } (samples: centre-line
+// points per glyph the fit looks at, 160 by default)
 // Least-squares placement from point pairs [{ source, target }] (source on the
 // second glyph, target on the first), starting from `start`. Only the enabled
 // parameters move; a scale without its offset turns about the centre of the
@@ -1079,8 +1080,8 @@ export function fitAlignment(fromGlyph, toGlyph, options = {}) {
     return { ...fit, fitted: true, method: options.method, pairs: pairs.length }
   }
 
-  const target = skeletonSamples(fromGlyph.skeleton)
-  const source = skeletonSamples(toGlyph.skeleton)
+  const target = skeletonSamples(fromGlyph.skeleton, options.samples ?? 160)
+  const source = skeletonSamples(toGlyph.skeleton, options.samples ?? 160)
   if (target.length < 4 || source.length < 4) return { ...base, fitted: false }
 
   const fit = { ...base }
@@ -2682,6 +2683,101 @@ export function rotationAnchors(from, to, count = 4) {
   }))
 }
 
+function spanOffset(from, to, total) {
+  let offset = to - from
+  if (offset < 0) offset += total
+  return offset
+}
+
+// The heaviest subset of anchors that runs round both contours in the same
+// cyclic order, with a minimum spacing between neighbours.
+export function consistentAnchors(anchors, fromTotal, toTotal) {
+  const sorted = [...anchors].sort((a, b) => a.fromArc - b.fromArc)
+  const count = sorted.length
+  if (count < 2) return sorted
+  const gapFrom = fromTotal * 0.004
+  const gapTo = toTotal * 0.004
+  let best = { weight: -1, picks: [] }
+  for (let first = 0; first < count; first += 1) {
+    const base = sorted[first]
+    const order = []
+    for (let step = 1; step < count; step += 1) {
+      const anchor = sorted[(first + step) % count]
+      const a = spanOffset(base.fromArc, anchor.fromArc, fromTotal)
+      const b = spanOffset(base.toArc, anchor.toArc, toTotal)
+      if (a < gapFrom || a > fromTotal - gapFrom || b < gapTo || b > toTotal - gapTo) continue
+      order.push({ anchor, a, b })
+    }
+    const weight = order.map((entry) => entry.anchor.weight ?? 1)
+    const previous = order.map(() => -1)
+    let top = -1
+    for (let i = 0; i < order.length; i += 1) {
+      for (let j = 0; j < i; j += 1) {
+        if (order[j].a + gapFrom <= order[i].a && order[j].b + gapTo <= order[i].b &&
+          weight[j] + (order[i].anchor.weight ?? 1) > weight[i]) {
+          weight[i] = weight[j] + (order[i].anchor.weight ?? 1)
+          previous[i] = j
+        }
+      }
+      if (top < 0 || weight[i] > weight[top]) top = i
+    }
+    const total = (base.weight ?? 1) + (top >= 0 ? weight[top] : 0)
+    if (total > best.weight) {
+      const picks = [base]
+      for (let i = top; i >= 0; i = previous[i]) picks.push(order[i].anchor)
+      best = { weight: total, picks }
+    }
+  }
+  return best.picks.sort((a, b) => a.fromArc - b.fromArc)
+}
+
+// Stroke anchors added to the corner anchors without ever displacing one:
+// each goes into the span between two corner anchors it lies in on both
+// outlines, and within a span only the heaviest run that keeps both orders
+// (and clear of the corners) is kept. With no corner anchors at all, the
+// stroke anchors alone are made consistent.
+export function insertStrokeAnchors(corners, strokes, fromTotal, toTotal) {
+  if (corners.length < 1) return consistentAnchors(strokes, fromTotal, toTotal)
+  const ordered = [...corners].sort((a, b) => a.fromArc - b.fromArc)
+  const gapFrom = fromTotal * 0.01
+  const gapTo = toTotal * 0.01
+  const spans = ordered.map(() => [])
+  for (const anchor of strokes) {
+    for (let index = 0; index < ordered.length; index += 1) {
+      const current = ordered[index]
+      const next = ordered[(index + 1) % ordered.length]
+      const fromLength = ordered.length === 1 ? fromTotal : spanOffset(current.fromArc, next.fromArc, fromTotal) || fromTotal
+      const toLength = ordered.length === 1 ? toTotal : spanOffset(current.toArc, next.toArc, toTotal) || toTotal
+      const a = spanOffset(current.fromArc, anchor.fromArc, fromTotal)
+      const b = spanOffset(current.toArc, anchor.toArc, toTotal)
+      if (a < gapFrom || a > fromLength - gapFrom) continue
+      if (b < gapTo || b > toLength - gapTo) continue
+      spans[index].push({ anchor, a, b })
+      break
+    }
+  }
+  const result = [...ordered]
+  for (const list of spans) {
+    if (!list.length) continue
+    list.sort((x, y) => x.a - y.a)
+    const weight = list.map((entry) => entry.anchor.weight ?? 1)
+    const previous = list.map(() => -1)
+    let top = 0
+    for (let i = 0; i < list.length; i += 1) {
+      for (let j = 0; j < i; j += 1) {
+        if (list[j].a + gapFrom * 0.4 <= list[i].a && list[j].b + gapTo * 0.4 <= list[i].b &&
+          weight[j] + (list[i].anchor.weight ?? 1) > weight[i]) {
+          weight[i] = weight[j] + (list[i].anchor.weight ?? 1)
+          previous[i] = j
+        }
+      }
+      if (weight[i] > weight[top]) top = i
+    }
+    for (let i = top; i >= 0; i = previous[i]) result.push(list[i].anchor)
+  }
+  return result.sort((a, b) => a.fromArc - b.fromArc)
+}
+
 // Full pipeline for one pair of contours taken from two analysed glyphs.
 // Returns null when no usable anchors exist (caller should fall back).
 export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 96, drop = 0, curves = false, rotation = false, ...overrides } = {}) {
@@ -2706,12 +2802,25 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     if (pairs.length < 2 && !pairs.some((pair) => from.features[pair.from].kind === 'corner')) return null
   }
 
-  const anchors = rotation
+  let anchors = rotation
     ? rotationAnchors(from, to)
     : pairs.map((pair) => ({
         fromArc: from.features[pair.from].arc,
         toArc: to.features[pair.to].arc
       }))
+  // Anchors from the per-stroke pairing (stroke-match.js), merged with the
+  // corner anchors into one set that runs round both outlines in order.
+  let strokeCount = 0
+  if (!rotation && overrides.strokes !== false && fromGlyph.strokeAnchors?.length) {
+    const own = fromGlyph.strokeAnchors.filter((anchor) => anchor.fromContour === fromIndex && anchor.toContour === toIndex)
+    if (own.length) {
+      const merged = insertStrokeAnchors(anchors, own, from.total, to.total)
+      if (merged.length >= 2) {
+        strokeCount = merged.filter((anchor) => anchor.kind).length
+        anchors = merged
+      }
+    }
+  }
   const resampled = resampleByAnchors(from, to, anchors, count)
   if (resampled.fromPoints.length < 3) return null
 
@@ -2729,7 +2838,8 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     curves: curves ? resampleCurvesByAnchors(from, to, anchors, count) : null,
     fromShape: from,
     toShape: to,
-    anchors: rotation ? anchors.length : pairs.length,
+    anchors: rotation || strokeCount ? anchors.length : pairs.length,
+    strokeAnchors: strokeCount,
     rotation,
     pairs: pairs.map((pair) => ({
       from: from.features[pair.from],
