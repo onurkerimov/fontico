@@ -3,6 +3,7 @@ import opentype from 'opentype.js'
 import paper from 'paper'
 import {
   alignContours,
+  alignGlyphs,
   analyzeGlyph,
   curvesToPath,
   interpolateCurves,
@@ -2046,11 +2047,12 @@ function partFromPoints(points) {
 // partner shrinks to. Returns the contexts and part matches to interpolate, or
 // null when the glyphs cannot be analysed (the caller then pairs parts by
 // their bounding boxes as before).
-function planGlyphStructure(from, to) {
+function planGlyphStructure(from, to, align = null) {
   try {
     let fromContext = skeletonContextForGlyph(from)
     let toContext = skeletonContextForGlyph(to)
     if (!fromContext || !toContext) return null
+    alignGlyphs(fromContext.analysis, toContext.analysis, align ?? {})
 
     const plan = planStructure(fromContext.analysis, toContext.analysis)
     const original = { from: fromContext.records, to: toContext.records }
@@ -2099,6 +2101,7 @@ function planGlyphStructure(from, to) {
         if (!rebuilt) return null
         if (side === 'from') fromContext = rebuilt
         else toContext = rebuilt
+        alignGlyphs(fromContext.analysis, toContext.analysis, align ?? {})
       }
     }
 
@@ -2320,8 +2323,8 @@ function buildPointInterpolator(from, to, requestedMapping, context = null) {
   }
 }
 
-function buildCompoundGlyphInterpolator(from, to, pointMapping) {
-  const structured = isSkeletonMapping(pointMapping) ? planGlyphStructure(from, to) : null
+function buildCompoundGlyphInterpolator(from, to, pointMapping, options = {}) {
+  const structured = isSkeletonMapping(pointMapping) ? planGlyphStructure(from, to, options.align) : null
   const outerMatches = structured?.outerMatches ?? matchShapeParts(from.outers, to.outers)
   const holeMatches = structured?.holeMatches ?? matchShapeParts(from.holes, to.holes)
   const context = structured?.context ?? (isSkeletonMapping(pointMapping)
@@ -2342,6 +2345,7 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping) {
           from: context.from?.analysis ?? null,
           to: context.to?.analysis ?? null,
           structure: structured?.structure ?? null,
+          alignment: context.to?.analysis?.alignment ?? null,
           parts: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.debug ?? null)
         }
       : null,
@@ -2368,7 +2372,10 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping) {
   }
 }
 
-export function buildTextInterpolator(from, to, morphMode = 'union', pointMapping = 'flubber') {
+// options.align = { xOffset, yOffset, xScale, yScale } (skeleton mappers only):
+// fit that part of the placement of each glyph of `to` over its partner in
+// `from` on their centre lines before anything is matched.
+export function buildTextInterpolator(from, to, morphMode = 'union', pointMapping = 'flubber', options = {}) {
   const count = Math.max(from.glyphs.length, to.glyphs.length)
   const interpolators = Array.from({ length: count }, (_, index) => {
     const sourceGlyph = from.glyphs[index]
@@ -2381,7 +2388,8 @@ export function buildTextInterpolator(from, to, morphMode = 'union', pointMappin
     return buildCompoundGlyphInterpolator(
       normalizeGlyph(fromGlyph.d, morphMode),
       normalizeGlyph(toGlyph.d, morphMode),
-      pointMapping
+      pointMapping,
+      options
     )
   })
   const average = (values) => {

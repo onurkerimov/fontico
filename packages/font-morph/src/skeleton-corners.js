@@ -913,6 +913,196 @@ export function analyzeGlyph(contours, overrides = {}) {
 }
 
 // ---------------------------------------------------------------------------
+// Aligning two glyphs before matching
+// ---------------------------------------------------------------------------
+
+function skeletonSamples(skeleton, limit = 160) {
+  const points = skeleton.branches.flatMap((branch) => branch.points)
+  const step = Math.max(1, Math.ceil(points.length / limit))
+  return points.filter((_, index) => index % step === 0)
+}
+
+// Fits the per-axis scale and offset that lay the centre line of `toGlyph`
+// over the centre line of `fromGlyph`: x' = kx * x + ox, y' = ky * y + oy.
+// The starting point is the mapping between the two glyphs' own frames (the
+// boxes around their centre lines), which is what matching uses by default.
+// Each enabled option lets the fit refine that one parameter against the
+// centre-line points themselves (trimmed, two-way closest-point fit), so a
+// stroke that only one glyph has no longer shifts or stretches the rest.
+// options: { xOffset, yOffset, xScale, yScale }
+export function fitAlignment(fromGlyph, toGlyph, options = {}) {
+  const a = fromGlyph.frame
+  const b = toGlyph.frame
+  const base = {
+    kx: a.sx / b.sx,
+    ky: a.sy / b.sy,
+    ox: a.cx - (a.sx / b.sx) * b.cx,
+    oy: a.cy - (a.sy / b.sy) * b.cy
+  }
+  const enabled = Boolean(options.xOffset || options.yOffset || options.xScale || options.yScale)
+  if (!enabled || !fromGlyph.skeleton || !toGlyph.skeleton) return { ...base, fitted: false }
+
+  const target = skeletonSamples(fromGlyph.skeleton)
+  const source = skeletonSamples(toGlyph.skeleton)
+  if (target.length < 4 || source.length < 4) return { ...base, fitted: false }
+
+  const fit = { ...base }
+  const nearest = (point, cloud) => {
+    let best = cloud[0]
+    let bestDistance = Infinity
+    for (const candidate of cloud) {
+      const distance = (candidate.x - point.x) ** 2 + (candidate.y - point.y) ** 2
+      if (distance < bestDistance) {
+        bestDistance = distance
+        best = candidate
+      }
+    }
+    return { point: best, distance: bestDistance }
+  }
+  const solveAxis = (pairs, axis, offsetOn, scaleOn, scale, offset, sourceCenter, baseScale) => {
+    if (!offsetOn && !scaleOn) return { scale, offset }
+    const count = pairs.length
+    const xs = pairs.map((pair) => pair.source[axis])
+    const ys = pairs.map((pair) => pair.target[axis])
+    const meanX = xs.reduce((sum, value) => sum + value, 0) / count
+    const meanY = ys.reduce((sum, value) => sum + value, 0) / count
+    let nextScale = scale
+    if (scaleOn) {
+      // With the offset free the scale turns about the mean of the pairs,
+      // otherwise about the centre of the glyph's own frame.
+      const pivotX = offsetOn ? meanX : sourceCenter
+      const pivotY = offsetOn ? meanY : scale * sourceCenter + offset
+      let numerator = 0
+      let denominator = 0
+      for (let index = 0; index < count; index += 1) {
+        numerator += (xs[index] - pivotX) * (ys[index] - pivotY)
+        denominator += (xs[index] - pivotX) ** 2
+      }
+      // A single upright or level stroke says nothing about scale along it.
+      const spread = Math.sqrt(denominator / count)
+      if (spread > 1e-6 && denominator > 0 && spread * baseScale > 0.04 * (fromGlyph.size || 1)) {
+        nextScale = Math.max(baseScale * 0.4, Math.min(baseScale * 2.5, numerator / denominator))
+      }
+      if (!offsetOn) return { scale: nextScale, offset: pivotY - nextScale * pivotX }
+    }
+    return { scale: nextScale, offset: meanY - nextScale * meanX }
+  }
+
+  // How badly the two centre lines overlap under a candidate placement: the
+  // closest-point distance both ways, ignoring the worst quarter of each (the
+  // strokes only one glyph has).
+  const overlap = (candidate) => {
+    const moved = source.map((point) => ({ x: candidate.kx * point.x + candidate.ox, y: candidate.ky * point.y + candidate.oy }))
+    const trimmed = (points, cloud) => {
+      const distances = points.map((point) => Math.sqrt(nearest(point, cloud).distance)).sort((x, y) => x - y)
+      const kept = Math.max(1, Math.floor(distances.length * 0.75))
+      let sum = 0
+      for (let index = 0; index < kept; index += 1) sum += distances[index]
+      return sum / kept
+    }
+    // Leaving the default placement has to pay for itself.
+    const stretch = Math.abs(Math.log(candidate.kx / base.kx)) + Math.abs(Math.log(candidate.ky / base.ky))
+    return (trimmed(moved, target) + trimmed(target, moved)) * (1 + 0.25 * stretch)
+  }
+  const extent = (points, axis) => {
+    const values = points.map((point) => point[axis])
+    return { min: Math.min(...values), max: Math.max(...values) }
+  }
+
+  // Coarse search first (a closest-point fit alone gets stuck when a glyph has
+  // an extra stroke): per axis, try a range of scales and, for each, the
+  // offsets that line up the near edge, the middle or the far edge.
+  const searchAxis = (axis, offsetOn, scaleOn) => {
+    if (!offsetOn && !scaleOn) return
+    const scaleKey = axis === 'x' ? 'kx' : 'ky'
+    const offsetKey = axis === 'x' ? 'ox' : 'oy'
+    const center = axis === 'x' ? b.cx : b.cy
+    const from = extent(target, axis)
+    const to = extent(source, axis)
+    const scales = scaleOn
+      ? Array.from({ length: 15 }, (_, index) => base[scaleKey] * 0.45 ** (1 - index / 7))
+      : [base[scaleKey]]
+    let best = { cost: overlap(fit), scale: fit[scaleKey], offset: fit[offsetKey] }
+    for (const scale of scales) {
+      const pinned = base[scaleKey] * center + base[offsetKey] - scale * center
+      const offsets = offsetOn
+        ? [pinned, from.min - scale * to.min, (from.min + from.max) / 2 - (scale * (to.min + to.max)) / 2, from.max - scale * to.max]
+        : [pinned]
+      for (const offset of offsets) {
+        const cost = overlap({ ...fit, [scaleKey]: scale, [offsetKey]: offset })
+        if (cost < best.cost - 1e-9) best = { cost, scale, offset }
+      }
+    }
+    fit[scaleKey] = best.scale
+    fit[offsetKey] = best.offset
+  }
+  for (let pass = 0; pass < 2; pass += 1) {
+    searchAxis('x', options.xOffset, options.xScale)
+    searchAxis('y', options.yOffset, options.yScale)
+  }
+  const coarse = { ...fit }
+  const coarseCost = overlap(coarse)
+
+  for (let iteration = 0; iteration < 12; iteration += 1) {
+    const moved = source.map((point) => ({ x: fit.kx * point.x + fit.ox, y: fit.ky * point.y + fit.oy }))
+    let pairs = [
+      ...moved.map((point, index) => {
+        const hit = nearest(point, target)
+        return { source: source[index], target: hit.point, distance: hit.distance }
+      }),
+      ...target.map((point) => {
+        const hit = nearest(point, moved)
+        return { source: source[moved.indexOf(hit.point)], target: point, distance: hit.distance }
+      })
+    ]
+    pairs.sort((x, y) => x.distance - y.distance)
+    pairs = pairs.slice(0, Math.max(4, Math.floor(pairs.length * 0.8)))
+
+    const x = solveAxis(pairs, 'x', options.xOffset, options.xScale, fit.kx, fit.ox, b.cx, base.kx)
+    const y = solveAxis(pairs, 'y', options.yOffset, options.yScale, fit.ky, fit.oy, b.cy, base.ky)
+    const change = Math.abs(x.scale - fit.kx) + Math.abs(y.scale - fit.ky) +
+      (Math.abs(x.offset - fit.ox) + Math.abs(y.offset - fit.oy)) / (fromGlyph.size || 1)
+    fit.kx = x.scale
+    fit.ox = x.offset
+    fit.ky = y.scale
+    fit.oy = y.offset
+    if (change < 1e-5) break
+  }
+
+  if (![fit.kx, fit.ky, fit.ox, fit.oy].every(Number.isFinite) || !(fit.kx > 0) || !(fit.ky > 0)) {
+    return { ...base, fitted: false }
+  }
+  // The refinement must not undo the search.
+  if (!(overlap(fit) <= coarseCost)) return { ...coarse, fitted: true }
+  return { ...fit, fitted: true }
+}
+
+// Makes every later matching step (counters, strokes, corners) compare the
+// two glyphs with `toGlyph` laid over `fromGlyph` by fitAlignment. Only the
+// frame the second glyph is described in changes; its outlines stay as drawn.
+export function alignGlyphs(fromGlyph, toGlyph, options = {}) {
+  const alignment = fitAlignment(fromGlyph, toGlyph, options)
+  toGlyph.alignment = alignment
+  if (!alignment.fitted) return alignment
+
+  const frame = {
+    cx: (fromGlyph.frame.cx - alignment.ox) / alignment.kx,
+    cy: (fromGlyph.frame.cy - alignment.oy) / alignment.ky,
+    sx: fromGlyph.frame.sx / alignment.kx,
+    sy: fromGlyph.frame.sy / alignment.ky
+  }
+  toGlyph.frame = frame
+  if (toGlyph.skeleton) toGlyph.skeleton.frame = frame
+  for (const contour of toGlyph.contours) {
+    for (const feature of contour.features) {
+      feature.skeleton.footNorm = normalizeToFrame(feature.skeleton.foot, frame)
+      feature.skeleton.pointNorm = normalizeToFrame(feature.point, frame)
+    }
+  }
+  return alignment
+}
+
+// ---------------------------------------------------------------------------
 // Matching
 // ---------------------------------------------------------------------------
 

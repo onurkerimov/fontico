@@ -48,8 +48,16 @@ const skeletonOverlayOptions = [
   { value: 'off', label: 'Off' },
   { value: 'skeleton', label: 'Center line' },
   { value: 'anchors', label: 'Center line + anchors' },
-  { value: 'structure', label: 'Structure match' }
+  { value: 'structure', label: 'Structure match' },
+  { value: 'aligned', label: 'Aligned center lines' }
 ]
+const skeletonAlignOptions = [
+  { value: 'xOffset', code: 'xo', label: 'X offset' },
+  { value: 'yOffset', code: 'yo', label: 'Y offset' },
+  { value: 'xScale', code: 'xs', label: 'X scale' },
+  { value: 'yScale', code: 'ys', label: 'Y scale' }
+]
+const noSkeletonAlign = { xOffset: false, yOffset: false, xScale: false, yScale: false }
 const skeletonOverlayColors = { from: '#2f7bff', to: '#ff4d6d', pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
 const structurePalette = ['#2f7bff', '#ff8a00', '#12a150', '#ff4d6d', '#8b5cf6', '#00a7b5', '#c9a100', '#d6336c']
 const specimenBox = 880
@@ -61,6 +69,7 @@ const defaultState = {
   composition: 50,
   pointMapping: 'flubber',
   skeletonOverlay: 'off',
+  skeletonAlign: noSkeletonAlign,
   morphMode: 'union',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
@@ -263,7 +272,16 @@ function randomizeAll(constraints) {
   }
 }
 
-function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay }) {
+function encodeSkeletonAlign(align) {
+  return skeletonAlignOptions.filter((option) => align?.[option.value]).map((option) => option.code).join('-')
+}
+
+function decodeSkeletonAlign(value) {
+  const codes = (value ?? '').split('-')
+  return Object.fromEntries(skeletonAlignOptions.map((option) => [option.value, codes.includes(option.code)]))
+}
+
+function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -275,6 +293,9 @@ function encodeState({ palette, fontA, fontB, customText, composition, constrain
   params.set('mode', morphMode)
   if (pointMapping.startsWith('skeleton-') && skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
+  }
+  if (pointMapping.startsWith('skeleton-') && encodeSkeletonAlign(skeletonAlign)) {
+    params.set('align', encodeSkeletonAlign(skeletonAlign))
   }
   params.set('ac', constraints.A.category)
   params.set('at', constraints.A.trait)
@@ -346,6 +367,7 @@ function decodeInitialState() {
     composition,
     pointMapping: decodeOption(params.get('mapper'), pointMappingOptions, defaultState.pointMapping),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
+    skeletonAlign: decodeSkeletonAlign(params.get('align')),
     morphMode: decodeOption(params.get('mode'), morphModeOptions, defaultState.morphMode),
     constraints: {
       A: {
@@ -601,8 +623,22 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
       }
     })
 
+    // Aligned view: the second font's centre line laid over the first font's
+    // by the fitted (or default frame-to-frame) scale and offset.
+    const alignedLine = glyphs.map((glyph) => {
+      const fit = glyph.alignment
+      if (!fit) return ''
+      return (glyph.to?.skeleton?.branches ?? [])
+        .map((branch) => polylinePath(branch.points.map((point) => ({
+          x: fit.kx * point.x + fit.ox,
+          y: fit.ky * point.y + fit.oy
+        })), branch.closed))
+        .join('')
+    }).join('')
+
     return {
       structure,
+      alignedLine,
       fromLine: centerLine('from'),
       toLine: centerLine('to'),
       fromFeatures: features('from'),
@@ -628,6 +664,16 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
     return feature.kind === 'corner'
       ? <circle key={key} {...common} cx={feature.point.x} cy={feature.point.y} r={unit * 3} />
       : <rect key={key} {...common} x={feature.point.x - unit * 2.6} y={feature.point.y - unit * 2.6} width={unit * 5.2} height={unit * 5.2} />
+  }
+
+  if (mode === 'aligned') {
+    return (
+      <g className="skeleton-overlay" fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
+        <path d={layers.toLine} stroke={skeletonOverlayColors.to} strokeWidth={unit} strokeDasharray={`${unit * 2} ${unit * 3}`} opacity="0.6" />
+        <path d={layers.fromLine} stroke={skeletonOverlayColors.from} strokeWidth={unit * 2.2} />
+        <path d={layers.alignedLine} stroke={skeletonOverlayColors.to} strokeWidth={unit * 2.2} />
+      </g>
+    )
   }
 
   if (mode === 'structure') {
@@ -779,6 +825,7 @@ function App() {
   const [pointMapping, setPointMapping] = useState(initial.pointMapping)
   const [morphMode, setMorphMode] = useState(initial.morphMode)
   const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
+  const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [constraints, setConstraints] = useState(initial.constraints)
   const [loadedA, setLoadedA] = useState(null)
   const [loadedB, setLoadedB] = useState(null)
@@ -841,7 +888,8 @@ function App() {
     constraints,
     pointMapping,
     morphMode,
-    skeletonOverlay
+    skeletonOverlay,
+    skeletonAlign
   })}`
   const css = `--composition-bg: ${toHex(previewPalette.background)};
 --composition-text: ${toHex(previewPalette.foreground)};
@@ -911,10 +959,11 @@ function App() {
       constraints,
       pointMapping,
       morphMode,
-      skeletonOverlay
+      skeletonOverlay,
+      skeletonAlign
     })}`
     window.history.replaceState(null, '', nextUrl)
-  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay])
+  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign])
 
   useEffect(() => {
     let cancelled = false
@@ -951,7 +1000,9 @@ function App() {
           return
         }
 
-        const interpolator = buildTextInterpolator(pathA, pathB, morphMode, pointMapping)
+        const interpolator = buildTextInterpolator(pathA, pathB, morphMode, pointMapping, {
+          align: pointMapping.startsWith('skeleton-') ? skeletonAlign : noSkeletonAlign
+        })
 
         if (!cancelled) {
           setInterpolatorState({
@@ -977,7 +1028,7 @@ function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, morphMode, pointMapping, specimenScales])
+  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, morphMode, pointMapping, skeletonAlign, specimenScales])
 
   const renderedMorph = useMemo(() => {
     if (!interpolatorState.interpolator) return { frame: null, error: '' }
@@ -1302,6 +1353,24 @@ function App() {
                 ))}
               </select>
             </label>
+          ) : null}
+          {pointMapping.startsWith('skeleton-') ? (
+            <div className="mapper-field">
+              <span>Skeleton Alignment</span>
+              <div className="mapper-grid" role="group" aria-label="Skeleton alignment">
+                {skeletonAlignOptions.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    className={skeletonAlign[option.value] ? 'active' : ''}
+                    aria-pressed={skeletonAlign[option.value]}
+                    onClick={() => setSkeletonAlign((current) => ({ ...current, [option.value]: !current[option.value] }))}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+            </div>
           ) : null}
           <p className="status-line">{statusMessage}</p>
         </section>
