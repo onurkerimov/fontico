@@ -44,6 +44,12 @@ const morphModeOptions = [
   { value: 'union', label: 'Union contours' },
   { value: 'raw', label: 'Raw contours' }
 ]
+const skeletonOverlayOptions = [
+  { value: 'off', label: 'Off' },
+  { value: 'skeleton', label: 'Center line' },
+  { value: 'anchors', label: 'Center line + anchors' }
+]
+const skeletonOverlayColors = { from: '#2f7bff', to: '#ff4d6d', pair: '#12a150' }
 const specimenBox = 880
 const defaultState = {
   palette: createPalette({ minContrast: 6, preferDarkBackground: false }),
@@ -52,6 +58,7 @@ const defaultState = {
   customText: '',
   composition: 50,
   pointMapping: 'flubber',
+  skeletonOverlay: 'off',
   morphMode: 'union',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
@@ -254,7 +261,7 @@ function randomizeAll(constraints) {
   }
 }
 
-function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode }) {
+function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -264,6 +271,9 @@ function encodeState({ palette, fontA, fontB, customText, composition, constrain
   params.set('mix', String(composition))
   params.set('mapper', pointMapping)
   params.set('mode', morphMode)
+  if (pointMapping === 'skeleton-corners' && skeletonOverlay && skeletonOverlay !== 'off') {
+    params.set('overlay', skeletonOverlay)
+  }
   params.set('ac', constraints.A.category)
   params.set('at', constraints.A.trait)
   params.set('bc', constraints.B.category)
@@ -333,6 +343,7 @@ function decodeInitialState() {
     customText: decodeCustomText(params.get('text')),
     composition,
     pointMapping: decodeOption(params.get('mapper'), pointMappingOptions, defaultState.pointMapping),
+    skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
     morphMode: decodeOption(params.get('mode'), morphModeOptions, defaultState.morphMode),
     constraints: {
       A: {
@@ -546,6 +557,91 @@ function GlyphPaths({ glyphs, maskPrefix }) {
   )
 }
 
+function polylinePath(points, closed = false) {
+  if (!points?.length) return ''
+  const body = points.map((point, index) => `${index ? 'L' : 'M'}${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join('')
+  return closed ? `${body}Z` : body
+}
+
+// Debug overlay for the skeleton-corners mapper: the detected centre line of
+// both fonts and, optionally, the detected corners and matched anchor pairs.
+function SkeletonOverlay({ debug, mode, amount, unit }) {
+  const layers = useMemo(() => {
+    const glyphs = (debug ?? []).filter(Boolean)
+    const centerLine = (side) => glyphs
+      .flatMap((glyph) => glyph[side]?.skeleton?.branches ?? [])
+      .map((branch) => polylinePath(branch.points, branch.closed))
+      .join('')
+    const features = (side) => glyphs.flatMap((glyph) => (
+      (glyph[side]?.contours ?? []).flatMap((contour) => contour.features)
+    ))
+    const parts = glyphs.flatMap((glyph) => glyph.parts.filter(Boolean))
+
+    return {
+      fromLine: centerLine('from'),
+      toLine: centerLine('to'),
+      fromFeatures: features('from'),
+      toFeatures: features('to'),
+      pairs: parts.flatMap((part) => part.pairs),
+      unmatched: new Set(parts.flatMap((part) => [...part.unmatchedFrom, ...part.unmatchedTo]))
+    }
+  }, [debug])
+
+  if (!debug || mode === 'off') return null
+
+  const t = Math.max(0, Math.min(1, amount / 100))
+  const lineWidth = unit * 1.6
+  const marker = (feature, color, key) => {
+    const faded = layers.unmatched.has(feature)
+    const common = {
+      stroke: color,
+      strokeWidth: unit,
+      fill: feature.convex && !faded ? color : 'none',
+      opacity: faded ? 0.55 : 1
+    }
+
+    return feature.kind === 'corner'
+      ? <circle key={key} {...common} cx={feature.point.x} cy={feature.point.y} r={unit * 3} />
+      : <rect key={key} {...common} x={feature.point.x - unit * 2.6} y={feature.point.y - unit * 2.6} width={unit * 5.2} height={unit * 5.2} />
+  }
+
+  return (
+    <g className="skeleton-overlay" fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
+      <path d={layers.fromLine} stroke={skeletonOverlayColors.from} strokeWidth={lineWidth} opacity={0.35 + 0.65 * (1 - t)} />
+      <path d={layers.toLine} stroke={skeletonOverlayColors.to} strokeWidth={lineWidth} opacity={0.35 + 0.65 * t} />
+      {mode === 'anchors' ? (
+        <>
+          {layers.pairs.map((pair, index) => (
+            <line
+              key={`pair-${index}`}
+              x1={pair.from.point.x}
+              y1={pair.from.point.y}
+              x2={pair.to.point.x}
+              y2={pair.to.point.y}
+              stroke={skeletonOverlayColors.pair}
+              strokeWidth={unit * 1.2}
+              strokeDasharray={pair.from.kind === 'corner' ? undefined : `${unit * 3} ${unit * 3}`}
+            />
+          ))}
+          {layers.fromFeatures.map((feature, index) => marker(feature, skeletonOverlayColors.from, `from-${index}`))}
+          {layers.toFeatures.map((feature, index) => marker(feature, skeletonOverlayColors.to, `to-${index}`))}
+          {layers.pairs.map((pair, index) => (
+            <circle
+              key={`anchor-${index}`}
+              cx={pair.from.point.x + (pair.to.point.x - pair.from.point.x) * t}
+              cy={pair.from.point.y + (pair.to.point.y - pair.from.point.y) * t}
+              r={unit * 2.2}
+              fill="#ffffff"
+              stroke={skeletonOverlayColors.pair}
+              strokeWidth={unit * 1.2}
+            />
+          ))}
+        </>
+      ) : null}
+    </g>
+  )
+}
+
 function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, loading }) {
   const selectedFont = fontMap.get(value)
   const constrainedOptions = constrainedFonts(constraint)
@@ -615,6 +711,7 @@ function App() {
   const [isScrubbing, setIsScrubbing] = useState(false)
   const [pointMapping, setPointMapping] = useState(initial.pointMapping)
   const [morphMode, setMorphMode] = useState(initial.morphMode)
+  const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
   const [constraints, setConstraints] = useState(initial.constraints)
   const [loadedA, setLoadedA] = useState(null)
   const [loadedB, setLoadedB] = useState(null)
@@ -676,7 +773,8 @@ function App() {
     composition,
     constraints,
     pointMapping,
-    morphMode
+    morphMode,
+    skeletonOverlay
   })}`
   const css = `--composition-bg: ${toHex(previewPalette.background)};
 --composition-text: ${toHex(previewPalette.foreground)};
@@ -745,10 +843,11 @@ function App() {
       composition,
       constraints,
       pointMapping,
-      morphMode
+      morphMode,
+      skeletonOverlay
     })}`
     window.history.replaceState(null, '', nextUrl)
-  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode])
+  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay])
 
   useEffect(() => {
     let cancelled = false
@@ -847,6 +946,12 @@ function App() {
       : mergeBounds(morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)]))
   ), [endpointCenterPath, morphPaths])
   const morphViewBox = useMemo(() => viewBoxForBounds(centerPathBounds), [centerPathBounds])
+  const skeletonDebug = pointMapping === 'skeleton-corners' && skeletonOverlay !== 'off'
+    ? interpolatorState.interpolator?.debug ?? null
+    : null
+  const overlayUnit = centerPathBounds
+    ? Math.max(centerPathBounds.y2 - centerPathBounds.y1, 1) / 260
+    : 1
   const hasMorph = Boolean(endpointCenterPath?.d) || safeMorphFrameHasPaths(morph)
   const originalPathA = useMemo(() => {
     if (loadedA?.id !== fontA) return null
@@ -1000,6 +1105,7 @@ function App() {
             ) : (
               <GlyphPaths glyphs={morphPaths} maskPrefix="fontico-morph" />
             )}
+            <SkeletonOverlay debug={skeletonDebug} mode={skeletonOverlay} amount={morphAmount} unit={overlayUnit} />
           </svg>
           <svg className="original-preview original-preview-bottom" viewBox={originalViewBoxB} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontB.family} original`}>
             <GlyphPaths glyphs={originalPathB?.glyphs} maskPrefix="fontico-original-b" />
@@ -1120,6 +1226,16 @@ function App() {
               ))}
             </select>
           </label>
+          {pointMapping === 'skeleton-corners' ? (
+            <label>
+              <span>Skeleton Overlay</span>
+              <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>
+                {skeletonOverlayOptions.map((option) => (
+                  <option key={option.value} value={option.value}>{option.label}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
           <p className="status-line">{statusMessage}</p>
         </section>
 
