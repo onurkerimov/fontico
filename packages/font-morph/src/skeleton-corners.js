@@ -58,7 +58,10 @@ function dedupePoints(points) {
     const previous = result[result.length - 1]
     if (previous && Math.abs(previous.x - point.x) < 1e-7 && Math.abs(previous.y - point.y) < 1e-7) continue
     if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) continue
-    result.push({ x: point.x, y: point.y })
+    // seg / t tie a flattened vertex back to its source curve segment.
+    result.push(point.seg === undefined
+      ? { x: point.x, y: point.y }
+      : { x: point.x, y: point.y, seg: point.seg, t: point.t })
   }
   while (
     result.length > 1 &&
@@ -789,7 +792,11 @@ export function describePoint(point, skeleton, fallbackFrame) {
 // Analyses a whole glyph: centre line plus skeleton-relative features for
 // every contour. contours: [{ points, hole }].
 export function analyzeGlyph(contours, overrides = {}) {
-  const cleaned = contours.map((contour) => ({ points: dedupePoints(contour.points), hole: Boolean(contour.hole) }))
+  const cleaned = contours.map((contour) => ({
+    points: dedupePoints(contour.points),
+    hole: Boolean(contour.hole),
+    curves: contour.curves ?? null
+  }))
   const bounds = boundsOf(cleaned.map((contour) => contour.points))
   const size = Math.max(bounds.x2 - bounds.x1, bounds.y2 - bounds.y1)
   let skeleton = null
@@ -816,6 +823,7 @@ export function analyzeGlyph(contours, overrides = {}) {
       }))
       return {
         hole: contour.hole,
+        curves: contour.curves,
         points: detected.points,
         cum: detected.cum,
         total: detected.cum[detected.points.length] || 0,
@@ -1007,9 +1015,240 @@ export function resampleByAnchors(from, to, anchors, count) {
   return { fromPoints, toPoints, anchorIndices }
 }
 
+// ---------------------------------------------------------------------------
+// Curve output
+// ---------------------------------------------------------------------------
+
+// Source curve segments of a contour as cubics [x0,y0,x1,y1,x2,y2,x3,y3].
+// Contours analysed from plain polygons get one straight cubic per edge.
+function curveSource(shape) {
+  if (shape.curves && shape.points.every((point) => point.seg !== undefined)) {
+    return { curves: shape.curves, points: shape.points }
+  }
+  const count = shape.points.length
+  return {
+    curves: shape.points.map((point, index) => {
+      const next = shape.points[(index + 1) % count]
+      return [
+        point.x, point.y,
+        point.x + (next.x - point.x) / 3, point.y + (next.y - point.y) / 3,
+        point.x + ((next.x - point.x) * 2) / 3, point.y + ((next.y - point.y) * 2) / 3,
+        next.x, next.y
+      ]
+    }),
+    points: shape.points.map((point, index) => ({ x: point.x, y: point.y, seg: index, t: 0 }))
+  }
+}
+
+// Maps an arc position on the flattened polyline to (segment, curve time).
+function locateOnCurves(points, cum, arc) {
+  const count = points.length
+  const total = cum[count]
+  const s = ((arc % total) + total) % total
+  let lo = 0
+  let hi = count
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1
+    if (cum[mid] <= s) lo = mid
+    else hi = mid
+  }
+  const a = points[lo]
+  const b = points[(lo + 1) % count]
+  const span = cum[lo + 1] - cum[lo]
+  const fraction = span > 0 ? (s - cum[lo]) / span : 0
+  const nextTime = b.seg === a.seg && b.t > a.t ? b.t : 1
+  return { seg: a.seg, t: a.t + (nextTime - a.t) * fraction }
+}
+
+function blossom(curve, offset, a, b, c) {
+  const p0 = curve[offset]
+  const p1 = curve[offset + 2]
+  const p2 = curve[offset + 4]
+  const p3 = curve[offset + 6]
+  const q0 = p0 + (p1 - p0) * a
+  const q1 = p1 + (p2 - p1) * a
+  const q2 = p2 + (p3 - p2) * a
+  const r0 = q0 + (q1 - q0) * b
+  const r1 = q1 + (q2 - q1) * b
+  return r0 + (r1 - r0) * c
+}
+
+function subCurve(curve, t0, t1) {
+  return [
+    blossom(curve, 0, t0, t0, t0), blossom(curve, 1, t0, t0, t0),
+    blossom(curve, 0, t0, t0, t1), blossom(curve, 1, t0, t0, t1),
+    blossom(curve, 0, t0, t1, t1), blossom(curve, 1, t0, t1, t1),
+    blossom(curve, 0, t1, t1, t1), blossom(curve, 1, t1, t1, t1)
+  ]
+}
+
+function pieceBetween(source, cum, startArc, endArc) {
+  const middle = locateOnCurves(source.points, cum, (startArc + endArc) / 2)
+  const start = locateOnCurves(source.points, cum, startArc)
+  const end = locateOnCurves(source.points, cum, endArc)
+  let t0 = start.seg === middle.seg && start.t <= middle.t ? start.t : 0
+  let t1 = end.seg === middle.seg && end.t >= middle.t ? end.t : 1
+  if (t1 <= t0) {
+    t0 = Math.min(t0, middle.t)
+    t1 = Math.max(t1, middle.t)
+  }
+  return subCurve(source.curves[middle.seg], t0, t1)
+}
+
+function startTangent(piece) {
+  for (const k of [2, 4, 6]) {
+    const x = piece[k] - piece[0]
+    const y = piece[k + 1] - piece[1]
+    const length = Math.hypot(x, y)
+    if (length > 1e-9) return { x: x / length, y: y / length }
+  }
+  return null
+}
+
+function endTangent(piece) {
+  for (const k of [4, 2, 0]) {
+    const x = piece[6] - piece[k]
+    const y = piece[7] - piece[k + 1]
+    const length = Math.hypot(x, y)
+    if (length > 1e-9) return { x: x / length, y: y / length }
+  }
+  return null
+}
+
+function smoothJoints(pieces) {
+  return pieces.map((piece, index) => {
+    const incoming = endTangent(pieces[(index - 1 + pieces.length) % pieces.length])
+    const outgoing = startTangent(piece)
+    if (!incoming || !outgoing) return false
+    return incoming.x * outgoing.x + incoming.y * outgoing.y > 0.998
+  })
+}
+
+// Curve version of resampleByAnchors: cuts both contours into the same number
+// of cubic pieces. Inside each anchor span the cuts sit at every on-curve node
+// of either outline (plus a few even ones), so each piece is part of exactly
+// one source curve on both sides and both end shapes are reproduced exactly.
+// smooth[k] is true when the joint before piece k is smooth in both outlines.
+export function resampleCurvesByAnchors(from, to, anchors, count) {
+  const fromSource = curveSource(from)
+  const toSource = curveSource(to)
+  const fromCurves = []
+  const toCurves = []
+  const ordered = [...anchors].sort((a, b) => a.fromArc - b.fromArc)
+
+  for (let index = 0; index < ordered.length; index += 1) {
+    const current = ordered[index]
+    const next = ordered[(index + 1) % ordered.length]
+    const fromLength = ordered.length === 1 ? from.total : spanLength(current.fromArc, next.fromArc, from.total)
+    const toLength = ordered.length === 1 ? to.total : spanLength(current.toArc, next.toArc, to.total)
+    const share = (fromLength / from.total + toLength / to.total) / 2
+    const steps = Math.max(1, Math.round((count * share) / 3))
+    const fractions = []
+    for (let step = 0; step < steps; step += 1) fractions.push(step / steps)
+
+    const addNodes = (shape, source, startArc, length) => {
+      source.points.forEach((point, pointIndex) => {
+        if (point.t !== 0) return
+        let offset = shape.cum[pointIndex] - startArc
+        if (offset < 0) offset += shape.total
+        if (offset <= 1e-6 || offset >= length - 1e-6) return
+        fractions.push(offset / length)
+      })
+    }
+    addNodes(from, fromSource, current.fromArc, fromLength)
+    addNodes(to, toSource, current.toArc, toLength)
+    fractions.sort((a, b) => a - b)
+
+    const cuts = []
+    for (const fraction of fractions) {
+      if (cuts.length && fraction - cuts[cuts.length - 1] < 1e-7) continue
+      cuts.push(fraction)
+    }
+    cuts.push(1)
+
+    for (let cut = 0; cut < cuts.length - 1; cut += 1) {
+      fromCurves.push(pieceBetween(
+        fromSource, from.cum,
+        current.fromArc + cuts[cut] * fromLength,
+        current.fromArc + cuts[cut + 1] * fromLength
+      ))
+      toCurves.push(pieceBetween(
+        toSource, to.cum,
+        current.toArc + cuts[cut] * toLength,
+        current.toArc + cuts[cut + 1] * toLength
+      ))
+    }
+  }
+
+  const fromSmooth = smoothJoints(fromCurves)
+  const toSmooth = smoothJoints(toCurves)
+  return {
+    fromCurves,
+    toCurves,
+    smooth: fromSmooth.map((flag, index) => flag && toSmooth[index])
+  }
+}
+
+// Interpolated cubic pieces of a curve alignment at amount 0..1. Control
+// points are blended linearly; joints that are smooth in both outlines get
+// their two handles re-aligned so the in-between outline stays G1 there.
+export function interpolateCurves(alignment, amount) {
+  const { fromCurves, toCurves, smooth } = alignment
+  const count = fromCurves.length
+  const pieces = new Array(count)
+
+  for (let index = 0; index < count; index += 1) {
+    const a = fromCurves[index]
+    const b = toCurves[index]
+    const piece = new Array(8)
+    for (let k = 0; k < 8; k += 1) piece[k] = a[k] + (b[k] - a[k]) * amount
+    pieces[index] = piece
+  }
+
+  for (let index = 0; index < count; index += 1) {
+    const piece = pieces[index]
+    const previous = pieces[(index - 1 + count) % count]
+    // Keep the outline closed and continuous.
+    piece[0] = previous[6]
+    piece[1] = previous[7]
+    if (!smooth[index]) continue
+
+    const inX = piece[0] - previous[4]
+    const inY = piece[1] - previous[5]
+    const outX = piece[2] - piece[0]
+    const outY = piece[3] - piece[1]
+    const inLength = Math.hypot(inX, inY)
+    const outLength = Math.hypot(outX, outY)
+    if (inLength < 1e-9 || outLength < 1e-9) continue
+    let dx = inX / inLength + outX / outLength
+    let dy = inY / inLength + outY / outLength
+    const length = Math.hypot(dx, dy)
+    if (length < 1e-6) continue
+    dx /= length
+    dy /= length
+    previous[4] = piece[0] - dx * inLength
+    previous[5] = piece[1] - dy * inLength
+    piece[2] = piece[0] + dx * outLength
+    piece[3] = piece[1] + dy * outLength
+  }
+
+  return pieces
+}
+
+export function curvesToPath(pieces) {
+  if (!pieces.length) return ''
+  const n = (value) => Number(value.toFixed(2))
+  const parts = [`M${n(pieces[0][0])} ${n(pieces[0][1])}`]
+  for (const piece of pieces) {
+    parts.push(`C${n(piece[2])} ${n(piece[3])} ${n(piece[4])} ${n(piece[5])} ${n(piece[6])} ${n(piece[7])}`)
+  }
+  parts.push('Z')
+  return parts.join(' ')
+}
+
 // Full pipeline for one pair of contours taken from two analysed glyphs.
 // Returns null when no usable anchors exist (caller should fall back).
-export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 96, drop = 0, ...overrides } = {}) {
+export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 96, drop = 0, curves = false, ...overrides } = {}) {
   const from = fromGlyph?.contours[fromIndex]
   const to = toGlyph?.contours[toIndex]
   if (!from || !to) return null
@@ -1046,6 +1285,7 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     fromPoints: resampled.fromPoints,
     points: resampled.toPoints,
     cost,
+    curves: curves ? resampleCurvesByAnchors(from, to, anchors, count) : null,
     anchors: pairs.length,
     pairs: pairs.map((pair) => ({
       from: from.features[pair.from],

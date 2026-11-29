@@ -1,7 +1,7 @@
 import flubber from 'flubber'
 import opentype from 'opentype.js'
 import paper from 'paper'
-import { alignContours, analyzeGlyph } from './skeleton-corners.js'
+import { alignContours, analyzeGlyph, curvesToPath, interpolateCurves } from './skeleton-corners.js'
 
 const { interpolate, splitPathString } = flubber
 
@@ -26,8 +26,13 @@ export const pointMappingOptions = [
   { value: 'winding-safe', label: 'Winding safe' },
   { value: 'fold-safe', label: 'Fold safe' },
   { value: 'hybrid', label: 'Hybrid' },
-  { value: 'skeleton-corners', label: 'Skeleton corners' }
+  { value: 'skeleton-corners', label: 'Skeleton corners' },
+  { value: 'skeleton-curves', label: 'Skeleton curves' }
 ]
+
+function isSkeletonMapping(pointMapping) {
+  return pointMapping === 'skeleton-corners' || pointMapping === 'skeleton-curves'
+}
 
 export function parseFont(buffer) {
   return opentype.parse(buffer)
@@ -1906,25 +1911,43 @@ function ringToPath(points) {
 
 // Flattens one contour into a dense closed polyline that keeps every on-curve
 // node as an exact vertex (curves are subdivided, straight segments are not).
+// Every vertex remembers its source curve (seg) and curve time (t), and the
+// source curves are returned as cubics for the curve-based output.
 function flattenContour(scope, pathData, step) {
   const item = paperItemFromPath(scope, pathData)
   const path = item.children?.length ? item.children[0] : item
   const points = []
+  const curves = []
 
   for (const curve of path.curves ?? []) {
+    const seg = curves.length
+    const { point1, point2 } = curve
+
     if (curve.isStraight()) {
-      points.push({ x: curve.point1.x, y: curve.point1.y })
+      curves.push([
+        point1.x, point1.y,
+        point1.x + (point2.x - point1.x) / 3, point1.y + (point2.y - point1.y) / 3,
+        point1.x + ((point2.x - point1.x) * 2) / 3, point1.y + ((point2.y - point1.y) * 2) / 3,
+        point2.x, point2.y
+      ])
+      points.push({ x: point1.x, y: point1.y, seg, t: 0 })
       continue
     }
 
+    curves.push([
+      point1.x, point1.y,
+      point1.x + curve.handle1.x, point1.y + curve.handle1.y,
+      point2.x + curve.handle2.x, point2.y + curve.handle2.y,
+      point2.x, point2.y
+    ])
     const pieces = Math.max(3, Math.min(32, Math.ceil(curve.length / step)))
     for (let piece = 0; piece < pieces; piece += 1) {
       const point = curve.getPointAtTime(piece / pieces)
-      points.push({ x: point.x, y: point.y })
+      points.push({ x: point.x, y: point.y, seg, t: piece / pieces })
     }
   }
 
-  return points
+  return { points, curves }
 }
 
 // Centre line + skeleton-relative corner descriptors for a whole normalized
@@ -1943,7 +1966,7 @@ function skeletonContextForGlyph(glyph) {
     const envelope = partsEnvelope(parts.map(({ part }) => part))
     const size = Math.max(envelope.x2 - envelope.x1, envelope.y2 - envelope.y1, 1e-3)
     const contours = parts.map(({ part, hole }) => ({
-      points: flattenContour(scope, part.d, size / 110),
+      ...flattenContour(scope, part.d, size / 110),
       hole
     }))
 
@@ -1968,9 +1991,28 @@ function alignmentFoldCount(fromPoints, toPoints) {
   ), 0)
 }
 
+// Start and mid point of every cubic piece: a polygon close enough to the
+// curve outline to check it for folds.
+function curvePolygon(pieces) {
+  return pieces.flatMap((piece) => [
+    { x: piece[0], y: piece[1] },
+    {
+      x: (piece[0] + 3 * piece[2] + 3 * piece[4] + piece[6]) / 8,
+      y: (piece[1] + 3 * piece[3] + 3 * piece[5] + piece[7]) / 8
+    }
+  ])
+}
+
+function curveFoldCount(curves) {
+  const count = (amount) => selfIntersectionCount(curvePolygon(interpolateCurves(curves, amount)))
+  const baseline = Math.max(count(0), count(1))
+
+  return [0.25, 0.5, 0.75].reduce((sum, amount) => sum + Math.max(0, count(amount) - baseline), 0)
+}
+
 // Skeleton-relative corner matching. Returns null when either contour has no
 // usable centre line / anchors so the caller can fall back to another mapper.
-function alignBySkeletonCorners(from, to, context) {
+function alignBySkeletonCorners(from, to, context, curves = false) {
   try {
     const fromContext = context?.from?.indexOf.has(from) ? context.from : skeletonContextForGlyph({ outers: [from], holes: [] })
     const toContext = context?.to?.indexOf.has(to) ? context.to : skeletonContextForGlyph({ outers: [to], holes: [] })
@@ -1984,13 +2026,17 @@ function alignBySkeletonCorners(from, to, context) {
     for (let drop = 0; drop <= 3; drop += 1) {
       const aligned = alignContours(fromContext.analysis, fromIndex, toContext.analysis, toIndex, {
         count: pointCount,
-        drop
+        drop,
+        curves
       })
       if (!aligned) break
       const points = [...aligned.fromPoints, ...aligned.points]
       if (points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))) break
 
       const folds = alignmentFoldCount(aligned.fromPoints, aligned.points)
+      // Blending control points must not fold where the point mapping does
+      // not; such a contour keeps the polyline output.
+      if (aligned.curves && curveFoldCount(aligned.curves) > folds) aligned.curves = null
       if (!best || folds < best.folds) best = { ...aligned, folds }
       if (!folds || aligned.anchors <= 1) break
     }
@@ -2004,8 +2050,9 @@ function alignBySkeletonCorners(from, to, context) {
 function buildPointInterpolator(from, to, requestedMapping, context = null) {
   const pointMapping = requestedMapping
 
-  if (pointMapping === 'skeleton-corners') {
-    const aligned = alignBySkeletonCorners(from, to, context)
+  if (isSkeletonMapping(pointMapping)) {
+    const curved = pointMapping === 'skeleton-curves'
+    const aligned = alignBySkeletonCorners(from, to, context, curved)
     const fallback = aligned?.folds === 0
       ? null
       : buildPointInterpolator(from, to, 'dtw-winding')
@@ -2017,7 +2064,10 @@ function buildPointInterpolator(from, to, requestedMapping, context = null) {
         folds: aligned.folds,
         skeleton: true,
         debug: aligned,
-        interpolate: (amount) => ringToPath(interpolatePoints(aligned.fromPoints, aligned.points, amount))
+        curves: Boolean(curved && aligned.curves),
+        interpolate: curved && aligned.curves
+          ? (amount) => curvesToPath(interpolateCurves(aligned.curves, amount))
+          : (amount) => ringToPath(interpolatePoints(aligned.fromPoints, aligned.points, amount))
       }
     }
 
@@ -2121,7 +2171,7 @@ function buildPointInterpolator(from, to, requestedMapping, context = null) {
 function buildCompoundGlyphInterpolator(from, to, pointMapping) {
   const outerMatches = matchShapeParts(from.outers, to.outers)
   const holeMatches = matchShapeParts(from.holes, to.holes)
-  const context = pointMapping === 'skeleton-corners'
+  const context = isSkeletonMapping(pointMapping)
     ? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
     : null
   const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping, context))
@@ -2152,6 +2202,9 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping) {
       mapper: pointMapping,
       skeletonPartCount: context
         ? [...outerInterpolators, ...holeInterpolators].filter((interpolator) => interpolator.skeleton).length
+        : null,
+      curvePartCount: pointMapping === 'skeleton-curves'
+        ? [...outerInterpolators, ...holeInterpolators].filter((interpolator) => interpolator.curves).length
         : null,
       partCount: outerInterpolators.length + holeInterpolators.length,
       pointCount: pointMapping === 'flubber' ? null : pointCount,
@@ -2186,11 +2239,14 @@ export function buildTextInterpolator(from, to, morphMode = 'union', pointMappin
     interpolate: (amount) => ({
       glyphs: interpolators.map((interpolator) => interpolator.interpolate(amount))
     }),
-    debug: pointMapping === 'skeleton-corners' ? interpolators.map((interpolator) => interpolator.debug) : null,
+    debug: isSkeletonMapping(pointMapping) ? interpolators.map((interpolator) => interpolator.debug) : null,
     diagnostics: {
       mapper: pointMapping,
-      skeletonPartCount: pointMapping === 'skeleton-corners'
+      skeletonPartCount: isSkeletonMapping(pointMapping)
         ? interpolators.reduce((sum, interpolator) => sum + (interpolator.diagnostics.skeletonPartCount ?? 0), 0)
+        : null,
+      curvePartCount: pointMapping === 'skeleton-curves'
+        ? interpolators.reduce((sum, interpolator) => sum + (interpolator.diagnostics.curvePartCount ?? 0), 0)
         : null,
       partCount: interpolators.reduce((sum, interpolator) => sum + interpolator.diagnostics.partCount, 0),
       pointCount: pointMapping === 'flubber' ? null : pointCount,

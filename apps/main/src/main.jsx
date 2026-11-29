@@ -271,7 +271,7 @@ function encodeState({ palette, fontA, fontB, customText, composition, constrain
   params.set('mix', String(composition))
   params.set('mapper', pointMapping)
   params.set('mode', morphMode)
-  if (pointMapping === 'skeleton-corners' && skeletonOverlay && skeletonOverlay !== 'off') {
+  if (pointMapping.startsWith('skeleton-') && skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
   }
   params.set('ac', constraints.A.category)
@@ -946,7 +946,7 @@ function App() {
       : mergeBounds(morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)]))
   ), [endpointCenterPath, morphPaths])
   const morphViewBox = useMemo(() => viewBoxForBounds(centerPathBounds), [centerPathBounds])
-  const skeletonDebug = pointMapping === 'skeleton-corners' && skeletonOverlay !== 'off'
+  const skeletonDebug = pointMapping.startsWith('skeleton-') && skeletonOverlay !== 'off'
     ? interpolatorState.interpolator?.debug ?? null
     : null
   const overlayUnit = centerPathBounds
@@ -1226,7 +1226,7 @@ function App() {
               ))}
             </select>
           </label>
-          {pointMapping === 'skeleton-corners' ? (
+          {pointMapping.startsWith('skeleton-') ? (
             <label>
               <span>Skeleton Overlay</span>
               <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>
