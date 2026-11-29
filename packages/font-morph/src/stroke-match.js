@@ -315,7 +315,7 @@ function coverRuns(own, other, ownLists, otherLists, holeMap) {
 
 // Every stretch of `own` that has no counterpart and ends at a free end: the
 // tail of a stroke the other glyph lacks or has shorter.
-function tailsOf(coverage, minimumStroke, lone, otherEnds) {
+function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame) {
   const tails = []
   for (const { list, runs, near } of coverage) {
     const { branch, samples } = list
@@ -362,8 +362,12 @@ function tailsOf(coverage, minimumStroke, lone, otherEnds) {
       // Nor does the end of a stroke the other glyph also ends nearby (the
       // flag of a "1" against a shorter one): only the part beyond reach of
       // every free end of the other glyph is really missing there.
+      // Both in the fitted placement and in the glyphs' own frames: either
+      // finding an end nearby is enough to keep the stroke.
       const tipNorm = samples[end.tip].norm
-      if (otherEnds.some((point) => Math.hypot(point.x - tipNorm.x, point.y - tipNorm.y) < 0.4)) continue
+      const tipFrame = normalizeToFrame(samples[end.tip].point, ownFrame)
+      if (otherEnds.fitted.some((point) => Math.hypot(point.x - tipNorm.x, point.y - tipNorm.y) < 0.5)) continue
+      if (otherEnds.framed.some((point) => Math.hypot(point.x - tipFrame.x, point.y - tipFrame.y) < 0.5)) continue
       tails.push({
         branch,
         list,
@@ -378,16 +382,14 @@ function tailsOf(coverage, minimumStroke, lone, otherEnds) {
   return tails
 }
 
-// Free stroke ends (and pruned spurs) of a glyph in the common frame of the
-// stroke matching: `place` lays the second glyph over the first; `inverse`
-// is given for the first glyph when the ends are compared with samples of the
-// second, which are described in the first glyph's frame too.
-function endsOf(glyph, place, inverse = null) {
+// Free stroke ends (and pruned spurs) of a glyph, normalised: in its own
+// frame, or (with `place`, for the second glyph) laid over the first glyph by
+// the stroke matching's fit and normalised in the first glyph's frame.
+function endsOf(glyph, place) {
   const points = [...(glyph.skeleton?.terminals ?? []).map((tip) => tip.point), ...(glyph.skeleton?.prunedTips ?? [])]
-  return points.map((point) => {
-    if (place) return normalizeToFrame({ x: place.kx * point.x + place.ox, y: place.ky * point.y + place.oy }, place.frame)
-    return normalizeToFrame(point, inverse?.frame ?? glyph.frame)
-  })
+  return points.map((point) => (place
+    ? normalizeToFrame({ x: place.kx * point.x + place.ox, y: place.ky * point.y + place.oy }, place.frame)
+    : normalizeToFrame(point, glyph.frame)))
 }
 
 // The pairing of the strokes of two analysed glyphs (frames already aligned).
@@ -421,8 +423,10 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = []) {
     from,
     to,
     tails: {
-      from: tailsOf(from, (fromGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(fromGlyph, toGlyph).map((tip) => tip.branch)), endsOf(toGlyph, place)),
-      to: tailsOf(to, (toGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(toGlyph, fromGlyph).map((tip) => tip.branch)), endsOf(fromGlyph, null, place))
+      from: tailsOf(from, (fromGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(fromGlyph, toGlyph).map((tip) => tip.branch)),
+        { fitted: endsOf(toGlyph, place), framed: endsOf(toGlyph, null) }, fromGlyph.frame),
+      to: tailsOf(to, (toGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(toGlyph, fromGlyph).map((tip) => tip.branch)),
+        { fitted: endsOf(fromGlyph, null), framed: endsOf(fromGlyph, null) }, toGlyph.frame)
     }
   }
 }
