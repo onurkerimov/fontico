@@ -177,6 +177,10 @@ test('ring to open ring: the counter opens instead of floating', () => {
       assert.equal(structure.ops[0].type, 'open')
       assert.ok(structure.branchPairs.length >= 1)
 
+      // At the ring's own end the uncut ring is shown: outline plus counter.
+      const closed = interpolator.interpolate(from === ring ? 0 : 100).glyphs[0]
+      assert.equal(closed.fills.length, 1)
+      assert.equal(closed.holes.length, 1)
       const areas = []
       for (const amount of [10, 25, 50, 75, 90]) {
         const frame = interpolator.interpolate(amount)
@@ -193,8 +197,8 @@ test('ring to open ring: the counter opens instead of floating', () => {
       if (mapper === 'skeleton-corners') {
         // The ink lost to the opening grows steadily with the amount of "c".
         const inkAt = (amount) => polygonArea(pointsFromPath(morphFramePaths(interpolator.interpolate(amount))[0].fillPath))
-        const startInk = inkAt(0)
-        const endInk = inkAt(100)
+        const startInk = inkAt(1)
+        const endInk = inkAt(99)
         const shrinking = from === ring ? areas : [...areas].reverse()
         for (let index = 1; index < shrinking.length; index += 1) {
           assert.ok(shrinking[index] < shrinking[index - 1], 'the opening widens as the mix moves to the open shape')

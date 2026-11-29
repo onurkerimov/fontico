@@ -2141,9 +2141,46 @@ export function pairSpanCorners(from, to, pairs, { reach = 0.2 } = {}) {
   return extra
 }
 
+// Anchors for two contours that share no usable features (a round dot against
+// a square one, a blob against anything): the turn of the second contour that
+// brings it closest to the first, each seen in its own bounding box, pinned at
+// a few evenly spaced places. Unlike a resampled-polygon fallback this keeps
+// both end shapes exact, so the morph does not snap at 0% or 100%.
+export function rotationAnchors(from, to, count = 4) {
+  const samples = 64
+  const sample = (shape) => {
+    const points = Array.from({ length: samples }, (_, index) => (
+      pointAtArc(shape.points, shape.cum, (shape.total * index) / samples)
+    ))
+    const bounds = boundsOf([points])
+    const width = Math.max(bounds.x2 - bounds.x1, 1e-9)
+    const height = Math.max(bounds.y2 - bounds.y1, 1e-9)
+    return points.map((point) => ({ x: (point.x - bounds.x1) / width, y: (point.y - bounds.y1) / height }))
+  }
+  const a = sample(from)
+  const b = sample(to)
+  let best = 0
+  let bestCost = Infinity
+  for (let offset = 0; offset < samples; offset += 1) {
+    let cost = 0
+    for (let index = 0; index < samples && cost < bestCost; index += 1) {
+      const other = b[(index + offset) % samples]
+      cost += (a[index].x - other.x) ** 2 + (a[index].y - other.y) ** 2
+    }
+    if (cost < bestCost) {
+      bestCost = cost
+      best = offset
+    }
+  }
+  return Array.from({ length: count }, (_, index) => ({
+    fromArc: (from.total * index) / count,
+    toArc: (to.total * (best / samples + index / count)) % to.total
+  }))
+}
+
 // Full pipeline for one pair of contours taken from two analysed glyphs.
 // Returns null when no usable anchors exist (caller should fall back).
-export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 96, drop = 0, curves = false, ...overrides } = {}) {
+export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 96, drop = 0, curves = false, rotation = false, ...overrides } = {}) {
   const from = fromGlyph?.contours[fromIndex]
   const to = toGlyph?.contours[toIndex]
   if (!from || !to) return null
@@ -2151,7 +2188,7 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
   if (Math.sign(from.area) !== Math.sign(to.area) || !from.area || !to.area) return null
 
   const branchMap = matchBranches(fromGlyph.skeleton, toGlyph.skeleton)
-  let pairs = matchFeatures(from.features, to.features, branchMap, overrides)
+  let pairs = rotation ? [] : matchFeatures(from.features, to.features, branchMap, overrides)
   if (overrides.spanCorners !== false) pairs = [...pairs, ...pairSpanCorners(from, to, pairs)]
   for (let removed = 0; removed < drop && pairs.length > 1; removed += 1) {
     let worst = 0
@@ -2160,13 +2197,17 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     })
     pairs = pairs.filter((_, index) => index !== worst)
   }
-  if (!pairs.length) return null
-  if (pairs.length < 2 && !pairs.some((pair) => from.features[pair.from].kind === 'corner')) return null
+  if (!rotation) {
+    if (!pairs.length) return null
+    if (pairs.length < 2 && !pairs.some((pair) => from.features[pair.from].kind === 'corner')) return null
+  }
 
-  const anchors = pairs.map((pair) => ({
-    fromArc: from.features[pair.from].arc,
-    toArc: to.features[pair.to].arc
-  }))
+  const anchors = rotation
+    ? rotationAnchors(from, to)
+    : pairs.map((pair) => ({
+        fromArc: from.features[pair.from].arc,
+        toArc: to.features[pair.to].arc
+      }))
   const resampled = resampleByAnchors(from, to, anchors, count)
   if (resampled.fromPoints.length < 3) return null
 
@@ -2182,13 +2223,14 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     points: resampled.toPoints,
     cost,
     curves: curves ? resampleCurvesByAnchors(from, to, anchors, count) : null,
-    anchors: pairs.length,
+    anchors: rotation ? anchors.length : pairs.length,
+    rotation,
     pairs: pairs.map((pair) => ({
       from: from.features[pair.from],
       to: to.features[pair.to],
       cost: pair.cost
     })),
-    unmatchedFrom: from.features.filter((_, index) => !pairs.some((pair) => pair.from === index)),
-    unmatchedTo: to.features.filter((_, index) => !pairs.some((pair) => pair.to === index))
+    unmatchedFrom: rotation ? [] : from.features.filter((_, index) => !pairs.some((pair) => pair.from === index)),
+    unmatchedTo: rotation ? [] : to.features.filter((_, index) => !pairs.some((pair) => pair.to === index))
   }
 }

@@ -2092,7 +2092,14 @@ function planGlyphStructure(from, to, align = null) {
           op.target = op.center
         }
 
-        const ghost = ghostPartAt(op.target)
+        // A dot for the counter to shrink to, running the same way round as
+        // the counter so the two can be matched point for point.
+        const around = Array.from({ length: 16 }, (_, index) => ({
+          x: op.target.x + Math.cos((index / 16) * Math.PI * 2) * 1.5,
+          y: op.target.y + Math.sin((index / 16) * Math.PI * 2) * 1.5
+        }))
+        const sameWay = Math.sign(signedPolygonArea(around)) === Math.sign(signedPolygonArea(holeRecord.contour.points))
+        const ghost = partFromPoints(sameWay ? around : around.reverse())
         holeMatches.push(side === 'from' ? { from: holeRecord.part, to: ghost } : { from: ghost, to: holeRecord.part })
       }
 
@@ -2194,6 +2201,21 @@ function alignBySkeletonCorners(from, to, context, curves = false) {
       if (aligned.curves && curveFoldCount(aligned.curves) > folds) aligned.curves = null
       if (!best || folds < best.folds) best = { ...aligned, folds }
       if (!folds || aligned.anchors <= 1) break
+    }
+
+    // No usable anchors, or they fold: try the plain best-turn mapping, which
+    // still reproduces both end shapes exactly.
+    if (!best || best.folds > 0) {
+      const turned = alignContours(fromContext.analysis, fromIndex, toContext.analysis, toIndex, {
+        count: pointCount,
+        curves,
+        rotation: true
+      })
+      if (turned && [...turned.fromPoints, ...turned.points].every((point) => Number.isFinite(point.x) && Number.isFinite(point.y))) {
+        const folds = alignmentFoldCount(turned.fromPoints, turned.points)
+        if (turned.curves && curveFoldCount(turned.curves) > folds) turned.curves = null
+        if (!best || folds < best.folds) best = { ...turned, folds }
+      }
     }
 
     return best
@@ -2351,6 +2373,15 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping, options = {}) {
       : null,
     interpolate: (amount) => {
       const t = amount / 100
+      // A loop that was cut open is drawn as one outline with a zero-width
+      // seam at its own end of the morph; show the uncut glyph there instead.
+      const opened = structured?.structure.ops ?? []
+      if (t <= 0 && opened.some((op) => op.type === 'open' && op.side === 'from')) {
+        return { fills: from.outers.map((part) => part.d), holes: from.holes.map((part) => part.d) }
+      }
+      if (t >= 1 && opened.some((op) => op.type === 'open' && op.side === 'to')) {
+        return { fills: to.outers.map((part) => part.d), holes: to.holes.map((part) => part.d) }
+      }
       return {
         fills: outerInterpolators.map((interpolator) => interpolator.interpolate(t)),
         holes: holeInterpolators.map((interpolator) => interpolator.interpolate(t))

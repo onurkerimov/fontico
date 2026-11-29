@@ -405,3 +405,56 @@ test('pairSpanCorners pairs leftover corners that turn the same way at a similar
   assert.equal(pairSpanCorners(from, to, anchors, { reach: 0.05 }).length, 1)
   assert.deepEqual(pairSpanCorners(from, to, []), [])
 })
+
+test('the morph is continuous into both end shapes, even without shared features', () => {
+  // A round blob and a square have no corners or extrema in common, so the
+  // skeleton anchors are of no use here.
+  const blob = textPath(fontForCommands(commandsFromCurves(ellipseCurves(500, 500, 300, 260))), 'o')
+  const square = textPath(fontForCommands([
+    { type: 'M', x: 720, y: 760 }, { type: 'L', x: 280, y: 760 }, { type: 'L', x: 280, y: 240 },
+    { type: 'L', x: 720, y: 240 }, { type: 'Z' }
+  ]), 'o')
+  const numbers = (frame) => morphFramePaths(frame)[0].fillPath.match(/-?\d+(?:\.\d+)?/g).map(Number)
+  const step = (a, b) => {
+    assert.equal(a.length, b.length, 'frames keep one structure')
+    let largest = 0
+    for (let index = 0; index + 1 < a.length; index += 2) {
+      largest = Math.max(largest, Math.hypot(a[index] - b[index], a[index + 1] - b[index + 1]))
+    }
+    return largest
+  }
+  const all = { xOffset: true, yOffset: true, xScale: true, yScale: true }
+
+  for (const mapper of ['skeleton-corners', 'skeleton-curves']) {
+    for (const align of [{}, all]) {
+      for (const [from, to] of [[blob, square], [square, blob]]) {
+        const interpolator = buildTextInterpolator(from, to, 'union', mapper, { align })
+        assert.equal(interpolator.diagnostics.skeletonPartCount, 1, 'no resampled-polygon fallback')
+        const frame = (amount) => numbers(interpolator.interpolate(amount))
+        const near = step(frame(98), frame(99))
+        assert.ok(near > 0.01)
+        assert.ok(step(frame(99), frame(100)) < near * 1.5 + 0.05, `${mapper} jumps into 100%`)
+        assert.ok(step(frame(0), frame(1)) < step(frame(1), frame(2)) * 1.5 + 0.05, `${mapper} jumps out of 0%`)
+
+        // 0% and 100% are the source outlines themselves, not approximations.
+        const corners = [[280, 240], [720, 240], [720, 760], [280, 760]]
+        const squareFrame = frame(from === square ? 0 : 100)
+        const bounds = (values) => {
+          const xs = values.filter((_, index) => index % 2 === 0)
+          const ys = values.filter((_, index) => index % 2 === 1)
+          return [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)]
+        }
+        const expected = bounds(numbers({ glyphs: [{ fills: [(from === square ? from : to).glyphs[0].d], holes: [] }] }))
+        bounds(squareFrame).forEach((value, index) => assert.ok(Math.abs(value - expected[index]) < 0.02))
+        assert.equal(corners.length, 4)
+        if (mapper === 'skeleton-curves') {
+          const pieces = cubicsFromPath(morphFramePaths(interpolator.interpolate(from === square ? 0 : 100))[0].fillPath)
+          assert.ok(pieces.every(isStraight), 'the square end is drawn with straight edges')
+          const round = cubicsFromPath(morphFramePaths(interpolator.interpolate(from === square ? 100 : 0))[0].fillPath)
+          assert.ok(round.some((piece) => !isStraight(piece)), 'the round end with real curves')
+          assert.ok(Math.max(...jointAngles(round)) < 1, 'and without facets')
+        }
+      }
+    }
+  }
+})
