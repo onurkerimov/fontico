@@ -154,11 +154,15 @@ function cubicsFromPath(pathData) {
   })
 }
 
-test('skeleton-curves mapper is offered next to skeleton-corners', () => {
-  assert.ok(pointMappingOptions.some((option) => (
-    option.value === 'skeleton-curves' && option.label === 'Skeleton curves'
-  )))
-  assert.ok(pointMappingOptions.some((option) => option.value === 'skeleton-corners'))
+test('old call signatures still work and contour mode no longer matters', () => {
+  const from = textPath(fontForCommands(commandsFromCurves(bowlCurves(300, 150, 850, 260))), 'D')
+  const to = textPath(fontForCommands(commandsFromCurves(bowlCurves(260, 120, 880, 420))), 'D')
+  const plain = JSON.stringify(buildTextInterpolator(from, to).interpolate(50))
+  assert.equal(JSON.stringify(buildTextInterpolator(from, to, 'raw', 'flubber').interpolate(50)), plain)
+  assert.equal(JSON.stringify(buildTextInterpolator(from, to, 'union', 'skeleton-curves', {}).interpolate(50)), plain)
+  assert.match(morphFramePaths(buildTextInterpolator(from, to).interpolate(50))[0].fillPath, / C/)
+  // Polygon output stays available for tests and debugging.
+  assert.doesNotMatch(morphFramePaths(buildTextInterpolator(from, to, { polyline: true }).interpolate(50))[0].fillPath, / C/)
 })
 
 test('curve output reproduces both end shapes and keeps corners as hard nodes', () => {

@@ -23,7 +23,6 @@ import {
   morphFramePaths,
   morphFrameToSvg,
   parseFont,
-  pointMappingOptions,
   textMetrics,
   textPath
 } from '@kerimov/font-morph'
@@ -40,10 +39,8 @@ const traitOptions = [
   { value: 'condensed', label: 'Condensed' },
   { value: 'mono', label: 'Mono feel' }
 ]
-const morphModeOptions = [
-  { value: 'union', label: 'Union contours' },
-  { value: 'raw', label: 'Raw contours' }
-]
+// The one interpolation the engine has; shown in captions and exports.
+const pointMapping = 'skeleton-curves'
 const skeletonOverlayOptions = [
   { value: 'off', label: 'Off' },
   { value: 'skeleton', label: 'Center line' },
@@ -72,11 +69,9 @@ const defaultState = {
   fontB: 'playfair-display',
   customText: '',
   composition: 50,
-  pointMapping: 'flubber',
   skeletonOverlay: 'off',
   skeletonAlign: noSkeletonAlign,
   skeletonAlignMethod: 'closest',
-  morphMode: 'union',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
     B: { category: 'Serif', trait: 'any' }
@@ -287,7 +282,7 @@ function decodeSkeletonAlign(value) {
   return Object.fromEntries(skeletonAlignOptions.map((option) => [option.value, codes.includes(option.code)]))
 }
 
-function encodeState({ palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign, skeletonAlignMethod }) {
+function encodeState({ palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -295,12 +290,10 @@ function encodeState({ palette, fontA, fontB, customText, composition, constrain
   params.set('b', fontB)
   if (customText.trim()) params.set('text', customText.trim())
   params.set('mix', String(composition))
-  params.set('mapper', pointMapping)
-  params.set('mode', morphMode)
-  if (pointMapping.startsWith('skeleton-') && skeletonOverlay && skeletonOverlay !== 'off') {
+  if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
   }
-  if (pointMapping.startsWith('skeleton-') && encodeSkeletonAlign(skeletonAlign)) {
+  if (encodeSkeletonAlign(skeletonAlign)) {
     params.set('align', encodeSkeletonAlign(skeletonAlign))
     if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
   }
@@ -372,11 +365,9 @@ function decodeInitialState() {
     fontB,
     customText: decodeCustomText(params.get('text')),
     composition,
-    pointMapping: decodeOption(params.get('mapper'), pointMappingOptions, defaultState.pointMapping),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
-    morphMode: decodeOption(params.get('mode'), morphModeOptions, defaultState.morphMode),
     constraints: {
       A: {
         category: decodeCategory(params.get('ac'), defaultState.constraints.A.category),
@@ -435,7 +426,7 @@ async function svgToImage(svg) {
   })
 }
 
-async function makeShareImage({ palette, frame, activeFontA, activeFontB, composition, pointMapping }) {
+async function makeShareImage({ palette, frame, activeFontA, activeFontB, composition }) {
   if (!frame) return ''
 
   const { background, foreground } = textPalette(palette)
@@ -837,8 +828,6 @@ function App() {
   const [composition, setComposition] = useState(initial.composition)
   const [liveComposition, setLiveComposition] = useState(initial.composition)
   const [isScrubbing, setIsScrubbing] = useState(false)
-  const [pointMapping, setPointMapping] = useState(initial.pointMapping)
-  const [morphMode, setMorphMode] = useState(initial.morphMode)
   const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
@@ -904,8 +893,6 @@ function App() {
     customText,
     composition,
     constraints,
-    pointMapping,
-    morphMode,
     skeletonOverlay,
     skeletonAlign,
     skeletonAlignMethod
@@ -976,8 +963,6 @@ function App() {
       customText,
       composition,
       constraints,
-      pointMapping,
-      morphMode,
       skeletonOverlay,
       skeletonAlign,
       skeletonAlignMethod
@@ -1000,7 +985,7 @@ function App() {
       window.history.pushState(null, '', nextUrl)
     }
     lastHistoryPushRef.current = now
-  }, [palette, fontA, fontB, customText, composition, constraints, pointMapping, morphMode, skeletonOverlay, skeletonAlign, skeletonAlignMethod])
+  }, [palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod])
 
   useEffect(() => {
     const onPopState = () => {
@@ -1013,8 +998,6 @@ function App() {
       setCustomText(next.customText)
       setComposition(next.composition)
       setLiveComposition(next.composition)
-      setPointMapping(next.pointMapping)
-      setMorphMode(next.morphMode)
       setSkeletonOverlay(next.skeletonOverlay)
       setSkeletonAlign(next.skeletonAlign)
       setSkeletonAlignMethod(next.skeletonAlignMethod)
@@ -1059,10 +1042,8 @@ function App() {
           return
         }
 
-        const interpolator = buildTextInterpolator(pathA, pathB, morphMode, pointMapping, {
-          align: pointMapping.startsWith('skeleton-')
-            ? { ...skeletonAlign, method: skeletonAlignMethod }
-            : noSkeletonAlign
+        const interpolator = buildTextInterpolator(pathA, pathB, {
+          align: { ...skeletonAlign, method: skeletonAlignMethod }
         })
 
         if (!cancelled) {
@@ -1089,7 +1070,7 @@ function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, morphMode, pointMapping, skeletonAlign, skeletonAlignMethod, specimenScales])
+  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, skeletonAlign, skeletonAlignMethod, specimenScales])
 
   const renderedMorph = useMemo(() => {
     if (!interpolatorState.interpolator) return { frame: null, error: '' }
@@ -1125,7 +1106,7 @@ function App() {
       : mergeBounds(morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)]))
   ), [endpointCenterPath, morphPaths])
   const morphViewBox = useMemo(() => viewBoxForBounds(centerPathBounds), [centerPathBounds])
-  const skeletonDebug = pointMapping.startsWith('skeleton-') && skeletonOverlay !== 'off'
+  const skeletonDebug = skeletonOverlay !== 'off'
     ? interpolatorState.interpolator?.debug ?? null
     : null
   const overlayUnit = centerPathBounds
@@ -1149,11 +1130,11 @@ function App() {
     if (renderedMorph.error) return renderedMorph.error
     if (interpolatorState.busy || !hasMorph) return 'Building interpolation...'
     return `${interpolatorState.diagnostics?.mapper ?? pointMapping} interpolation ready`
-  }, [hasMorph, interpolatorState, loading, messages, pointMapping, renderedMorph.error])
+  }, [hasMorph, interpolatorState, loading, messages, renderedMorph.error])
 
   useEffect(() => {
     setImageUrl('')
-  }, [activeFontA, activeFontB, composition, morph, palette, pointMapping])
+  }, [activeFontA, activeFontB, composition, morph, palette])
 
   useEffect(() => {
     if (!isScrubbing) return undefined
@@ -1224,8 +1205,7 @@ function App() {
         frame: morph,
         activeFontA,
         activeFontB,
-        composition,
-        pointMapping
+        composition
       })
       if (!url) return
       setImageUrl(url)
@@ -1295,7 +1275,7 @@ function App() {
         <footer className="stage-footer">
           <span>{100 - liveComposition}% {activeFontA.family}</span>
           <span>{liveComposition}% {activeFontB.family}</span>
-          <span>{pointMapping} / {morphMode}</span>
+          <span>{pointMapping}</span>
         </footer>
       </section>
 
@@ -1380,32 +1360,6 @@ function App() {
             <span>Interpolation</span>
             <SlidersHorizontal size={16} />
           </div>
-          <div className="mapper-field">
-            <span>Point Mappers</span>
-            <div className="mapper-grid" role="listbox" aria-label="Point mapper">
-              {pointMappingOptions.map((option) => (
-                <button
-                  key={option.value}
-                  type="button"
-                  className={pointMapping === option.value ? 'active' : ''}
-                  onClick={() => setPointMapping(option.value)}
-                  aria-selected={pointMapping === option.value}
-                  role="option"
-                >
-                  {option.label}
-                </button>
-              ))}
-            </div>
-          </div>
-          <label>
-            <span>Contour Mode</span>
-            <select value={morphMode} onChange={(event) => setMorphMode(event.target.value)}>
-              {morphModeOptions.map((option) => (
-                <option key={option.value} value={option.value}>{option.label}</option>
-              ))}
-            </select>
-          </label>
-          {pointMapping.startsWith('skeleton-') ? (
             <label>
               <span>Skeleton Overlay</span>
               <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>
@@ -1414,8 +1368,6 @@ function App() {
                 ))}
               </select>
             </label>
-          ) : null}
-          {pointMapping.startsWith('skeleton-') ? (
             <div className="mapper-field">
               <span>Skeleton Alignment</span>
               <div className="mapper-grid" role="group" aria-label="Skeleton alignment">
@@ -1432,8 +1384,6 @@ function App() {
                 ))}
               </div>
             </div>
-          ) : null}
-          {pointMapping.startsWith('skeleton-') ? (
             <label>
               <span>Alignment Method</span>
               <select value={skeletonAlignMethod} onChange={(event) => setSkeletonAlignMethod(event.target.value)}>
@@ -1442,7 +1392,6 @@ function App() {
                 ))}
               </select>
             </label>
-          ) : null}
           <p className="status-line">{statusMessage}</p>
         </section>
 

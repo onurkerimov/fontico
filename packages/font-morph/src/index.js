@@ -1,4 +1,3 @@
-import flubber from 'flubber'
 import opentype from 'opentype.js'
 import paper from 'paper'
 import {
@@ -14,36 +13,14 @@ import {
   planStructure
 } from './skeleton-corners.js'
 
-const { interpolate, splitPathString } = flubber
 
 export const canvasSize = 1000
 export const glyphBox = 790
 export const pointCount = 96
+// The engine has one mapper. The list is kept so callers can show its name.
 export const pointMappingOptions = [
-  { value: 'flubber', label: 'Flubber' },
-  { value: 'arc', label: 'Arc length' },
-  { value: 'feature', label: 'Feature anchors' },
-  { value: 'curvature', label: 'Curvature anchors' },
-  { value: 'extrema', label: 'Extrema anchors' },
-  { value: 'procrustes', label: 'Procrustes' },
-  { value: 'dtw', label: 'DTW' },
-  { value: 'dtw-feature', label: 'DTW feature' },
-  { value: 'dtw-balanced', label: 'DTW balanced' },
-  { value: 'dtw-tight', label: 'DTW tight' },
-  { value: 'dtw-shape', label: 'DTW shape' },
-  { value: 'dtw-winding', label: 'DTW winding' },
-  { value: 'fit-shape', label: 'Fit shape' },
-  { value: 'fit-dtw', label: 'Fit DTW' },
-  { value: 'winding-safe', label: 'Winding safe' },
-  { value: 'fold-safe', label: 'Fold safe' },
-  { value: 'hybrid', label: 'Hybrid' },
-  { value: 'skeleton-corners', label: 'Skeleton corners' },
   { value: 'skeleton-curves', label: 'Skeleton curves' }
 ]
-
-function isSkeletonMapping(pointMapping) {
-  return pointMapping === 'skeleton-corners' || pointMapping === 'skeleton-curves'
-}
 
 export function parseFont(buffer) {
   return opentype.parse(buffer)
@@ -227,7 +204,7 @@ export function textPath(font, text, { fit = 'contain', alignX = 'center', box =
     })
 
   glyphs.forEach((glyph) => {
-    const normalized = normalizeGlyph(glyph.d, 'raw')
+    const normalized = normalizeGlyph(glyph.d)
     glyph.fillPath = normalized.outers.map((part) => part.d).join(' ')
     glyph.holePath = normalized.holes.map((part) => part.d).join(' ')
     glyph.hasHoles = Boolean(glyph.holePath)
@@ -301,9 +278,8 @@ function createPart(path, clockwise = true) {
 function childrenFromItem(item) {
   if ('children' in item && item.children?.length) return [...item.children]
 
-  return splitPathString(item.pathData)
-    .map((pathData) => new paper.CompoundPath(pathData))
-    .flatMap((path) => (path.children?.length ? [...path.children] : [path]))
+  const compound = new paper.CompoundPath(item.pathData)
+  return compound.children?.length ? [...compound.children] : [compound]
 }
 
 function classifyParts(paths) {
@@ -333,7 +309,7 @@ function classifyParts(paths) {
   return { outers, holes }
 }
 
-function normalizeGlyph(pathData, mode) {
+function normalizeGlyph(pathData) {
   const scope = new paper.PaperScope()
   scope.setup(new scope.Size(canvasSize, canvasSize))
 
@@ -364,7 +340,7 @@ function normalizeGlyph(pathData, mode) {
     let outerItems = rawOuters
     let holeItems = rawHoles.filter((hole) => rawOuters.some((outer) => outer.contains(hole.bounds.center)))
 
-    if (mode === 'union') {
+    {
       // Resolve the whole glyph at once under the non-zero rule: contours that
       // overlap themselves or each other (a bar drawn across a bowl, a stem
       // drawn into a counter, one inner contour describing both counters of a
@@ -600,766 +576,10 @@ function greedyPartPairs(fromCount, toCount, pairCost) {
   return pairs.sort((a, b) => a.fromIndex - b.fromIndex)
 }
 
-function pointDistanceSquared(a, b) {
-  const dx = a.x - b.x
-  const dy = a.y - b.y
-  return dx * dx + dy * dy
-}
-
 function paperItemFromPath(scope, pathData) {
   const compound = new scope.CompoundPath(pathData)
   if (compound.children.length === 1) return compound.children[0].clone({ insert: false })
   return compound
-}
-
-function curvatureScores(points) {
-  return points.map((point, index) => {
-    const prev = points[(index - 1 + points.length) % points.length]
-    const next = points[(index + 1) % points.length]
-    const prevVector = { x: point.x - prev.x, y: point.y - prev.y }
-    const nextVector = { x: next.x - point.x, y: next.y - point.y }
-    const prevLength = Math.hypot(prevVector.x, prevVector.y) || 1
-    const nextLength = Math.hypot(nextVector.x, nextVector.y) || 1
-    const cosine = Math.max(
-      -1,
-      Math.min(1, (prevVector.x * nextVector.x + prevVector.y * nextVector.y) / (prevLength * nextLength))
-    )
-
-    return (1 - cosine) / 2
-  })
-}
-
-function featureScores(points) {
-  const curvature = curvatureScores(points)
-
-  return points.map((point, index) => {
-    const windowSize = Math.max(2, Math.round(points.length * 0.04))
-    const neighbors = Array.from({ length: windowSize * 2 }, (_, offset) => {
-      return points[(index - windowSize + offset + points.length) % points.length]
-    })
-    const xs = neighbors.map((neighbor) => neighbor.x)
-    const ys = neighbors.map((neighbor) => neighbor.y)
-    const xRange = Math.max(...xs) - Math.min(...xs)
-    const yRange = Math.max(...ys) - Math.min(...ys)
-    const isXExtreme = point.x === Math.max(...xs) || point.x === Math.min(...xs)
-    const isYExtreme = point.y === Math.max(...ys) || point.y === Math.min(...ys)
-    const xExtreme = isXExtreme && xRange > 12 ? 0.8 : 0
-    const yExtreme = isYExtreme && yRange > 12 ? 0.8 : 0
-
-    return Math.min(2.4, curvature[index] + xExtreme + yExtreme)
-  })
-}
-
-function wrapOffset(offset, length) {
-  return ((offset % length) + length) % length
-}
-
-function offsetDistance(a, b, length) {
-  const direct = Math.abs(a - b)
-  return Math.min(direct, length - direct)
-}
-
-function pointAtOffset(item, offset, length) {
-  return item.getPointAt(wrapOffset(offset, length)) || item.bounds.center
-}
-
-function cornerScoreAtOffset(item, offset, length) {
-  const delta = Math.max(0.75, Math.min(8, length / 260))
-  const point = pointAtOffset(item, offset, length)
-  const prev = pointAtOffset(item, offset - delta, length)
-  const next = pointAtOffset(item, offset + delta, length)
-  const incoming = { x: point.x - prev.x, y: point.y - prev.y }
-  const outgoing = { x: next.x - point.x, y: next.y - point.y }
-  const incomingLength = Math.hypot(incoming.x, incoming.y) || 1
-  const outgoingLength = Math.hypot(outgoing.x, outgoing.y) || 1
-  const cosine = Math.max(
-    -1,
-    Math.min(1, (incoming.x * outgoing.x + incoming.y * outgoing.y) / (incomingLength * outgoingLength))
-  )
-
-  return (1 - cosine) / 2
-}
-
-function pushFeatureCandidate(candidates, offset, score, length, point = null) {
-  if (!Number.isFinite(offset)) return
-  candidates.push({ offset: wrapOffset(offset, length), score, point })
-}
-
-function segmentFeatureCandidates(item, length) {
-  if (!item.segments?.length) return []
-
-  const candidates = []
-
-  for (const segment of item.segments) {
-    const offset = item.getOffsetOf(segment.point)
-    const cornerScore = cornerScoreAtOffset(item, offset, length)
-    const hasIncomingHandle = Math.hypot(segment.handleIn?.x ?? 0, segment.handleIn?.y ?? 0) > 0.01
-    const hasOutgoingHandle = Math.hypot(segment.handleOut?.x ?? 0, segment.handleOut?.y ?? 0) > 0.01
-    const handleBreak = hasIncomingHandle !== hasOutgoingHandle ? 0.22 : 0
-    const lineJoin = !hasIncomingHandle && !hasOutgoingHandle ? 0.42 : 0
-
-    if (cornerScore + handleBreak + lineJoin >= 0.14) {
-      pushFeatureCandidate(
-        candidates,
-        offset,
-        Math.min(2.8, 1.35 + cornerScore + handleBreak + lineJoin),
-        length,
-        { x: segment.point.x, y: segment.point.y }
-      )
-    }
-  }
-
-  return candidates
-}
-
-function extremaFeatureCandidates(item, length, count) {
-  const sampleCount = Math.max(count * 4, 192)
-  const samples = Array.from({ length: sampleCount }, (_, index) => {
-    const offset = (length * index) / sampleCount
-    const point = pointAtOffset(item, offset, length)
-    return { offset, point }
-  })
-  const candidates = []
-  const extrema = [
-    samples.reduce((best, sample) => (sample.point.x < best.point.x ? sample : best), samples[0]),
-    samples.reduce((best, sample) => (sample.point.x > best.point.x ? sample : best), samples[0]),
-    samples.reduce((best, sample) => (sample.point.y < best.point.y ? sample : best), samples[0]),
-    samples.reduce((best, sample) => (sample.point.y > best.point.y ? sample : best), samples[0])
-  ]
-
-  extrema.forEach((sample) => pushFeatureCandidate(candidates, sample.offset, 1.7, length, sample.point))
-
-  for (let index = 0; index < samples.length; index += 1) {
-    const prev = samples[(index - 1 + samples.length) % samples.length].point
-    const current = samples[index].point
-    const next = samples[(index + 1) % samples.length].point
-    const isXExtreme = (current.x <= prev.x && current.x < next.x) || (current.x >= prev.x && current.x > next.x)
-    const isYExtreme = (current.y <= prev.y && current.y < next.y) || (current.y >= prev.y && current.y > next.y)
-
-    if (isXExtreme || isYExtreme) {
-      const cornerScore = cornerScoreAtOffset(item, samples[index].offset, length)
-      pushFeatureCandidate(
-        candidates,
-        samples[index].offset,
-        Math.min(2.4, 0.95 + cornerScore),
-        length,
-        samples[index].point
-      )
-    }
-  }
-
-  return candidates
-}
-
-function selectFeatureOffsets(candidates, length, count) {
-  const selected = []
-  const minimumGap = Math.max(0.5, length / (count * 1.55))
-  const maxFeatures = Math.min(Math.max(8, Math.round(count * 0.38)), count - 3)
-
-  for (const candidate of [...candidates].sort((a, b) => b.score - a.score)) {
-    const nearIndex = selected.findIndex((feature) => offsetDistance(feature.offset, candidate.offset, length) < minimumGap)
-
-    if (nearIndex >= 0) {
-      if (candidate.score > selected[nearIndex].score) selected[nearIndex] = candidate
-      continue
-    }
-
-    selected.push(candidate)
-    if (selected.length >= maxFeatures) break
-  }
-
-  return selected
-}
-
-function featurePreservingOffsets(item, length, count) {
-  const featureOffsets = selectFeatureOffsets([
-    ...segmentFeatureCandidates(item, length),
-    ...extremaFeatureCandidates(item, length, count)
-  ], length, count)
-  const offsets = featureOffsets.map((feature) => feature.offset)
-
-  while (offsets.length < count) {
-    if (!offsets.length) {
-      offsets.push(0)
-      continue
-    }
-
-    offsets.sort((a, b) => a - b)
-
-    let largestGap = -1
-    let insertAfter = 0
-
-    for (let index = 0; index < offsets.length; index += 1) {
-      const start = offsets[index]
-      const end = index === offsets.length - 1 ? offsets[0] + length : offsets[index + 1]
-      const gap = end - start
-
-      if (gap > largestGap) {
-        largestGap = gap
-        insertAfter = index
-      }
-    }
-
-    offsets.push(wrapOffset(offsets[insertAfter] + largestGap / 2, length))
-  }
-
-  return {
-    offsets: offsets.sort((a, b) => a - b),
-    features: featureOffsets
-  }
-}
-
-function sampleRing(pathData, count) {
-  const scope = new paper.PaperScope()
-  scope.setup(new scope.Size(canvasSize, canvasSize))
-
-  try {
-    const item = paperItemFromPath(scope, pathData)
-    const length = Math.max(item.length || 0, 1)
-    const sampled = featurePreservingOffsets(item, length, count)
-    const points = sampled.offsets.map((offset) => {
-      const exactFeature = sampled.features.find((feature) => offsetDistance(feature.offset, offset, length) < 0.001)
-      const point = exactFeature?.point ?? pointAtOffset(item, offset, length)
-      return { x: point.x, y: point.y }
-    })
-    const features = featureScores(points).map((score, index) => {
-      const boost = sampled.features.find((feature) => (
-        offsetDistance(feature.offset, sampled.offsets[index], length) < Math.max(0.5, length / (count * 2))
-      ))
-
-      return Math.max(score, boost?.score ?? 0)
-    })
-
-    return { points, features }
-  } catch {
-    const center = new paper.Point(canvasSize / 2, canvasSize / 2)
-    return sampleRing(circlePath(center, 1.5), count)
-  } finally {
-    scope.project.remove()
-  }
-}
-
-function alignRings(from, to) {
-  let best = { reversed: false, offset: 0, cost: Number.POSITIVE_INFINITY, points: to.points }
-
-  for (const reversed of [false, true]) {
-    const points = reversed ? [...to.points].reverse() : to.points
-
-    for (let offset = 0; offset < points.length; offset += 1) {
-      let cost = 0
-
-      for (let index = 0; index < from.points.length; index += 1) {
-        const targetIndex = (index + offset) % points.length
-        cost += pointDistanceSquared(from.points[index], points[targetIndex])
-      }
-
-      if (cost < best.cost) {
-        best = {
-          reversed,
-          offset,
-          cost,
-          points: from.points.map((_, index) => points[(index + offset) % points.length])
-        }
-      }
-    }
-  }
-
-  return best
-}
-
-function circularDistance(a, b, length) {
-  const direct = Math.abs(a - b)
-  return Math.min(direct, length - direct)
-}
-
-function nearestPointIndex(points, target) {
-  let bestIndex = 0
-  let bestDistance = Number.POSITIVE_INFINITY
-
-  points.forEach((point, index) => {
-    const distance = pointDistanceSquared(point, target)
-    if (distance < bestDistance) {
-      bestDistance = distance
-      bestIndex = index
-    }
-  })
-
-  return bestIndex
-}
-
-function extremaAnchorPairs(fromRing, toRing) {
-  const extremaTargets = (points) => ({
-    left: points.reduce((best, point) => (point.x < best.x ? point : best), points[0]),
-    right: points.reduce((best, point) => (point.x > best.x ? point : best), points[0]),
-    top: points.reduce((best, point) => (point.y < best.y ? point : best), points[0]),
-    bottom: points.reduce((best, point) => (point.y > best.y ? point : best), points[0])
-  })
-  const fromTargets = extremaTargets(fromRing.points)
-  const toTargets = extremaTargets(toRing.points)
-
-  return ['left', 'right', 'top', 'bottom']
-    .map((key) => ({
-      from: nearestPointIndex(fromRing.points, fromTargets[key]),
-      to: nearestPointIndex(toRing.points, toTargets[key])
-    }))
-    .filter((pair, index, pairs) => {
-      return pairs.findIndex((candidate) => candidate.from === pair.from && candidate.to === pair.to) === index
-    })
-}
-
-function pointsBetween(points, start, end) {
-  const result = []
-  let index = start
-
-  while (index !== end) {
-    result.push(points[index])
-    index = (index + 1) % points.length
-  }
-
-  return result
-}
-
-function resampleOpenPolyline(points, count) {
-  if (count <= 0) return []
-  if (points.length === 1) return Array.from({ length: count }, () => points[0])
-
-  const lengths = [0]
-  for (let index = 1; index < points.length; index += 1) {
-    lengths.push(lengths[index - 1] + Math.sqrt(pointDistanceSquared(points[index - 1], points[index])))
-  }
-
-  const total = lengths[lengths.length - 1] || 1
-
-  return Array.from({ length: count }, (_, sampleIndex) => {
-    const target = (total * sampleIndex) / Math.max(count - 1, 1)
-    let segment = 1
-    while (segment < lengths.length - 1 && lengths[segment] < target) segment += 1
-    const start = points[segment - 1]
-    const end = points[segment]
-    const segmentLength = Math.max(lengths[segment] - lengths[segment - 1], 1)
-    const t = (target - lengths[segment - 1]) / segmentLength
-
-    return {
-      x: start.x + (end.x - start.x) * t,
-      y: start.y + (end.y - start.y) * t
-    }
-  })
-}
-
-function alignRingsByAnchorPairs(fromRing, toPoints, pairs, anchorCost = 0) {
-  const sortedPairs = [...pairs].sort((a, b) => a.from - b.from)
-  const alignedFrom = []
-  const alignedTo = []
-
-  for (let index = 0; index < sortedPairs.length; index += 1) {
-    const nextIndex = (index + 1) % sortedPairs.length
-    const fromStart = sortedPairs[index].from
-    const fromEnd = sortedPairs[nextIndex].from
-    const toStart = sortedPairs[index].to
-    const toEnd = sortedPairs[nextIndex].to
-    const fromSpan = pointsBetween(fromRing.points, fromStart, fromEnd)
-    const toSpan = pointsBetween(toPoints, toStart, toEnd)
-    const segmentCount = Math.max(2, Math.round((fromSpan.length + toSpan.length) / 2))
-    const fromSegment = resampleOpenPolyline([...fromSpan, fromRing.points[fromEnd]], segmentCount)
-    const toSegment = resampleOpenPolyline([...toSpan, toPoints[toEnd]], segmentCount)
-
-    alignedFrom.push(...fromSegment.slice(0, -1))
-    alignedTo.push(...toSegment.slice(0, -1))
-  }
-
-  let cost = 0
-  for (let index = 0; index < alignedFrom.length; index += 1) {
-    cost += pointDistanceSquared(alignedFrom[index], alignedTo[index])
-  }
-
-  return {
-    reversed: false,
-    offset: 0,
-    cost: cost + anchorCost,
-    fromPoints: alignedFrom,
-    points: alignedTo,
-    anchors: sortedPairs.length
-  }
-}
-
-function alignRingsByExtrema(fromRing, toRing) {
-  const pairs = extremaAnchorPairs(fromRing, toRing)
-  if (pairs.length < 2) return alignRings(fromRing, toRing)
-  return alignRingsByAnchorPairs(fromRing, toRing.points, pairs)
-}
-
-function prominentAnchorIndices(ring) {
-  const points = ring.points
-  const extremaTargets = [
-    points.reduce((best, point) => (point.x < best.x ? point : best), points[0]),
-    points.reduce((best, point) => (point.x > best.x ? point : best), points[0]),
-    points.reduce((best, point) => (point.y < best.y ? point : best), points[0]),
-    points.reduce((best, point) => (point.y > best.y ? point : best), points[0])
-  ]
-  const anchorSet = new Set(extremaTargets.map((target) => nearestPointIndex(points, target)))
-  const minimumGap = Math.max(4, Math.floor(points.length / 18))
-  const cornerCandidates = ring.features
-    .map((score, index) => ({ score, index }))
-    .filter(({ score }) => score >= 0.58)
-    .sort((a, b) => b.score - a.score)
-
-  for (const candidate of cornerCandidates) {
-    const farEnough = [...anchorSet].every((anchor) => (
-      circularDistance(anchor, candidate.index, points.length) >= minimumGap
-    ))
-
-    if (farEnough) anchorSet.add(candidate.index)
-    if (anchorSet.size >= 10) break
-  }
-
-  return [...anchorSet].sort((a, b) => a - b)
-}
-
-function anchorPairCost(fromRing, toRing, fromAnchors, toAnchors, offset) {
-  let cost = 0
-
-  for (let index = 0; index < fromAnchors.length; index += 1) {
-    const fromIndex = fromAnchors[index]
-    const toIndex = toAnchors[(index + offset) % toAnchors.length]
-    const distance = pointDistanceSquared(fromRing.points[fromIndex], toRing.points[toIndex])
-    const featureDelta = fromRing.features[fromIndex] - toRing.features[toIndex]
-    cost += distance + featureDelta * featureDelta * 12000
-  }
-
-  return cost
-}
-
-function bestAnchorPairs(fromRing, toRing) {
-  const fromAll = prominentAnchorIndices(fromRing)
-  const toAll = prominentAnchorIndices(toRing)
-  const count = Math.min(fromAll.length, toAll.length, 8)
-
-  if (count < 2) return null
-
-  const strongest = (ring, anchors) => anchors
-    .map((index) => ({ index, score: ring.features[index] }))
-    .sort((a, b) => b.score - a.score)
-    .slice(0, count)
-    .map(({ index }) => index)
-    .sort((a, b) => a - b)
-
-  const fromAnchors = strongest(fromRing, fromAll)
-  let best = {
-    cost: Number.POSITIVE_INFINITY,
-    fromAnchors,
-    toAnchors: strongest(toRing, toAll),
-    toPoints: toRing.points
-  }
-
-  for (const reversed of [false, true]) {
-    const targetRing = reversed
-      ? { points: [...toRing.points].reverse(), features: [...toRing.features].reverse() }
-      : toRing
-    const targetAnchors = strongest(targetRing, prominentAnchorIndices(targetRing))
-
-    for (let offset = 0; offset < targetAnchors.length; offset += 1) {
-      const cost = anchorPairCost(fromRing, targetRing, fromAnchors, targetAnchors, offset)
-      if (cost < best.cost) {
-        best = {
-          cost,
-          fromAnchors,
-          toAnchors: fromAnchors.map((_, index) => targetAnchors[(index + offset) % targetAnchors.length]),
-          toPoints: targetRing.points
-        }
-      }
-    }
-  }
-
-  return best
-}
-
-function alignRingsByPointyAnchors(fromRing, toRing) {
-  const pairs = bestAnchorPairs(fromRing, toRing)
-  if (!pairs) return alignRings(fromRing, toRing)
-
-  return alignRingsByAnchorPairs(
-    fromRing,
-    pairs.toPoints,
-    pairs.fromAnchors.map((fromAnchor, index) => ({ from: fromAnchor, to: pairs.toAnchors[index] })),
-    pairs.cost
-  )
-}
-
-function curvatureAnchorIndices(ring) {
-  const curvature = curvatureScores(ring.points)
-  const minimumGap = Math.max(4, Math.floor(ring.points.length / 16))
-  const anchors = []
-
-  curvature
-    .map((score, index) => ({ score, index }))
-    .filter(({ score }) => score >= 0.22)
-    .sort((a, b) => b.score - a.score)
-    .forEach((candidate) => {
-      const farEnough = anchors.every((anchor) => (
-        circularDistance(anchor, candidate.index, ring.points.length) >= minimumGap
-      ))
-      if (farEnough && anchors.length < 10) anchors.push(candidate.index)
-    })
-
-  return anchors.sort((a, b) => a - b)
-}
-
-function bestCurvaturePairs(fromRing, toRing) {
-  const fromAnchors = curvatureAnchorIndices(fromRing)
-  const toAnchors = curvatureAnchorIndices(toRing)
-  const count = Math.min(fromAnchors.length, toAnchors.length, 8)
-
-  if (count < 2) return null
-
-  const strongest = (ring, anchors) => {
-    const curvature = curvatureScores(ring.points)
-    return anchors
-      .map((index) => ({ index, score: curvature[index] }))
-      .sort((a, b) => b.score - a.score)
-      .slice(0, count)
-      .map(({ index }) => index)
-      .sort((a, b) => a - b)
-  }
-
-  const fromStrong = strongest(fromRing, fromAnchors)
-  let best = {
-    cost: Number.POSITIVE_INFINITY,
-    fromAnchors: fromStrong,
-    toAnchors: strongest(toRing, toAnchors),
-    toPoints: toRing.points
-  }
-
-  for (const reversed of [false, true]) {
-    const targetRing = reversed
-      ? { points: [...toRing.points].reverse(), features: [...toRing.features].reverse() }
-      : toRing
-    const targetAnchors = strongest(targetRing, curvatureAnchorIndices(targetRing))
-
-    for (let offset = 0; offset < targetAnchors.length; offset += 1) {
-      const cost = anchorPairCost(fromRing, targetRing, fromStrong, targetAnchors, offset)
-      if (cost < best.cost) {
-        best = {
-          cost,
-          fromAnchors: fromStrong,
-          toAnchors: fromStrong.map((_, index) => targetAnchors[(index + offset) % targetAnchors.length]),
-          toPoints: targetRing.points
-        }
-      }
-    }
-  }
-
-  return best
-}
-
-function alignRingsByCurvature(fromRing, toRing) {
-  const pairs = bestCurvaturePairs(fromRing, toRing)
-  if (!pairs) return alignRings(fromRing, toRing)
-  return alignRingsByAnchorPairs(
-    fromRing,
-    pairs.toPoints,
-    pairs.fromAnchors.map((fromAnchor, index) => ({ from: fromAnchor, to: pairs.toAnchors[index] })),
-    pairs.cost
-  )
-}
-
-function normalizedPoints(points) {
-  const center = points.reduce(
-    (sum, point) => ({ x: sum.x + point.x / points.length, y: sum.y + point.y / points.length }),
-    { x: 0, y: 0 }
-  )
-  const averageRadius = points.reduce((sum, point) => (
-    sum + Math.hypot(point.x - center.x, point.y - center.y)
-  ), 0) / points.length || 1
-
-  return points.map((point) => ({
-    x: (point.x - center.x) / averageRadius,
-    y: (point.y - center.y) / averageRadius
-  }))
-}
-
-function alignRingsByProcrustes(fromRing, toRing) {
-  const normalizedFrom = normalizedPoints(fromRing.points)
-  let best = {
-    reversed: false,
-    offset: 0,
-    cost: Number.POSITIVE_INFINITY,
-    points: toRing.points
-  }
-
-  for (const reversed of [false, true]) {
-    const targetPoints = reversed ? [...toRing.points].reverse() : toRing.points
-    const normalizedTarget = normalizedPoints(targetPoints)
-
-    for (let offset = 0; offset < targetPoints.length; offset += 1) {
-      let cost = 0
-      for (let index = 0; index < normalizedFrom.length; index += 1) {
-        cost += pointDistanceSquared(normalizedFrom[index], normalizedTarget[(index + offset) % normalizedTarget.length])
-      }
-
-      if (cost < best.cost) {
-        best = {
-          reversed,
-          offset,
-          cost,
-          points: fromRing.points.map((_, index) => targetPoints[(index + offset) % targetPoints.length])
-        }
-      }
-    }
-  }
-
-  return best
-}
-
-function dtwAlign(fromPoints, toPoints, fromScores, toScores, options = {}) {
-  const rows = fromPoints.length
-  const cols = toPoints.length
-  const bandRadius = options.bandRatio ? Math.max(1, Math.ceil(Math.max(rows, cols) * options.bandRatio)) : null
-  const distanceWeight = options.distanceWeight ?? 1
-  const featureWeight = options.featureWeight ?? 4500
-  const warpPenalty = options.warpPenalty ?? 0
-  const costs = Array.from({ length: rows }, () => Array(cols).fill(Number.POSITIVE_INFINITY))
-  const previous = Array.from({ length: rows }, () => Array(cols).fill(null))
-
-  for (let row = 0; row < rows; row += 1) {
-    for (let col = 0; col < cols; col += 1) {
-      if (bandRadius !== null && Math.abs(row - col) > bandRadius) continue
-
-      const featureCost = fromScores && toScores ? Math.abs(fromScores[row] - toScores[col]) * featureWeight : 0
-      const local = pointDistanceSquared(fromPoints[row], toPoints[col]) * distanceWeight + featureCost
-      const candidates = [
-        [row - 1, col, row > 0 ? costs[row - 1][col] + warpPenalty : Number.POSITIVE_INFINITY],
-        [row, col - 1, col > 0 ? costs[row][col - 1] + warpPenalty : Number.POSITIVE_INFINITY],
-        [row - 1, col - 1, row > 0 && col > 0 ? costs[row - 1][col - 1] : Number.POSITIVE_INFINITY]
-      ]
-      const bestPrev = row === 0 && col === 0
-        ? null
-        : candidates.reduce((best, candidate) => (candidate[2] < best[2] ? candidate : best), candidates[0])
-
-      costs[row][col] = local + (bestPrev ? bestPrev[2] : 0)
-      previous[row][col] = bestPrev ? [bestPrev[0], bestPrev[1]] : null
-    }
-  }
-
-  const fromAligned = []
-  const toAligned = []
-  const pairs = []
-  let row = rows - 1
-  let col = cols - 1
-
-  if (!Number.isFinite(costs[row][col])) {
-    return {
-      cost: Number.POSITIVE_INFINITY,
-      fromPoints,
-      points: toPoints,
-      pairs: fromPoints.map((_, index) => [index, Math.min(index, toPoints.length - 1)])
-    }
-  }
-
-  while (row >= 0 && col >= 0) {
-    fromAligned.push(fromPoints[row])
-    toAligned.push(toPoints[col])
-    pairs.push([row, col])
-    const prev = previous[row][col]
-    if (!prev) break
-    row = prev[0]
-    col = prev[1]
-  }
-
-  return {
-    cost: costs[rows - 1][cols - 1],
-    fromPoints: fromAligned.reverse(),
-    points: toAligned.reverse(),
-    pairs: pairs.reverse()
-  }
-}
-
-function alignRingsByDtw(fromRing, toRing, options = {}) {
-  const config = typeof options === 'boolean' ? { useFeatures: options } : options
-  const useFeatures = config.useFeatures ?? true
-  let best = {
-    reversed: false,
-    offset: 0,
-    cost: Number.POSITIVE_INFINITY,
-    points: toRing.points,
-    fromPoints: fromRing.points
-  }
-  const offsetStep = config.offsetStep ?? 4
-  const sourceCostPoints = config.normalizeDistance ? normalizedPoints(fromRing.points) : fromRing.points
-
-  for (const reversed of [false, true]) {
-    const targetPoints = reversed ? [...toRing.points].reverse() : toRing.points
-    const targetFeatures = reversed ? [...toRing.features].reverse() : toRing.features
-    const targetCostPoints = config.normalizeDistance ? normalizedPoints(targetPoints) : targetPoints
-
-    for (let offset = 0; offset < targetPoints.length; offset += offsetStep) {
-      const rotatedPoints = targetPoints.map((_, index) => targetPoints[(index + offset) % targetPoints.length])
-      const rotatedCostPoints = targetCostPoints.map((_, index) => targetCostPoints[(index + offset) % targetCostPoints.length])
-      const rotatedFeatures = targetFeatures.map((_, index) => targetFeatures[(index + offset) % targetFeatures.length])
-      const alignment = dtwAlign(
-        sourceCostPoints,
-        rotatedCostPoints,
-        useFeatures ? fromRing.features : undefined,
-        useFeatures ? rotatedFeatures : undefined,
-        config
-      )
-
-      if (alignment.cost < best.cost) {
-        best = {
-          reversed,
-          offset,
-          cost: alignment.cost,
-          fromPoints: alignment.pairs.map(([fromIndex]) => fromRing.points[fromIndex]),
-          points: alignment.pairs.map(([, toIndex]) => rotatedPoints[toIndex])
-        }
-      }
-    }
-  }
-
-  return best
-}
-
-function tangentScore(points, index) {
-  const prev = points[(index - 1 + points.length) % points.length]
-  const next = points[(index + 1) % points.length]
-  return Math.atan2(next.y - prev.y, next.x - prev.x)
-}
-
-function angleDistance(a, b) {
-  const diff = Math.abs(a - b) % (Math.PI * 2)
-  return Math.min(diff, Math.PI * 2 - diff)
-}
-
-function alignRingsByHybrid(fromRing, toRing) {
-  const normalizedFrom = normalizedPoints(fromRing.points)
-  let best = { reversed: false, offset: 0, cost: Number.POSITIVE_INFINITY, points: toRing.points }
-
-  for (const reversed of [false, true]) {
-    const targetPoints = reversed ? [...toRing.points].reverse() : toRing.points
-    const targetFeatures = reversed ? [...toRing.features].reverse() : toRing.features
-    const normalizedTarget = normalizedPoints(targetPoints)
-
-    for (let offset = 0; offset < targetPoints.length; offset += 1) {
-      let cost = 0
-      for (let index = 0; index < fromRing.points.length; index += 1) {
-        const targetIndex = (index + offset) % targetPoints.length
-        const localDistance = pointDistanceSquared(normalizedFrom[index], normalizedTarget[targetIndex]) * 7000
-        const featureDelta = fromRing.features[index] - targetFeatures[targetIndex]
-        const tangentDelta = angleDistance(tangentScore(fromRing.points, index), tangentScore(targetPoints, targetIndex))
-        cost += localDistance + featureDelta * featureDelta * 8500 + tangentDelta * 350
-      }
-
-      if (cost < best.cost) {
-        best = {
-          reversed,
-          offset,
-          cost,
-          points: fromRing.points.map((_, index) => targetPoints[(index + offset) % targetPoints.length])
-        }
-      }
-    }
-  }
-
-  return best
 }
 
 function signedPolygonArea(points) {
@@ -1373,75 +593,6 @@ function signedPolygonArea(points) {
   }
 
   return area / 2
-}
-
-function rotatePoints(points, offset) {
-  return points.map((_, index) => points[(index + offset) % points.length])
-}
-
-function reverseRing(ring) {
-  return {
-    ...ring,
-    points: [...ring.points].reverse(),
-    features: [...ring.features].reverse()
-  }
-}
-
-function alignRingWinding(fromRing, toRing) {
-  const fromArea = signedPolygonArea(fromRing.points)
-  const toArea = signedPolygonArea(toRing.points)
-
-  if (!fromArea || !toArea || Math.sign(fromArea) === Math.sign(toArea)) return toRing
-  return reverseRing(toRing)
-}
-
-function normalizeAngle(angle) {
-  const circle = Math.PI * 2
-  return ((angle % circle) + circle) % circle
-}
-
-function circularAngleDistance(a, b) {
-  const direct = Math.abs(normalizeAngle(a) - normalizeAngle(b))
-  return Math.min(direct, Math.PI * 2 - direct)
-}
-
-function pointCenter(points) {
-  const xs = points.map((point) => point.x)
-  const ys = points.map((point) => point.y)
-
-  return {
-    x: (Math.min(...xs) + Math.max(...xs)) / 2,
-    y: (Math.min(...ys) + Math.max(...ys)) / 2
-  }
-}
-
-function radializeRing(ring) {
-  const center = pointCenter(ring.points)
-  const polarPoints = ring.points.map((point) => ({
-    point,
-    angle: normalizeAngle(Math.atan2(point.y - center.y, point.x - center.x)),
-    radius: Math.hypot(point.x - center.x, point.y - center.y)
-  }))
-  const points = Array.from({ length: ring.points.length }, (_, index) => {
-    const angle = (Math.PI * 2 * index) / ring.points.length
-    const nearest = polarPoints.reduce((best, candidate) => {
-      const distance = circularAngleDistance(candidate.angle, angle)
-      if (distance < best.distance) return { ...candidate, distance }
-      if (distance === best.distance && candidate.radius > best.radius) return { ...candidate, distance }
-      return best
-    }, { point: center, radius: 0, distance: Number.POSITIVE_INFINITY })
-
-    return {
-      x: center.x + Math.cos(angle) * nearest.radius,
-      y: center.y + Math.sin(angle) * nearest.radius
-    }
-  })
-
-  return {
-    ...ring,
-    points,
-    features: featureScores(points)
-  }
 }
 
 function orientation(a, b, c) {
@@ -1516,43 +667,6 @@ function selfIntersectionCount(points) {
   return count
 }
 
-function untanglePolygon(points, maxPasses = 24) {
-  const result = points.map((point) => ({ ...point }))
-
-  for (let pass = 0; pass < maxPasses; pass += 1) {
-    let changed = false
-
-    for (let aIndex = 0; aIndex < result.length && !changed; aIndex += 1) {
-      const aStart = result[aIndex]
-      const aEnd = result[(aIndex + 1) % result.length]
-
-      for (let bIndex = aIndex + 2; bIndex < result.length; bIndex += 1) {
-        if (aIndex === 0 && bIndex === result.length - 1) continue
-
-        const bStart = result[bIndex]
-        const bEnd = result[(bIndex + 1) % result.length]
-        if (
-          nearlySamePoint(aStart, bStart) ||
-          nearlySamePoint(aStart, bEnd) ||
-          nearlySamePoint(aEnd, bStart) ||
-          nearlySamePoint(aEnd, bEnd)
-        ) continue
-
-        if (segmentsIntersect(aStart, aEnd, bStart, bEnd)) {
-          const reversed = result.slice(aIndex + 1, bIndex + 1).reverse()
-          result.splice(aIndex + 1, bIndex - aIndex, ...reversed)
-          changed = true
-          break
-        }
-      }
-    }
-
-    if (!changed) break
-  }
-
-  return result
-}
-
 function interpolatePoints(fromPoints, toPoints, amount) {
   return fromPoints.map((point, index) => {
     const target = toPoints[index]
@@ -1561,373 +675,6 @@ function interpolatePoints(fromPoints, toPoints, amount) {
       y: point.y + (target.y - point.y) * amount
     }
   })
-}
-
-function normalizeAlignment(alignment, fromRing, label) {
-  const fromPoints = alignment.fromPoints ?? fromRing.points
-  const points = alignment.points
-  const length = Math.min(fromPoints.length, points.length)
-
-  return {
-    ...alignment,
-    label,
-    fromPoints: fromPoints.slice(0, length),
-    points: points.slice(0, length),
-    cost: alignment.cost ?? 0
-  }
-}
-
-function candidateAlignments(fromRing, toRing) {
-  const candidates = [
-    normalizeAlignment(alignRings(fromRing, toRing), fromRing, 'arc'),
-    normalizeAlignment(alignRingsByExtrema(fromRing, toRing), fromRing, 'extrema'),
-    normalizeAlignment(alignRingsByProcrustes(fromRing, toRing), fromRing, 'procrustes'),
-    normalizeAlignment(alignRingsByHybrid(fromRing, toRing), fromRing, 'hybrid'),
-    normalizeAlignment(alignRingsByWindingSafe(fromRing, toRing), fromRing, 'winding-safe'),
-    normalizeAlignment(alignRingsByDtw(fromRing, toRing, {
-      normalizeDistance: true,
-      useFeatures: true,
-      distanceWeight: 7200,
-      featureWeight: 1800,
-      warpPenalty: 900,
-      offsetStep: 2
-    }), fromRing, 'dtw-fit')
-  ]
-  const seen = new Set()
-
-  return candidates.filter((candidate) => {
-    const first = candidate.points[0] ?? { x: 0, y: 0 }
-    const key = `${candidate.label}:${candidate.points.length}:${Math.round(first.x)}:${Math.round(first.y)}`
-    if (seen.has(key)) return false
-    seen.add(key)
-    return candidate.points.length >= 3
-  })
-}
-
-function foldPenaltyForAlignment(alignment) {
-  const fromArea = signedPolygonArea(alignment.fromPoints)
-  const toArea = signedPolygonArea(alignment.points)
-  const fromSign = Math.sign(fromArea)
-  const toSign = Math.sign(toArea)
-  const minEndpointArea = Math.max(1, Math.min(Math.abs(fromArea), Math.abs(toArea)))
-  let penalty = 0
-  let maxIntersections = 0
-  let minAreaRatio = 1
-
-  if (fromSign && toSign && fromSign !== toSign) penalty += 900000000
-
-  for (const amount of [0.1, 0.125, 0.2, 0.25, 0.3, 0.375, 0.4, 0.5, 0.6, 0.625, 0.7, 0.75, 0.8, 0.875, 0.9]) {
-    const rawPoints = interpolatePoints(alignment.fromPoints, alignment.points, amount)
-    const rawIntersections = selfIntersectionCount(rawPoints)
-    const points = rawIntersections ? untanglePolygon(rawPoints) : rawPoints
-    const areaRatio = Math.abs(signedPolygonArea(points)) / minEndpointArea
-    const intersections = selfIntersectionCount(points)
-    minAreaRatio = Math.min(minAreaRatio, areaRatio)
-    maxIntersections = Math.max(maxIntersections, intersections)
-
-    if (rawIntersections) penalty += rawIntersections * 180000000
-    if (intersections) penalty += intersections * 360000000
-    if (areaRatio < 0.16) penalty += (0.16 - areaRatio) * 120000000
-  }
-
-  return { penalty, maxIntersections, minAreaRatio }
-}
-
-function foldSafetyStats(fromPoints, toPoints) {
-  const checkpoints = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]
-  let intersections = 0
-  let minimumArea = Number.POSITIVE_INFINITY
-
-  for (const amount of checkpoints) {
-    const points = interpolatePoints(fromPoints, toPoints, amount)
-    intersections += selfIntersectionCount(points)
-    minimumArea = Math.min(minimumArea, Math.abs(signedPolygonArea(points)))
-  }
-
-  return { intersections, minimumArea }
-}
-
-function foldSafeTravelLength(fromPoints, toPoints) {
-  return fromPoints.reduce((sum, point, index) => {
-    const target = toPoints[index]
-    return sum + Math.hypot(point.x - target.x, point.y - target.y)
-  }, 0)
-}
-
-function pointSpread(points) {
-  const xs = points.map((point) => point.x)
-  const ys = points.map((point) => point.y)
-
-  return Math.hypot(Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys)) || 1
-}
-
-function foldSafeTravelStats(fromPoints, toPoints) {
-  const distances = fromPoints.map((point, index) => {
-    const target = toPoints[index]
-    return Math.hypot(point.x - target.x, point.y - target.y)
-  })
-  const total = distances.reduce((sum, distance) => sum + distance, 0)
-  const max = Math.max(...distances)
-  const mean = total / distances.length
-  const variance = distances.reduce((sum, distance) => {
-    const delta = distance - mean
-    return sum + delta * delta
-  }, 0) / distances.length
-
-  return {
-    total,
-    max,
-    deviation: Math.sqrt(variance),
-    spread: Math.max(pointSpread(fromPoints), pointSpread(toPoints), 1)
-  }
-}
-
-function foldSafeCost(fromRing, toPoints, toFeatures) {
-  const normalizedFrom = normalizedPoints(fromRing.points)
-  const normalizedTo = normalizedPoints(toPoints)
-  const stats = foldSafetyStats(fromRing.points, toPoints)
-  const travel = foldSafeTravelStats(fromRing.points, toPoints)
-  const sourceArea = Math.abs(signedPolygonArea(fromRing.points))
-  const targetArea = Math.abs(signedPolygonArea(toPoints))
-  const minimumUsefulArea = Math.min(sourceArea, targetArea) * 0.025
-  let shapeCost = 0
-
-  for (let index = 0; index < fromRing.points.length; index += 1) {
-    const distance = pointDistanceSquared(normalizedFrom[index], normalizedTo[index])
-    const featureDelta = fromRing.features[index] - toFeatures[index]
-    const tangentDelta = angleDistance(tangentScore(fromRing.points, index), tangentScore(toPoints, index))
-    shapeCost += distance * 7200 + featureDelta * featureDelta * 1800 + tangentDelta * 220
-  }
-
-  return {
-    safe: stats.intersections === 0 && stats.minimumArea > minimumUsefulArea,
-    intersections: stats.intersections,
-    cost: (
-      shapeCost / fromRing.points.length +
-      travel.total * 0.16 +
-      travel.max * 2.2 +
-      travel.deviation * 1.2 +
-      Math.max(0, travel.max - travel.spread * 0.72) * 12 +
-      stats.intersections * 1_000_000 +
-      (stats.minimumArea <= minimumUsefulArea ? 120_000 : 0)
-    )
-  }
-}
-
-function alignRingsByWindingSafe(fromRing, toRing) {
-  let best = {
-    cost: Number.POSITIVE_INFINITY,
-    points: toRing.points,
-    fromPoints: fromRing.points
-  }
-  let bestUnsafe = best
-
-  for (let offset = 0; offset < toRing.points.length; offset += 1) {
-    const rotatedPoints = rotatePoints(toRing.points, offset)
-    const rotatedFeatures = rotatePoints(toRing.features, offset)
-    const candidate = foldSafeCost(fromRing, rotatedPoints, rotatedFeatures)
-    const next = {
-      offset,
-      cost: candidate.cost,
-      intersections: candidate.intersections,
-      fromPoints: fromRing.points,
-      points: rotatedPoints
-    }
-
-    if (candidate.safe && candidate.cost < best.cost) best = next
-
-    if (
-      !Number.isFinite(bestUnsafe.cost) ||
-      candidate.intersections < bestUnsafe.intersections ||
-      (candidate.intersections === bestUnsafe.intersections && candidate.cost < bestUnsafe.cost)
-    ) {
-      bestUnsafe = next
-    }
-  }
-
-  return Number.isFinite(best.cost) ? best : bestUnsafe
-}
-
-function alignRingsByDtwWinding(fromRing, toRing) {
-  const winding = alignRingsByWindingSafe(fromRing, toRing)
-  const costRing = {
-    points: winding.points,
-    features: featureScores(winding.points)
-  }
-  const alignment = dtwAlign(
-    normalizedPoints(fromRing.points),
-    normalizedPoints(costRing.points),
-    fromRing.features,
-    costRing.features,
-    {
-      useFeatures: true,
-      normalizeDistance: true,
-      distanceWeight: 7200,
-      featureWeight: 1800,
-      warpPenalty: 2600,
-      bandRatio: 0.16
-    }
-  )
-  const fromPoints = alignment.pairs.map(([fromIndex]) => fromRing.points[fromIndex])
-  const points = alignment.pairs.map(([, toIndex]) => costRing.points[toIndex])
-  const travel = foldSafeTravelStats(fromPoints, points)
-  const fold = foldPenaltyForAlignment({
-    fromPoints,
-    points,
-    cost: alignment.cost
-  })
-  const score = (
-    alignment.cost +
-    winding.cost * 0.42 +
-    travel.max * 3.8 +
-    travel.deviation * 1.6 +
-    fold.penalty
-  )
-
-  if (fold.maxIntersections > 0 || fold.minAreaRatio < 0.16) {
-    return {
-      ...winding,
-      cost: winding.cost + score
-    }
-  }
-
-  return {
-    ...winding,
-    cost: score,
-    fromPoints,
-    points,
-    anchors: alignment.pairs.length
-  }
-}
-
-function fitAlignmentScore(fromRing, alignment, options = {}) {
-  const fromPoints = alignment.fromPoints ?? fromRing.points
-  const toPoints = alignment.points
-  const normalizedFrom = normalizedPoints(fromPoints)
-  const normalizedTo = normalizedPoints(toPoints)
-  const fromFeatures = featureScores(fromPoints)
-  const toFeatures = featureScores(toPoints)
-  const travel = foldSafeTravelStats(fromPoints, toPoints)
-  const fold = foldPenaltyForAlignment({ fromPoints, points: toPoints, cost: alignment.cost })
-  let shapeCost = 0
-
-  for (let index = 0; index < fromPoints.length; index += 1) {
-    const targetIndex = Math.min(index, toPoints.length - 1)
-    const distance = pointDistanceSquared(normalizedFrom[index], normalizedTo[targetIndex])
-    const featureDelta = fromFeatures[index] - toFeatures[targetIndex]
-    const tangentDelta = angleDistance(tangentScore(fromPoints, index), tangentScore(toPoints, targetIndex))
-    shapeCost += distance * 5200 + featureDelta * featureDelta * 2600 + tangentDelta * 240
-  }
-
-  const spread = Math.max(travel.spread, 1)
-  const maxTravelPenalty = Math.max(0, travel.max - spread * 0.62) * 18
-  const areaPenalty = fold.minAreaRatio < 0.22 ? (0.22 - fold.minAreaRatio) * 350000 : 0
-
-  return {
-    score: (
-      shapeCost / fromPoints.length +
-      (alignment.cost ?? 0) * (options.alignmentWeight ?? 0.32) +
-      travel.total * 0.11 +
-      travel.max * 2.8 +
-      travel.deviation * 1.9 +
-      maxTravelPenalty +
-      fold.penalty +
-      areaPenalty
-    ),
-    fold,
-    travel
-  }
-}
-
-function alignRingsByFitShape(fromRing, toRing) {
-  const candidates = [
-    normalizeAlignment(alignRings(fromRing, toRing), fromRing, 'arc'),
-    normalizeAlignment(alignRingsByExtrema(fromRing, toRing), fromRing, 'extrema'),
-    normalizeAlignment(alignRingsByCurvature(fromRing, toRing), fromRing, 'curvature'),
-    normalizeAlignment(alignRingsByProcrustes(fromRing, toRing), fromRing, 'procrustes'),
-    normalizeAlignment(alignRingsByHybrid(fromRing, toRing), fromRing, 'hybrid'),
-    normalizeAlignment(alignRingsByWindingSafe(fromRing, toRing), fromRing, 'winding-safe')
-  ]
-  let best = null
-
-  for (const candidate of candidates) {
-    const scored = fitAlignmentScore(fromRing, candidate)
-    const safe = scored.fold.maxIntersections === 0 && scored.fold.minAreaRatio >= 0.22
-    const next = {
-      ...candidate,
-      cost: scored.score,
-      intersections: scored.fold.maxIntersections,
-      fitStrategy: candidate.label
-    }
-
-    if (!best || (safe && !best.safe) || (safe === best.safe && scored.score < best.cost)) {
-      best = { ...next, safe }
-    }
-  }
-
-  return best
-}
-
-function alignRingsByFitDtw(fromRing, toRing) {
-  const fitted = alignRingsByFitShape(fromRing, toRing)
-  const targetRing = {
-    points: fitted.points,
-    features: featureScores(fitted.points)
-  }
-  const alignment = dtwAlign(
-    normalizedPoints(fromRing.points),
-    normalizedPoints(targetRing.points),
-    fromRing.features,
-    targetRing.features,
-    {
-      useFeatures: true,
-      normalizeDistance: true,
-      distanceWeight: 6800,
-      featureWeight: 2400,
-      warpPenalty: 3400,
-      bandRatio: 0.14
-    }
-  )
-  const refined = normalizeAlignment({
-    ...fitted,
-    cost: alignment.cost,
-    fromPoints: alignment.pairs.map(([fromIndex]) => fromRing.points[fromIndex]),
-    points: alignment.pairs.map(([, toIndex]) => targetRing.points[toIndex]),
-    anchors: alignment.pairs.length
-  }, fromRing, 'fit-dtw')
-  const fittedScore = fitAlignmentScore(fromRing, fitted, { alignmentWeight: 0.18 })
-  const refinedScore = fitAlignmentScore(fromRing, refined, { alignmentWeight: 0.18 })
-  const refinedSafe = refinedScore.fold.maxIntersections === 0 && refinedScore.fold.minAreaRatio >= 0.22
-  const refinedTravelAcceptable = refinedScore.travel.max <= fittedScore.travel.max * 1.18 + 8
-
-  if (refinedSafe && refinedTravelAcceptable && refinedScore.score <= fittedScore.score * 1.08) {
-    return {
-      ...refined,
-      cost: refinedScore.score,
-      fitStrategy: `dtw-${fitted.fitStrategy ?? 'fit'}`
-    }
-  }
-
-  return {
-    ...fitted,
-    cost: fittedScore.score
-  }
-}
-
-function alignRingsByFoldSafe(fromRing, toRing) {
-  const best = alignRingsByWindingSafe(fromRing, toRing)
-  if (Number.isFinite(best.cost) && best.intersections === 0) return best
-
-  const radialFrom = radializeRing(fromRing)
-  const radialTo = radializeRing(toRing)
-  const radialStats = foldSafetyStats(radialFrom.points, radialTo.points)
-
-  return {
-    cost: foldSafeTravelLength(radialFrom.points, radialTo.points) * 0.18 + radialStats.intersections * 1_000_000,
-    fromPoints: radialFrom.points,
-    points: radialTo.points,
-    intersections: radialStats.intersections
-  }
 }
 
 function ringToPath(points) {
@@ -2228,144 +975,110 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
   }
 }
 
-function buildPointInterpolator(from, to, requestedMapping, context = null) {
-  const pointMapping = requestedMapping
+// Evenly spaced points round a closed polyline.
+function resampleClosed(points, count) {
+  const lengths = [0]
+  for (let index = 0; index < points.length; index += 1) {
+    const a = points[index]
+    const b = points[(index + 1) % points.length]
+    lengths.push(lengths[index] + Math.hypot(b.x - a.x, b.y - a.y))
+  }
+  const total = lengths[points.length]
+  if (!(total > 0)) return Array.from({ length: count }, () => ({ x: points[0].x, y: points[0].y }))
+  let segment = 0
+  return Array.from({ length: count }, (_, sample) => {
+    const target = (total * sample) / count
+    while (segment < points.length - 1 && lengths[segment + 1] < target) segment += 1
+    const a = points[segment]
+    const b = points[(segment + 1) % points.length]
+    const span = lengths[segment + 1] - lengths[segment]
+    const t = span > 0 ? (target - lengths[segment]) / span : 0
+    return { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t }
+  })
+}
 
-  if (isSkeletonMapping(pointMapping)) {
-    const curved = pointMapping === 'skeleton-curves'
-    let aligned = alignBySkeletonCorners(from, to, context, curved)
-    const fallback = aligned?.folds === 0
-      ? null
-      : buildPointInterpolator(from, to, 'dtw-winding')
-
-    // Where the resampled-polygon fallback would take over (no anchors, or
-    // anchors that fold more than it does), prefer the best-turn mapping: it
-    // keeps both end shapes exact, so nothing snaps at 0% or 100%.
-    if (fallback && (!aligned || aligned.folds > (fallback.folds ?? 0))) {
-      const turned = alignBySkeletonCorners(from, to, context, curved, true)
-      if (turned && turned.folds <= (fallback.folds ?? 0)) aligned = turned
-    }
-
-    if (aligned && (!fallback || aligned.folds <= (fallback.folds ?? 0))) {
-      return {
-        cost: aligned.cost / aligned.fromPoints.length,
-        anchors: aligned.anchors,
-        folds: aligned.folds,
-        skeleton: true,
-        debug: aligned,
-        curves: Boolean(curved && aligned.curves),
-        interpolate: curved && aligned.curves
-          ? (amount) => curvesToPath(interpolateCurves(aligned.curves, amount))
-          : (amount) => ringToPath(interpolatePoints(aligned.fromPoints, aligned.points, amount))
+// Last resort for contours the skeleton mapping cannot handle at all (a dot
+// that appears from nothing, a degenerate speck): both outlines resampled
+// evenly, running the same way round, at the turn that moves them least.
+function resampledFallback(from, to) {
+  try {
+    const points = (part) => skeletonContextForGlyph({ outers: [part], holes: [] })?.analysis.contours[0]?.points ?? []
+    let a = points(from)
+    let b = points(to)
+    if (a.length < 3 || b.length < 3) throw new Error('degenerate contour')
+    if (Math.sign(signedPolygonArea(a)) !== Math.sign(signedPolygonArea(b))) b = [...b].reverse()
+    a = resampleClosed(a, pointCount)
+    b = resampleClosed(b, pointCount)
+    let best = 0
+    let bestCost = Infinity
+    for (let offset = 0; offset < pointCount; offset += 1) {
+      let cost = 0
+      for (let index = 0; index < pointCount && cost < bestCost; index += 1) {
+        const other = b[(index + offset) % pointCount]
+        cost += (a[index].x - other.x) ** 2 + (a[index].y - other.y) ** 2
+      }
+      if (cost < bestCost) {
+        bestCost = cost
+        best = offset
       }
     }
-
-    return { ...fallback, skeleton: false }
-  }
-
-  if (pointMapping === 'flubber') {
+    const turned = a.map((_, index) => b[(index + best) % pointCount])
+    return {
+      cost: bestCost / pointCount,
+      anchors: null,
+      folds: null,
+      skeleton: false,
+      curves: false,
+      interpolate: (amount) => ringToPath(interpolatePoints(a, turned, amount))
+    }
+  } catch {
     return {
       cost: null,
       anchors: null,
-      interpolate: interpolate(from.d, to.d, { maxSegmentLength: 10 })
-    }
-  }
-
-  const fromRing = sampleRing(from.d, pointCount)
-  const toRing = alignRingWinding(fromRing, sampleRing(to.d, pointCount))
-  const aligned = (() => {
-    switch (pointMapping) {
-      case 'feature':
-        return alignRingsByPointyAnchors(fromRing, toRing)
-      case 'curvature':
-        return alignRingsByCurvature(fromRing, toRing)
-      case 'extrema':
-        return alignRingsByExtrema(fromRing, toRing)
-      case 'procrustes':
-        return alignRingsByProcrustes(fromRing, toRing)
-      case 'dtw':
-        return alignRingsByDtw(fromRing, toRing)
-      case 'dtw-feature':
-        return alignRingsByDtw(fromRing, toRing, {
-          useFeatures: true,
-          featureWeight: 6500,
-          offsetStep: 2
-        })
-      case 'dtw-balanced':
-        return alignRingsByDtw(fromRing, toRing, {
-          useFeatures: true,
-          featureWeight: 3600,
-          warpPenalty: 1200,
-          offsetStep: 2
-        })
-      case 'dtw-tight':
-        return alignRingsByDtw(fromRing, toRing, {
-          useFeatures: true,
-          featureWeight: 4200,
-          warpPenalty: 2400,
-          bandRatio: 0.18,
-          offsetStep: 1
-        })
-      case 'dtw-shape':
-        return alignRingsByDtw(fromRing, toRing, {
-          normalizeDistance: true,
-          useFeatures: true,
-          distanceWeight: 7200,
-          featureWeight: 1800,
-          warpPenalty: 500,
-          offsetStep: 2
-        })
-      case 'dtw-winding':
-        return alignRingsByDtwWinding(fromRing, toRing)
-      case 'fit-shape':
-        return alignRingsByFitShape(fromRing, toRing)
-      case 'fit-dtw':
-        return alignRingsByFitDtw(fromRing, toRing)
-      case 'winding-safe':
-        return alignRingsByWindingSafe(fromRing, toRing)
-      case 'fold-safe':
-        return alignRingsByFoldSafe(fromRing, toRing)
-      case 'hybrid':
-        return alignRingsByHybrid(fromRing, toRing)
-      case 'arc':
-      default:
-        return alignRings(fromRing, toRing)
-    }
-  })()
-  const fromPoints = aligned.fromPoints ?? fromRing.points
-  const repairFolds = pointMapping === 'fold-safe' ||
-    pointMapping === 'winding-safe' ||
-    pointMapping === 'dtw-winding' ||
-    pointMapping === 'fit-shape' ||
-    pointMapping === 'fit-dtw'
-
-  return {
-    cost: aligned.cost / fromPoints.length,
-    anchors: aligned.anchors ?? null,
-    folds: requestedMapping === 'dtw-winding' ? alignmentFoldCount(fromPoints, aligned.points) : null,
-    interpolate: (amount) => {
-      const points = fromPoints.map((point, index) => {
-        const target = aligned.points[index]
-        return {
-          x: point.x + (target.x - point.x) * amount,
-          y: point.y + (target.y - point.y) * amount
-        }
-      })
-
-      return ringToPath(repairFolds && selfIntersectionCount(points) ? untanglePolygon(points) : points)
+      folds: null,
+      skeleton: false,
+      curves: false,
+      interpolate: (amount) => (amount < 0.5 ? from.d : to.d)
     }
   }
 }
 
-function buildCompoundGlyphInterpolator(from, to, pointMapping, options = {}) {
-  const structured = isSkeletonMapping(pointMapping) ? planGlyphStructure(from, to, options.align) : null
+// One pair of contours. options.polyline draws the in-between outline as a
+// polygon through the matched points instead of blended curves (kept for
+// tests and debugging; the app always uses curves).
+function buildPointInterpolator(from, to, context = null, options = {}) {
+  const curved = !options.polyline
+  let aligned = alignBySkeletonCorners(from, to, context, curved)
+
+  // No usable anchors, or anchors that fold on the way: try the best-turn
+  // mapping, which also reproduces both end shapes exactly.
+  if (!aligned || aligned.folds > 0) {
+    const turned = alignBySkeletonCorners(from, to, context, curved, true)
+    if (turned && (!aligned || turned.folds < aligned.folds)) aligned = turned
+  }
+  if (!aligned) return resampledFallback(from, to)
+
+  return {
+    cost: aligned.cost / aligned.fromPoints.length,
+    anchors: aligned.anchors,
+    folds: aligned.folds,
+    skeleton: true,
+    debug: aligned,
+    curves: Boolean(curved && aligned.curves),
+    interpolate: curved && aligned.curves
+      ? (amount) => curvesToPath(interpolateCurves(aligned.curves, amount))
+      : (amount) => ringToPath(interpolatePoints(aligned.fromPoints, aligned.points, amount))
+  }
+}
+
+function buildCompoundGlyphInterpolator(from, to, options = {}) {
+  const pointMapping = 'skeleton-curves'
+  const structured = planGlyphStructure(from, to, options.align)
   const outerMatches = structured?.outerMatches ?? matchShapeParts(from.outers, to.outers)
   const holeMatches = structured?.holeMatches ?? matchShapeParts(from.holes, to.holes)
-  const context = structured?.context ?? (isSkeletonMapping(pointMapping)
-    ? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
-    : null)
-  const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping, context))
-  const holeInterpolators = holeMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping, context))
+  const context = structured?.context ?? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
+  const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, context, options))
+  const holeInterpolators = holeMatches.map((match) => buildPointInterpolator(match.from, match.to, context, options))
   const costs = [...outerInterpolators, ...holeInterpolators]
     .map((interpolator) => interpolator.cost)
     .filter((cost) => typeof cost === 'number')
@@ -2404,21 +1117,28 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping, options = {}) {
       skeletonPartCount: context
         ? [...outerInterpolators, ...holeInterpolators].filter((interpolator) => interpolator.skeleton).length
         : null,
-      curvePartCount: pointMapping === 'skeleton-curves'
-        ? [...outerInterpolators, ...holeInterpolators].filter((interpolator) => interpolator.curves).length
-        : null,
+      curvePartCount: [...outerInterpolators, ...holeInterpolators].filter((interpolator) => interpolator.curves).length,
       partCount: outerInterpolators.length + holeInterpolators.length,
-      pointCount: pointMapping === 'flubber' ? null : pointCount,
+      pointCount,
       anchorCount: anchors.length ? Math.round(anchors.reduce((sum, count) => sum + count, 0) / anchors.length) : null,
       averageCost: costs.length ? costs.reduce((sum, cost) => sum + cost, 0) / costs.length : null
     }
   }
 }
 
-// options.align = { xOffset, yOffset, xScale, yScale } (skeleton mappers only):
-// fit that part of the placement of each glyph of `to` over its partner in
-// `from` on their centre lines before anything is matched.
-export function buildTextInterpolator(from, to, morphMode = 'union', pointMapping = 'flubber', options = {}) {
+// options.align = { xOffset, yOffset, xScale, yScale, method }: fit that part
+// of the placement of each glyph of `to` over its partner in `from` on their
+// centre lines before anything is matched.
+// options.polyline: polygon output instead of curves (tests / debugging).
+// Older callers passed (from, to, contourMode, mapper, options); the two
+// strings are ignored, except that 'skeleton-corners' selects polyline output.
+export function buildTextInterpolator(from, to, ...rest) {
+  const legacyMapper = rest.find((value) => typeof value === 'string' && value.startsWith('skeleton-'))
+  const options = {
+    ...(legacyMapper === 'skeleton-corners' ? { polyline: true } : {}),
+    ...(rest.find((value) => value && typeof value === 'object') ?? {})
+  }
+  const pointMapping = 'skeleton-curves'
   const count = Math.max(from.glyphs.length, to.glyphs.length)
   const interpolators = Array.from({ length: count }, (_, index) => {
     const sourceGlyph = from.glyphs[index]
@@ -2428,12 +1148,7 @@ export function buildTextInterpolator(from, to, morphMode = 'union', pointMappin
 
     if (!fromGlyph || !toGlyph) throw new Error('No glyph available for interpolation')
 
-    return buildCompoundGlyphInterpolator(
-      normalizeGlyph(fromGlyph.d, morphMode),
-      normalizeGlyph(toGlyph.d, morphMode),
-      pointMapping,
-      options
-    )
+    return buildCompoundGlyphInterpolator(normalizeGlyph(fromGlyph.d), normalizeGlyph(toGlyph.d), options)
   })
   const average = (values) => {
     const numeric = values.filter((value) => typeof value === 'number')
@@ -2444,17 +1159,13 @@ export function buildTextInterpolator(from, to, morphMode = 'union', pointMappin
     interpolate: (amount) => ({
       glyphs: interpolators.map((interpolator) => interpolator.interpolate(amount))
     }),
-    debug: isSkeletonMapping(pointMapping) ? interpolators.map((interpolator) => interpolator.debug) : null,
+    debug: interpolators.map((interpolator) => interpolator.debug),
     diagnostics: {
       mapper: pointMapping,
-      skeletonPartCount: isSkeletonMapping(pointMapping)
-        ? interpolators.reduce((sum, interpolator) => sum + (interpolator.diagnostics.skeletonPartCount ?? 0), 0)
-        : null,
-      curvePartCount: pointMapping === 'skeleton-curves'
-        ? interpolators.reduce((sum, interpolator) => sum + (interpolator.diagnostics.curvePartCount ?? 0), 0)
-        : null,
+      skeletonPartCount: interpolators.reduce((sum, interpolator) => sum + (interpolator.diagnostics.skeletonPartCount ?? 0), 0),
+      curvePartCount: interpolators.reduce((sum, interpolator) => sum + (interpolator.diagnostics.curvePartCount ?? 0), 0),
       partCount: interpolators.reduce((sum, interpolator) => sum + interpolator.diagnostics.partCount, 0),
-      pointCount: pointMapping === 'flubber' ? null : pointCount,
+      pointCount,
       anchorCount: average(interpolators.map((interpolator) => interpolator.diagnostics.anchorCount)),
       averageCost: average(interpolators.map((interpolator) => interpolator.diagnostics.averageCost))
     }

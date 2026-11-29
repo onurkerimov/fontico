@@ -10,7 +10,6 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "flubber": "^0.4.2",
     "lucide-react": "^1.17.0",
     "opentype.js": "^2.0.0",
     "paper": "^0.12.18",
@@ -19,7 +18,6 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/flubber": "^0.4.0",
     "@types/node": "^24.12.3",
     "@types/opentype.js": "^1.3.10",
     "@types/react": "^19.2.14",

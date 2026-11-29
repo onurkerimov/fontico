@@ -93,10 +93,8 @@ function nearest(points, target) {
   return Math.min(...points.map((point) => Math.hypot(point.x - target.x, point.y - target.y)))
 }
 
-test('skeleton-corners mapper is offered in the UI options', () => {
-  assert.ok(pointMappingOptions.some((option) => (
-    option.value === 'skeleton-corners' && option.label === 'Skeleton corners'
-  )))
+test('skeleton-curves is the only mapper left', () => {
+  assert.deepEqual(pointMappingOptions.map((option) => option.value), ['skeleton-curves'])
 })
 
 test('detectCorners finds convex and concave corners and ignores smooth curves', () => {
@@ -234,7 +232,7 @@ test('skeleton-corners mapper produces valid frames end to end', () => {
 
   for (const mode of ['union', 'raw']) {
     const interpolator = buildTextInterpolator(serif, sans, mode, 'skeleton-corners')
-    assert.equal(interpolator.diagnostics.mapper, 'skeleton-corners')
+    assert.equal(interpolator.diagnostics.mapper, 'skeleton-curves')
     assert.ok(interpolator.diagnostics.skeletonPartCount >= 1, 'stem should use the skeleton mapping')
 
     for (const amount of [0, 10, 25, 50, 75, 90, 100]) {
