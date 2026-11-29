@@ -612,6 +612,9 @@ function extractGraph(image, width, distance) {
 
 function pruneGraph(nodes, initialBranches, width, distance) {
   let branches = initialBranches.map((branch) => ({ ...branch, alive: true }))
+  // Free ends of the spurs that get dropped: the glyph does have a (small)
+  // stroke end there, it just is not part of the centre line.
+  const pruned = []
   const radiusOf = (branch) => median(branch.pixels.map((pixel) => distance[pixel]))
 
   for (let round = 0; round < 12; round += 1) {
@@ -655,7 +658,10 @@ function pruneGraph(nodes, initialBranches, width, distance) {
       const outerRadius = outer.length ? outer.reduce((sum, value) => sum + value, 0) / outer.length : 0
       const stub = length < reference * 1.5 + 1.5
       const serif = length < reference * 3.6 + 1.5 && outerRadius < reference * 0.55
-      if (stub || serif) drop.push(index)
+      if (stub || serif) {
+        drop.push(index)
+        pruned.push(ordered[ordered.length - 1])
+      }
     })
 
     for (const index of drop) branches[index].alive = false
@@ -697,7 +703,7 @@ function pruneGraph(nodes, initialBranches, width, distance) {
     if (branches.length > 4000) break
   }
 
-  return branches.filter((branch) => branch.alive)
+  return { branches: branches.filter((branch) => branch.alive), pruned }
 }
 
 // Builds the centre line of a glyph.
@@ -713,7 +719,7 @@ export function buildSkeleton(contours, overrides = {}) {
   const { grid, width, height, cell, originX, originY, size } = raster
   const distance = chamferDistance(grid, width, height)
   const thinned = thin(grid, width, height)
-  const rawBranches = extractGraph(thinned, width, distance)
+  const { branches: rawBranches, pruned } = extractGraph(thinned, width, distance)
   if (!rawBranches.length) return null
 
   const toWorld = (pixel) => ({
@@ -814,7 +820,7 @@ export function buildSkeleton(contours, overrides = {}) {
     if (branch.terminalEnd) tipAt(branch.points[count - 1], branch.points[count - 1 - back])
   }
 
-  return { branches, terminals, frame, cell, size, bounds: { x1, y1, x2, y2 } }
+  return { branches, terminals, prunedTips: pruned.map(toWorld), frame, cell, size, bounds: { x1, y1, x2, y2 } }
 }
 
 function normalizeToFrame(point, frame) {
@@ -1158,6 +1164,7 @@ function clampVector(vector, limit) {
 // Cost of pairing two features by their skeleton-relative descriptors.
 export function featureCost(from, to, branchMap = null, overrides = {}) {
   if (from.kind !== to.kind || from.kind === 'soft') return Infinity
+  if (from.retracts || to.retracts) return Infinity
   const weights = { ...DEFAULTS.weights, ...(overrides.weights ?? {}) }
   const a = from.skeleton
   const b = to.skeleton
@@ -1294,6 +1301,145 @@ function nearestOnPolyline(points, target) {
   return best
 }
 
+// Free stroke ends of `glyph` with nothing comparable in `other`: no stroke
+// end of the other glyph sits anywhere near the same place in its frame while
+// heading a compatible way. Deliberately strict, because a stroke end that is
+// only displaced (a tail that curls a little further) should be morphed, not
+// retracted.
+export function unmatchedStrokeEnds(glyph, other, reach = 0.45) {
+  const theirs = (other.skeleton?.terminals ?? []).map((tip) => ({ tip, norm: normalizeToFrame(tip.point, other.frame) }))
+  // Serif-like spurs are pruned from the centre line, but a stroke that ends
+  // in one on the other glyph is still a stroke end there.
+  const spurs = (other.skeleton?.prunedTips ?? []).map((point) => normalizeToFrame(point, other.frame))
+  return (glyph.skeleton?.terminals ?? []).filter((tip) => {
+    const norm = normalizeToFrame(tip.point, glyph.frame)
+    if (spurs.some((spur) => Math.hypot(spur.x - norm.x, spur.y - norm.y) < reach)) return false
+    return !theirs.some((entry) => (
+      Math.hypot(entry.norm.x - norm.x, entry.norm.y - norm.y) < reach &&
+      entry.tip.direction.x * tip.direction.x + entry.tip.direction.y * tip.direction.y > -0.2
+    ))
+  })
+}
+
+// The stretch of outline that belongs to one free-ended stroke: both of its
+// sides and its cap, from where it leaves the junction on one side to where it
+// rejoins it on the other. Found by asking, along every contour, which stroke
+// of the centre line each outline point is closest to.
+function strokeStretch(glyph, tip) {
+  const branches = glyph.skeleton.branches
+  const nearestBranch = (point) => {
+    let best = -1
+    let bestDistance = Infinity
+    for (const branch of branches) {
+      for (const candidate of branch.points) {
+        const distance = (candidate.x - point.x) ** 2 + (candidate.y - point.y) ** 2
+        if (distance < bestDistance) {
+          bestDistance = distance
+          best = branch.id
+        }
+      }
+    }
+    return best
+  }
+  const step = Math.max((glyph.size || 1) / 150, 1e-6)
+  let found = null
+
+  glyph.contours.forEach((contour, contourIndex) => {
+    if (!(contour.total > step * 8)) return
+    const count = Math.max(8, Math.min(600, Math.round(contour.total / step)))
+    const owned = []
+    let closest = -1
+    let closestDistance = Infinity
+    for (let index = 0; index < count; index += 1) {
+      const point = pointAtArc(contour.points, contour.cum, (contour.total * index) / count)
+      owned.push(nearestBranch(point) === tip.branch)
+      const distance = Math.hypot(point.x - tip.point.x, point.y - tip.point.y)
+      if (owned[index] && distance < closestDistance) {
+        closestDistance = distance
+        closest = index
+      }
+    }
+    if (closest < 0 || (found && found.distance <= closestDistance)) return
+    let first = closest
+    let last = closest
+    let length = 1
+    while (length < count && owned[(first - 1 + count) % count]) {
+      first = (first - 1 + count) % count
+      length += 1
+    }
+    while (length < count && owned[(last + 1) % count]) {
+      last = (last + 1) % count
+      length += 1
+    }
+    if (length >= count * 0.45 || length < 3) return
+    // Ends sit half a step outside the run; a sharp vertex there (the crotch
+    // where the stroke leaves the junction) is the exact place.
+    const snap = (arc) => {
+      let best = arc
+      let bestDistance = (contour.total / count) * 1.5
+      for (const sharp of contour.sharp) {
+        const distance = arcDistance(sharp, arc, contour.total)
+        if (distance < bestDistance) {
+          bestDistance = distance
+          best = sharp
+        }
+      }
+      return ((best % contour.total) + contour.total) % contour.total
+    }
+    found = {
+      distance: closestDistance,
+      contour: contourIndex,
+      start: snap((contour.total * (first - 0.5)) / count),
+      end: snap((contour.total * (last + 0.5)) / count)
+    }
+  })
+  return found
+}
+
+// A stroke that only one of the two glyphs has (the arch of a two-storey "a"
+// against a one-storey one, the stub left when a loop is opened) cannot be
+// laid on anything. Its stretch of outline is marked to shrink into the point
+// where it meets the rest of the glyph, and its corners are kept out of the
+// matching, so the other outline is not bent to follow it. Returns what was
+// marked: [{ side, contour, start, end, tip }].
+export function markUnmatchedStrokes(fromGlyph, toGlyph) {
+  const marked = []
+  for (const [side, glyph, other] of [['from', fromGlyph, toGlyph], ['to', toGlyph, fromGlyph]]) {
+    for (const contour of glyph.contours) {
+      contour.detours = []
+      for (const feature of contour.features) feature.retracts = false
+    }
+    if (!glyph.skeleton || !other.skeleton) continue
+    const total = glyph.skeleton.branches.reduce((sum, branch) => sum + branch.length, 0)
+    for (const tip of unmatchedStrokeEnds(glyph, other)) {
+      const branch = glyph.skeleton.branches.find((candidate) => candidate.id === tip.branch)
+      // Never the main stroke of a glyph, and never a stroke that is all there is.
+      if (!branch || glyph.skeleton.branches.length < 2 || branch.length > total * 0.5) continue
+      // Short ends are too easily a matter of how the centre line was pruned
+      // (a tail or a stem top that the other glyph has as a serif); those are
+      // left to the ordinary matching.
+      if (branch.length < (glyph.size || 1) * 0.22) continue
+      const stretch = strokeStretch(glyph, tip)
+      if (!stretch) continue
+      const contour = glyph.contours[stretch.contour]
+      const length = spanLength(stretch.start, stretch.end, contour.total)
+      if (!(length > 0) || length > contour.total * 0.5) continue
+      const inside = (arc) => {
+        let offset = arc - stretch.start
+        if (offset < 0) offset += contour.total
+        return offset > 1e-6 && offset < length - 1e-6
+      }
+      if (contour.detours.some((detour) => inside(detour.start) || inside(detour.end))) continue
+      contour.detours.push({ start: stretch.start, end: stretch.end })
+      for (const feature of contour.features) {
+        if (inside(feature.arc)) feature.retracts = true
+      }
+      marked.push({ side, contour: stretch.contour, start: stretch.start, end: stretch.end, tip: tip.point })
+    }
+  }
+  return marked
+}
+
 // A counter with no partner: does the other glyph have a free stroke end
 // where this glyph's loop runs closed? Then the loop opens there, cut across
 // its stroke at the thinnest nearby spot. Otherwise the counter shrinks to a
@@ -1389,7 +1535,10 @@ export function planStructure(fromGlyph, toGlyph) {
     for (const to of toHoles) {
       const cost = 2 * Math.hypot(from.norm.x - to.norm.x, from.norm.y - to.norm.y) +
         0.5 * (Math.abs(from.width - to.width) + Math.abs(from.height - to.height))
-      if (cost < 0.6) candidates.push({ from, to, cost })
+      // Generous on purpose: a counter that has any plausible partner should
+      // keep it (a one-storey bowl and the lower bowl of a two-storey form)
+      // rather than be cut open.
+      if (cost < 1.3) candidates.push({ from, to, cost })
     }
   }
 
@@ -1715,6 +1864,24 @@ export function spanWarp(from, fromStart, fromLength, to, toStart, toLength, cel
     if (list.length && start < list[list.length - 1].end) continue
     list.push({ start, end })
   }
+  // Stretches of outline that belong to a stroke the other glyph lacks are
+  // detours by definition, whatever direction they travel in.
+  const forced = (shape, start, length, list) => {
+    for (const stretch of shape.detours ?? []) {
+      let offset = stretch.start - start
+      if (offset < 0) offset += shape.total
+      const size = spanLength(stretch.start, stretch.end, shape.total)
+      if (offset < -1e-9 || offset + size > length + 1e-6) continue
+      const detour = { start: offset / length, end: Math.min(1, (offset + size) / length) }
+      for (let index = list.length - 1; index >= 0; index -= 1) {
+        if (list[index].start < detour.end && list[index].end > detour.start) list.splice(index, 1)
+      }
+      list.push(detour)
+    }
+    list.sort((x, y) => x.start - y.start)
+  }
+  forced(from, fromStart, fromLength, detours[4])
+  forced(to, toStart, toLength, detours[5])
   const skipped = (list) => list.reduce((sum, detour) => sum + detour.end - detour.start, 0)
   const rest = { 4: 1 - skipped(detours[4]), 5: 1 - skipped(detours[5]) }
   if (!(rest[4] > 0.05) || !(rest[5] > 0.05)) return identity
@@ -2099,7 +2266,7 @@ export function pairSpanCorners(from, to, pairs, { reach = 0.2 } = {}) {
         return { feature, featureIndex, fraction: offset / length, offset }
       })
       .filter((entry) => (
-        entry.feature.kind !== 'extremum' && !used.has(entry.featureIndex) &&
+        entry.feature.kind !== 'extremum' && !entry.feature.retracts && !used.has(entry.featureIndex) &&
         entry.offset > 1e-6 && entry.offset < length - 1e-6
       ))
       .sort((a, b) => a.fraction - b.fraction)

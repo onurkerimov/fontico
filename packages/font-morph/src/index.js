@@ -8,6 +8,7 @@ import {
   curvesToPath,
   interpolateCurves,
   loopOpeningAnchors,
+  markUnmatchedStrokes,
   matchBranches,
   openLoop,
   planStructure
@@ -2126,14 +2127,18 @@ function planGlyphStructure(from, to, align = null) {
       delete op.record
     }
 
+    const retracting = markUnmatchedStrokes(fromContext.analysis, toContext.analysis)
+
     const outersOf = (context) => context.records.filter((record) => !record.hole).map((record) => record.part)
     return {
+      retracting,
       context: { from: fromContext, to: toContext, forced },
       outerMatches: matchShapeParts(outersOf(fromContext), outersOf(toContext)),
       holeMatches,
       structure: {
         holePairs: plan.holePairs,
         ops: plan.ops,
+        retracting,
         branchPairs: [...matchBranches(fromContext.analysis.skeleton, toContext.analysis.skeleton)]
       }
     }
@@ -2173,7 +2178,7 @@ function curveFoldCount(curves) {
 
 // Skeleton-relative corner matching. Returns null when either contour has no
 // usable centre line / anchors so the caller can fall back to another mapper.
-function alignBySkeletonCorners(from, to, context, curves = false) {
+function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = false) {
   try {
     const fromContext = context?.from?.indexOf.has(from) ? context.from : skeletonContextForGlyph({ outers: [from], holes: [] })
     const toContext = context?.to?.indexOf.has(to) ? context.to : skeletonContextForGlyph({ outers: [to], holes: [] })
@@ -2184,7 +2189,7 @@ function alignBySkeletonCorners(from, to, context, curves = false) {
     let best = null
 
     // If the anchored mapping folds on the way, drop the weakest anchors.
-    for (let drop = 0; drop <= 3; drop += 1) {
+    for (let drop = 0; drop <= 3 && !turnOnly; drop += 1) {
       const aligned = alignContours(fromContext.analysis, fromIndex, toContext.analysis, toIndex, {
         count: pointCount,
         drop,
@@ -2203,9 +2208,8 @@ function alignBySkeletonCorners(from, to, context, curves = false) {
       if (!folds || aligned.anchors <= 1) break
     }
 
-    // No usable anchors, or they fold: try the plain best-turn mapping, which
-    // still reproduces both end shapes exactly.
-    if (!best || best.folds > 0) {
+    // The plain best-turn mapping: no anchors, but both end shapes exact.
+    if (turnOnly) {
       const turned = alignContours(fromContext.analysis, fromIndex, toContext.analysis, toIndex, {
         count: pointCount,
         curves,
@@ -2229,10 +2233,18 @@ function buildPointInterpolator(from, to, requestedMapping, context = null) {
 
   if (isSkeletonMapping(pointMapping)) {
     const curved = pointMapping === 'skeleton-curves'
-    const aligned = alignBySkeletonCorners(from, to, context, curved)
+    let aligned = alignBySkeletonCorners(from, to, context, curved)
     const fallback = aligned?.folds === 0
       ? null
       : buildPointInterpolator(from, to, 'dtw-winding')
+
+    // Where the resampled-polygon fallback would take over (no anchors, or
+    // anchors that fold more than it does), prefer the best-turn mapping: it
+    // keeps both end shapes exact, so nothing snaps at 0% or 100%.
+    if (fallback && (!aligned || aligned.folds > (fallback.folds ?? 0))) {
+      const turned = alignBySkeletonCorners(from, to, context, curved, true)
+      if (turned && turned.folds <= (fallback.folds ?? 0)) aligned = turned
+    }
 
     if (aligned && (!fallback || aligned.folds <= (fallback.folds ?? 0))) {
       return {

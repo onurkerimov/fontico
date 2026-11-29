@@ -4,6 +4,8 @@ import { buildTextInterpolator, morphFramePaths, textPath } from '../src/index.j
 import {
   alignContours,
   analyzeGlyph,
+  markUnmatchedStrokes,
+  unmatchedStrokeEnds,
   openLoop,
   planStructure
 } from '../src/skeleton-corners.js'
@@ -231,4 +233,89 @@ test('hole count mismatch keeps the extra counter inside the ink', () => {
     const centers = holes.map((points) => points.reduce((sum, point) => sum + point.y, 0) / points.length).sort((a, b) => a - b)
     assert.ok(centers[0] < 400 && centers[1] > 500, `counter centres at ${centers}`)
   }
+})
+
+test('a counter keeps its only plausible partner even when it sits elsewhere and is much smaller', () => {
+  // One-storey form: one big counter. Two-storey form: a small counter low in
+  // the glyph under an arch. They are the same counter.
+  const big = glyph([rect(200, 150, 800, 900)], [hole(300, 250, 620, 800)])
+  const archOuter = [
+    { x: 200, y: 150 }, { x: 800, y: 150 }, { x: 800, y: 900 }, { x: 200, y: 900 }, { x: 200, y: 500 },
+    { x: 700, y: 500 }, { x: 700, y: 250 }, { x: 200, y: 250 }
+  ]
+  const small = glyph([archOuter], [hole(300, 600, 620, 800)])
+  for (const [from, to] of [[big, small], [small, big]]) {
+    const plan = planStructure(from, to)
+    assert.equal(plan.holePairs.length, 1, 'the counters pair up')
+    assert.equal(plan.ops.length, 0, 'so neither is cut open or shrunk away')
+  }
+})
+
+test('a stroke only one glyph has shrinks into its junction as a stroke', () => {
+  const stemAndFoot = [
+    { x: 300, y: 100 }, { x: 400, y: 100 }, { x: 400, y: 800 }, { x: 700, y: 800 },
+    { x: 700, y: 900 }, { x: 300, y: 900 }
+  ]
+  // The same, with an arm half-way up the stem.
+  const withArm = [
+    { x: 300, y: 100 }, { x: 400, y: 100 }, { x: 400, y: 300 }, { x: 750, y: 300 }, { x: 750, y: 400 },
+    { x: 400, y: 400 }, { x: 400, y: 800 }, { x: 700, y: 800 }, { x: 700, y: 900 }, { x: 300, y: 900 }
+  ]
+  const from = glyph([withArm])
+  const to = glyph([stemAndFoot])
+
+  const ends = unmatchedStrokeEnds(from, to)
+  assert.equal(ends.length, 1)
+  assert.ok(ends[0].point.x > 600 && Math.abs(ends[0].point.y - 350) < 20, 'the arm is the stroke without a partner')
+  assert.equal(unmatchedStrokeEnds(to, from).length, 0)
+
+  const marked = markUnmatchedStrokes(from, to)
+  assert.equal(marked.length, 1)
+  assert.equal(marked[0].side, 'from')
+  const contour = from.contours[0]
+  const retracting = contour.features.filter((feature) => feature.retracts).map((feature) => `${feature.point.x},${feature.point.y}`)
+  assert.deepEqual(retracting.sort(), ['750,300', '750,400'], 'its cap corners are kept out of the matching')
+  // The stretch runs from where the arm leaves the stem to where it rejoins it.
+  const at = (arc) => {
+    const index = contour.cum.findIndex((value) => Math.abs(value - arc) < 1e-6)
+    return index >= 0 ? `${contour.points[index].x},${contour.points[index].y}` : null
+  }
+  assert.deepEqual([at(marked[0].start), at(marked[0].end)].sort(), ['400,300', '400,400'])
+
+  const aligned = alignContours(from, 0, to, 0, { count: 96 })
+  assert.ok(aligned)
+  for (const amount of [0.25, 0.5, 0.75]) {
+    const frame = aligned.fromPoints.map((point, index) => ({
+      x: point.x + (aligned.points[index].x - point.x) * amount,
+      y: point.y + (aligned.points[index].y - point.y) * amount
+    }))
+    assert.equal(properCrossings(frame), 0)
+    // The arm is shorter and thinner by the same share, and still an arm.
+    const arm = frame.filter((point) => point.x > 401)
+      .filter((point) => point.y < 600)
+    const reach = Math.max(...arm.map((point) => point.x)) - 400
+    const thickness = Math.max(...arm.map((point) => point.y)) - Math.min(...arm.map((point) => point.y))
+    assert.ok(Math.abs(reach - 350 * (1 - amount)) < 4, `arm reach ${reach} at ${amount}`)
+    assert.ok(Math.abs(thickness - 100 * (1 - amount)) < 4, `arm thickness ${thickness} at ${amount}`)
+    // The stem beside it is not bent to follow it.
+    for (const point of frame) {
+      if (point.y > 420 && point.y < 780) assert.ok(point.x < 400.5, `stem bulges to x=${point.x}`)
+    }
+  }
+})
+
+test('strokes both glyphs have are never retracted', () => {
+  const bar = [
+    { x: 300, y: 100 }, { x: 400, y: 100 }, { x: 400, y: 800 }, { x: 700, y: 800 },
+    { x: 700, y: 900 }, { x: 300, y: 900 }
+  ]
+  // Same structure, the foot a good deal longer and the stem thicker.
+  const other = [
+    { x: 280, y: 120 }, { x: 420, y: 120 }, { x: 420, y: 780 }, { x: 860, y: 780 },
+    { x: 860, y: 900 }, { x: 280, y: 900 }
+  ]
+  const from = glyph([bar])
+  const to = glyph([other])
+  assert.equal(markUnmatchedStrokes(from, to).length, 0)
+  assert.ok(from.contours[0].features.every((feature) => !feature.retracts))
 })
