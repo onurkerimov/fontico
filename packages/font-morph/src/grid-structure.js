@@ -45,6 +45,89 @@ function linePiece(a, b) {
 
 const lerpPoint = (a, b, t) => ({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t })
 
+// Where a point of the reference glyph lies in the other font of a pairing:
+// an affine map fitted to the matched outline points of the pairing, weighted
+// towards the ones near the point (moving least squares). Used to place the
+// zero-area stand-in of a contour a font lacks where that font's own strokes
+// are, not where the reference's are: a stand-in left at the reference's
+// position grows, in a blend, into a speck or a bite at the wrong place.
+export function pairingTransfer(pairing) {
+  const samples = []
+  for (const pair of pairing.pairs ?? []) {
+    if (!pair?.curves?.ranges) continue
+    const from = pair.fromShape
+    const to = pair.toShape
+    for (const range of pair.curves.ranges) {
+      if (range.a1 - range.a0 < 1e-9 || range.b1 - range.b0 < 1e-9) continue
+      for (const f of [0, 0.5]) {
+        samples.push([
+          pointAtArc(from.points, from.cum, range.a0 + (range.a1 - range.a0) * f),
+          pointAtArc(to.points, to.cum, range.b0 + (range.b1 - range.b0) * f)
+        ])
+      }
+    }
+  }
+  if (samples.length < 3) return null
+  return (at) => {
+    // Weighted means, then the weighted least-squares affine part.
+    let sw = 0
+    let px = 0
+    let py = 0
+    let qx = 0
+    let qy = 0
+    const weights = samples.map(([p]) => {
+      const d2 = (p.x - at.x) ** 2 + (p.y - at.y) ** 2
+      return 1 / (d2 + 400)
+    })
+    samples.forEach(([p, q], i) => {
+      const w = weights[i]
+      sw += w
+      px += w * p.x
+      py += w * p.y
+      qx += w * q.x
+      qy += w * q.y
+    })
+    px /= sw
+    py /= sw
+    qx /= sw
+    qy /= sw
+    let a = 0
+    let b = 0
+    let c = 0
+    let ux = 0
+    let uy = 0
+    let vx = 0
+    let vy = 0
+    samples.forEach(([p, q], i) => {
+      const w = weights[i]
+      const dx = p.x - px
+      const dy = p.y - py
+      const ex = q.x - qx
+      const ey = q.y - qy
+      a += w * dx * dx
+      b += w * dx * dy
+      c += w * dy * dy
+      ux += w * dx * ex
+      uy += w * dy * ex
+      vx += w * dx * ey
+      vy += w * dy * ey
+    })
+    const det = a * c - b * b
+    const dx = at.x - px
+    const dy = at.y - py
+    if (!(Math.abs(det) > 1e-9 * (a * c + 1e-12))) return { x: qx + dx, y: qy + dy }
+    // M = [[ux, uy], [vx, vy]] * inverse([[a, b], [b, c]])
+    const i00 = c / det
+    const i01 = -b / det
+    const i11 = a / det
+    const m00 = ux * i00 + uy * i01
+    const m01 = ux * i01 + uy * i11
+    const m10 = vx * i00 + vy * i01
+    const m11 = vx * i01 + vy * i11
+    return { x: qx + m00 * dx + m01 * dy, y: qy + m10 * dx + m11 * dy }
+  }
+}
+
 // Arc position of (curve segment, curve time) on an analysed contour: the
 // inverse of locateOnCurves.
 function arcLocator(shape) {
@@ -449,13 +532,16 @@ export function mergeGridStructure(shapes, pairings) {
     return { masters }
   })
 
-  return { contours: [...contours, ...addedContours(extras, masterCount)] }
+  const transfers = pairings.map(pairingTransfer)
+  // Reference position of a stand-in point -> its position in master m.
+  const placeIn = (master, at) => (master === 0 || !transfers[master - 1] ? at : transfers[master - 1](at))
+  return { contours: [...contours, ...addedContours(extras, masterCount, placeIn)] }
 }
 
 // Contours the reference lacks. The ones several fonts have in the same place
 // become one contour, matched between those fonts directly; in the reference
 // and in the fonts without it the contour is a single point.
-function addedContours(extras, masterCount) {
+function addedContours(extras, masterCount, placeIn = (master, at) => at) {
   const groups = []
   const size = (part) => Math.max(part.bounds.x2 - part.bounds.x1, part.bounds.y2 - part.bounds.y1)
   for (const extra of extras) {
@@ -476,9 +562,12 @@ function addedContours(extras, masterCount) {
     const shape = member.glyph.contours[member.index]
     const pieces = curveSource(shape).curves.map((curve) => [...curve])
     if (!pieces.length) throw new Error('an added contour has no outline')
-    const at = pointPiece({ x: member.at.x, y: member.at.y })
     contours.push({
-      masters: Array.from({ length: masterCount }, (_, master) => (master === member.k + 1 ? pieces : pieces.map(() => [...at])))
+      masters: Array.from({ length: masterCount }, (_, master) => {
+        if (master === member.k + 1) return pieces
+        const at = pointPiece(placeIn(master, member.at))
+        return pieces.map(() => [...at])
+      })
     })
   }
   for (const group of groups) {
@@ -501,11 +590,12 @@ function addedContours(extras, masterCount) {
       joined.forEach(single)
       continue
     }
-    const at = pointPiece({ x: first.at.x, y: first.at.y })
     contours.push({
       masters: Array.from({ length: masterCount }, (_, master) => {
         const position = joined.findIndex((member) => member.k + 1 === master)
-        return position < 0 ? merged[0].map(() => [...at]) : merged[position]
+        if (position >= 0) return merged[position]
+        const at = pointPiece(placeIn(master, first.at))
+        return merged[0].map(() => [...at])
       })
     })
   }

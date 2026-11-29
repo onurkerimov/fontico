@@ -115,3 +115,19 @@ test('a contour only some fonts have is a point in the others', () => {
   const exported = exportVariableFontGrid(fonts, { characters: 'i' })
   assert.deepEqual(exported.flat, [])
 })
+
+test('the stand-in of a contour a font lacks sits where that font draws the glyph', () => {
+  // The second font has a dot; the third draws the same stem 300 units to the
+  // right. Its stand-in point for the dot must move with its stem, or a blend
+  // grows the dot (or a counter) away from the strokes.
+  const stem = (x) => shape(800, box(x, -500, x + 200, 0))
+  const dotted = shape(800, box(100, -500, 300, 0), box(150, -700, 250, -600))
+  const fonts = [fontFor({ i: stem(100) }), fontFor({ i: dotted }), fontFor({ i: stem(400) }), fontFor({ i: stem(100) })]
+  const grid = buildGlyphMastersGrid(fonts, 'i')
+  assert.ok(grid)
+  const dot = grid.contours.find((contour) => contour.masters[0].every((piece) => piece[0] === piece[6] && piece[1] === piece[7]))
+  assert.ok(dot, 'the dot is a contour of its own')
+  const at = (master) => ({ x: dot.masters[master][0][0], y: dot.masters[master][0][1] })
+  assert.ok(Math.abs(at(2).x - at(0).x - 300) < 20, `stand-in in the shifted font: ${at(2).x} vs ${at(0).x}`)
+  assert.ok(Math.abs(at(3).x - at(0).x) < 20)
+})
