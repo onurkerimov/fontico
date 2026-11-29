@@ -935,7 +935,8 @@ function skeletonSamples(skeleton, limit = 160) {
 // Each enabled option lets the fit refine that one parameter against the
 // centre-line points themselves (trimmed, two-way closest-point fit), so a
 // stroke that only one glyph has no longer shifts or stretches the rest.
-// options: { xOffset, yOffset, xScale, yScale }
+// options: { xOffset, yOffset, xScale, yScale, samples } (samples: centre-line
+// points per glyph the fit looks at, 160 by default)
 // Least-squares placement from point pairs [{ source, target }] (source on the
 // second glyph, target on the first), starting from `start`. Only the enabled
 // parameters move; a scale without its offset turns about the centre of the
@@ -1079,8 +1080,8 @@ export function fitAlignment(fromGlyph, toGlyph, options = {}) {
     return { ...fit, fitted: true, method: options.method, pairs: pairs.length }
   }
 
-  const target = skeletonSamples(fromGlyph.skeleton)
-  const source = skeletonSamples(toGlyph.skeleton)
+  const target = skeletonSamples(fromGlyph.skeleton, options.samples ?? 160)
+  const source = skeletonSamples(toGlyph.skeleton, options.samples ?? 160)
   if (target.length < 4 || source.length < 4) return { ...base, fitted: false }
 
   const fit = { ...base }

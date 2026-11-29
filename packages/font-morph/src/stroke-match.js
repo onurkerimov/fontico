@@ -110,11 +110,13 @@ function labelRings(glyph, lists) {
     const y2 = Math.max(...ys)
     glyph.ringFrames.set(index, { cx: (x1 + x2) / 2, cy: (y1 + y2) / 2, sx: Math.max(x2 - x1, 1e-6), sy: Math.max(y2 - y1, 1e-6) })
   })
+  const anyHole = glyph.ringFrames.size > 0
   for (const list of lists) {
     for (const sample of list.samples) {
+      sample.rings = []
+      if (!anyHole) continue
       const normal = { x: -sample.tangent.y, y: sample.tangent.x }
       const limit = sample.r * 2.4 + (glyph.size || 1) * 0.01
-      sample.rings = []
       for (const sign of [1, -1]) {
         const hit = castRay(glyph, sample.point, { x: normal.x * sign, y: normal.y * sign }, limit)
         if (hit && glyph.contours[hit.contour].hole) sample.rings.push(hit.contour)
@@ -401,7 +403,7 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = []) {
   // terminal) still meet.
   let place = null
   try {
-    const fit = fitAlignment(fromGlyph, toGlyph, { xOffset: true, yOffset: true, xScale: true, yScale: true })
+    const fit = fitAlignment(fromGlyph, toGlyph, { xOffset: true, yOffset: true, xScale: true, yScale: true, samples: 64 })
     if ([fit.kx, fit.ky, fit.ox, fit.oy].every(Number.isFinite) && fit.kx > 0 && fit.ky > 0) place = { ...fit, frame: fromGlyph.frame }
   } catch {
     place = null
