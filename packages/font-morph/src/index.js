@@ -1,6 +1,7 @@
 import flubber from 'flubber'
 import opentype from 'opentype.js'
 import paper from 'paper'
+import { alignContours, analyzeGlyph } from './skeleton-corners.js'
 
 const { interpolate, splitPathString } = flubber
 
@@ -24,7 +25,8 @@ export const pointMappingOptions = [
   { value: 'fit-dtw', label: 'Fit DTW' },
   { value: 'winding-safe', label: 'Winding safe' },
   { value: 'fold-safe', label: 'Fold safe' },
-  { value: 'hybrid', label: 'Hybrid' }
+  { value: 'hybrid', label: 'Hybrid' },
+  { value: 'skeleton-corners', label: 'Skeleton corners' }
 ]
 
 export function parseFont(buffer) {
@@ -65,8 +67,25 @@ function transformPoint(x, y, scale, tx, ty) {
   }
 }
 
+// opentype.js can emit contours without a closing Z. Left open, paper.js and
+// flubber drop or straighten the last curve, cutting a chord across round
+// shapes, so every contour is closed explicitly here.
+function closeContours(commands) {
+  const closed = []
+  let open = false
+
+  for (const command of commands) {
+    if (command.type === 'M' && open) closed.push({ type: 'Z' })
+    closed.push(command)
+    open = command.type !== 'Z'
+  }
+
+  if (open) closed.push({ type: 'Z' })
+  return closed
+}
+
 function pathDataFromCommands(commands, scale, tx, ty) {
-  return commands
+  return closeContours(commands)
     .map((command) => {
       if (command.type === 'M' || command.type === 'L') {
         const point = transformPoint(command.x, command.y, scale, tx, ty)
@@ -327,21 +346,30 @@ function normalizeGlyph(pathData, mode) {
     }
 
     let outerItems = rawOuters
+    let unionHoles = []
 
     if (mode === 'union') {
+      // unite() without an operand resolves a contour that overlaps itself
+      // (variable fonts draw e.g. the bar of an "e" across its own bowl).
       let unioned = rawOuters[0].clone({ insert: false })
+      unioned = unioned.unite(null, { insert: false }) ?? unioned
 
       for (const contour of rawOuters.slice(1)) {
         unioned = unioned.unite(contour, { insert: false })
       }
 
-      outerItems = childrenFromItem(unioned)
+      // Uniting overlapping strokes (a bowl drawn over a stem) can enclose a
+      // counter; keep it as a hole instead of filling it in as another outer.
+      const united = classifyParts(childrenFromItem(unioned))
+      outerItems = united.outers.length ? united.outers : childrenFromItem(unioned)
+      unionHoles = united.outers.length ? united.holes : []
     }
 
     const outerParts = outerItems.map((outer) => createPart(outer, true))
-    const holeParts = rawHoles
-      .filter((hole) => outerItems.some((outer) => outer.contains(hole.bounds.center)))
-      .map((hole) => createPart(hole, false))
+    const holeParts = [
+      ...rawHoles.filter((hole) => outerItems.some((outer) => outer.contains(hole.bounds.center))),
+      ...unionHoles
+    ].map((hole) => createPart(hole, false))
 
     return {
       d: [...outerParts, ...holeParts].map((part) => part.d).join(' '),
@@ -1876,7 +1904,126 @@ function ringToPath(points) {
   ].join(' ')
 }
 
-function buildPointInterpolator(from, to, pointMapping) {
+// Flattens one contour into a dense closed polyline that keeps every on-curve
+// node as an exact vertex (curves are subdivided, straight segments are not).
+function flattenContour(scope, pathData, step) {
+  const item = paperItemFromPath(scope, pathData)
+  const path = item.children?.length ? item.children[0] : item
+  const points = []
+
+  for (const curve of path.curves ?? []) {
+    if (curve.isStraight()) {
+      points.push({ x: curve.point1.x, y: curve.point1.y })
+      continue
+    }
+
+    const pieces = Math.max(3, Math.min(32, Math.ceil(curve.length / step)))
+    for (let piece = 0; piece < pieces; piece += 1) {
+      const point = curve.getPointAtTime(piece / pieces)
+      points.push({ x: point.x, y: point.y })
+    }
+  }
+
+  return points
+}
+
+// Centre line + skeleton-relative corner descriptors for a whole normalized
+// glyph. Returns { analysis, indexOf: Map(part -> contour index) } or null.
+function skeletonContextForGlyph(glyph) {
+  const parts = [
+    ...glyph.outers.map((part) => ({ part, hole: false })),
+    ...glyph.holes.map((part) => ({ part, hole: true }))
+  ]
+  if (!parts.length) return null
+
+  const scope = new paper.PaperScope()
+  scope.setup(new scope.Size(canvasSize, canvasSize))
+
+  try {
+    const envelope = partsEnvelope(parts.map(({ part }) => part))
+    const size = Math.max(envelope.x2 - envelope.x1, envelope.y2 - envelope.y1, 1e-3)
+    const contours = parts.map(({ part, hole }) => ({
+      points: flattenContour(scope, part.d, size / 110),
+      hole
+    }))
+
+    return {
+      analysis: analyzeGlyph(contours),
+      indexOf: new Map(parts.map(({ part }, index) => [part, index]))
+    }
+  } catch {
+    return null
+  } finally {
+    scope.project.remove()
+  }
+}
+
+// Self-intersections that appear during the morph, beyond the ones the two
+// end shapes already have (variable fonts often ship self-overlapping contours).
+function alignmentFoldCount(fromPoints, toPoints) {
+  const baseline = Math.max(selfIntersectionCount(fromPoints), selfIntersectionCount(toPoints))
+
+  return [0.25, 0.5, 0.75].reduce((sum, amount) => (
+    sum + Math.max(0, selfIntersectionCount(interpolatePoints(fromPoints, toPoints, amount)) - baseline)
+  ), 0)
+}
+
+// Skeleton-relative corner matching. Returns null when either contour has no
+// usable centre line / anchors so the caller can fall back to another mapper.
+function alignBySkeletonCorners(from, to, context) {
+  try {
+    const fromContext = context?.from?.indexOf.has(from) ? context.from : skeletonContextForGlyph({ outers: [from], holes: [] })
+    const toContext = context?.to?.indexOf.has(to) ? context.to : skeletonContextForGlyph({ outers: [to], holes: [] })
+    if (!fromContext || !toContext) return null
+
+    const fromIndex = fromContext.indexOf.get(from)
+    const toIndex = toContext.indexOf.get(to)
+    let best = null
+
+    // If the anchored mapping folds on the way, drop the weakest anchors.
+    for (let drop = 0; drop <= 3; drop += 1) {
+      const aligned = alignContours(fromContext.analysis, fromIndex, toContext.analysis, toIndex, {
+        count: pointCount,
+        drop
+      })
+      if (!aligned) break
+      const points = [...aligned.fromPoints, ...aligned.points]
+      if (points.some((point) => !Number.isFinite(point.x) || !Number.isFinite(point.y))) break
+
+      const folds = alignmentFoldCount(aligned.fromPoints, aligned.points)
+      if (!best || folds < best.folds) best = { ...aligned, folds }
+      if (!folds || aligned.anchors <= 1) break
+    }
+
+    return best
+  } catch {
+    return null
+  }
+}
+
+function buildPointInterpolator(from, to, requestedMapping, context = null) {
+  const pointMapping = requestedMapping
+
+  if (pointMapping === 'skeleton-corners') {
+    const aligned = alignBySkeletonCorners(from, to, context)
+    const fallback = aligned?.folds === 0
+      ? null
+      : buildPointInterpolator(from, to, 'dtw-winding')
+
+    if (aligned && (!fallback || aligned.folds <= (fallback.folds ?? 0))) {
+      return {
+        cost: aligned.cost / aligned.fromPoints.length,
+        anchors: aligned.anchors,
+        folds: aligned.folds,
+        skeleton: true,
+        debug: aligned,
+        interpolate: (amount) => ringToPath(interpolatePoints(aligned.fromPoints, aligned.points, amount))
+      }
+    }
+
+    return { ...fallback, skeleton: false }
+  }
+
   if (pointMapping === 'flubber') {
     return {
       cost: null,
@@ -1956,6 +2103,7 @@ function buildPointInterpolator(from, to, pointMapping) {
   return {
     cost: aligned.cost / fromPoints.length,
     anchors: aligned.anchors ?? null,
+    folds: requestedMapping === 'dtw-winding' ? alignmentFoldCount(fromPoints, aligned.points) : null,
     interpolate: (amount) => {
       const points = fromPoints.map((point, index) => {
         const target = aligned.points[index]
@@ -1973,8 +2121,11 @@ function buildPointInterpolator(from, to, pointMapping) {
 function buildCompoundGlyphInterpolator(from, to, pointMapping) {
   const outerMatches = matchShapeParts(from.outers, to.outers)
   const holeMatches = matchShapeParts(from.holes, to.holes)
-  const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping))
-  const holeInterpolators = holeMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping))
+  const context = pointMapping === 'skeleton-corners'
+    ? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
+    : null
+  const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping, context))
+  const holeInterpolators = holeMatches.map((match) => buildPointInterpolator(match.from, match.to, pointMapping, context))
   const costs = [...outerInterpolators, ...holeInterpolators]
     .map((interpolator) => interpolator.cost)
     .filter((cost) => typeof cost === 'number')
@@ -1983,6 +2134,13 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping) {
     .filter((count) => typeof count === 'number')
 
   return {
+    debug: context
+      ? {
+          from: context.from?.analysis ?? null,
+          to: context.to?.analysis ?? null,
+          parts: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.debug ?? null)
+        }
+      : null,
     interpolate: (amount) => {
       const t = amount / 100
       return {
@@ -1992,6 +2150,9 @@ function buildCompoundGlyphInterpolator(from, to, pointMapping) {
     },
     diagnostics: {
       mapper: pointMapping,
+      skeletonPartCount: context
+        ? [...outerInterpolators, ...holeInterpolators].filter((interpolator) => interpolator.skeleton).length
+        : null,
       partCount: outerInterpolators.length + holeInterpolators.length,
       pointCount: pointMapping === 'flubber' ? null : pointCount,
       anchorCount: anchors.length ? Math.round(anchors.reduce((sum, count) => sum + count, 0) / anchors.length) : null,
@@ -2025,8 +2186,12 @@ export function buildTextInterpolator(from, to, morphMode = 'union', pointMappin
     interpolate: (amount) => ({
       glyphs: interpolators.map((interpolator) => interpolator.interpolate(amount))
     }),
+    debug: pointMapping === 'skeleton-corners' ? interpolators.map((interpolator) => interpolator.debug) : null,
     diagnostics: {
       mapper: pointMapping,
+      skeletonPartCount: pointMapping === 'skeleton-corners'
+        ? interpolators.reduce((sum, interpolator) => sum + (interpolator.diagnostics.skeletonPartCount ?? 0), 0)
+        : null,
       partCount: interpolators.reduce((sum, interpolator) => sum + interpolator.diagnostics.partCount, 0),
       pointCount: pointMapping === 'flubber' ? null : pointCount,
       anchorCount: average(interpolators.map((interpolator) => interpolator.diagnostics.anchorCount)),
