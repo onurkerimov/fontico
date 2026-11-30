@@ -21,7 +21,7 @@
 // The anchors only change which outline point corresponds to which, so every
 // glyph pair keeps one fixed piece structure (variable fonts, N-master grids).
 
-import { fitAlignment, normalizeToFrame, pointAtArc, unmatchedStrokeEnds } from './skeleton-corners.js'
+import { fitAlignment, matchBranches, normalizeToFrame, pointAtArc, unmatchedStrokeEnds } from './skeleton-corners.js'
 
 const TAU = 0.05
 // Shortest tail (share of the glyph size) that retracts: shorter unmatched
@@ -548,6 +548,165 @@ function sideAnchors(fromGlyph, toGlyph, match, spacing) {
   return anchors
 }
 
+// Whether a junction end of a stroke lies on a counter (a sample of another
+// stroke round a counter nearby).
+function onBowl(lists, entry, start) {
+  const node = entry.samples[start ? 0 : entry.samples.length - 1].point
+  const reach = entry.branch.radius * 2.5
+  return lists.some((candidate) => candidate !== entry && candidate.samples.some((sample) => sample.rings.length &&
+    Math.hypot(sample.point.x - node.x, sample.point.y - node.y) < reach))
+}
+
+// The stroke a junction end leaves its bowl by: the stroke itself, or a short
+// neck from that junction to a junction on a counter. Returns
+// { entry, start, extra } (start: the bowl end is the neck's start; extra:
+// the neck's length when it is another stroke) or null.
+function neckOf(lists, entry, start) {
+  if (onBowl(lists, entry, start)) return { entry, start, extra: 0 }
+  const node = entry.samples[start ? 0 : entry.samples.length - 1].point
+  for (const candidate of lists) {
+    const branch = candidate.branch
+    if (candidate === entry || branch.closed || branch.terminalStart || branch.terminalEnd) continue
+    if (branch.length > entry.branch.length * 0.6 || candidate.samples.some((sample) => sample.rings.length)) continue
+    const first = candidate.samples[0].point
+    const last = candidate.samples[candidate.samples.length - 1].point
+    const reach = branch.radius * 2 + entry.branch.radius
+    const atFirst = Math.hypot(first.x - node.x, first.y - node.y) < reach
+    const atLast = Math.hypot(last.x - node.x, last.y - node.y) < reach
+    if (atFirst === atLast) continue
+    // Its other end is the junction on the bowl.
+    const bowlAtStart = atLast
+    if (onBowl(lists, candidate, bowlAtStart)) return { entry: candidate, start: bowlAtStart, extra: branch.length }
+  }
+  return null
+}
+
+// Anchors where a matched stroke leaves a junction the place pairing did not
+// reach: the neck of a "g" between its bowl and its lower loop sits at the
+// right in one glyph and at the left in the other, so the stretches laid on
+// each other by place stop short of the junction, and the corner matching
+// is free to tie the crotch of one to a corner far down the other's loop
+// (the bowl of one glyph then bulges into the neck of the other). Both sides
+// of the two strokes are paired just clear of the junction they leave.
+function junctionAnchors(fromGlyph, toGlyph, match) {
+  const anchors = []
+  const done = new Set()
+  // Strokes that correspond by the shape of the centre-line graph too.
+  const branchMap = matchBranches(fromGlyph.skeleton, toGlyph.skeleton)
+  const listOf = { from: new Map(match.fromLists.map((list) => [list.branch.id, list])), to: new Map(match.toLists.map((list) => [list.branch.id, list])) }
+  const visit = (coverage, ownSide) => {
+    const otherSide = ownSide === 'from' ? 'to' : 'from'
+    for (const { list, runs } of coverage) {
+      const branch = list.branch
+      if (branch.closed || !runs.length) continue
+      const last = list.samples.length - 1
+      for (const atStart of [true, false]) {
+        // The run nearest this end of the stroke.
+        const run = runs.reduce((best, candidate) => (!best || (atStart ? candidate.first < best.first : candidate.last > best.last) ? candidate : best), null)
+        const other = listOf[otherSide].get(run.otherBranch)
+        if (!other || other.branch.closed) continue
+        const otherLast = other.samples.length - 1
+        // Which end of the other stroke lies beyond the run on the same side.
+        const forward = run.otherLast >= run.otherFirst
+        const otherAtStart = atStart === forward
+        const ownJunction = atStart ? !branch.terminalStart : !branch.terminalEnd
+        const otherJunction = otherAtStart ? !other.branch.terminalStart : !other.branch.terminalEnd
+        if (!ownJunction || !otherJunction) continue
+        // A stroke from the junction to a free end in both glyphs (a neck and
+        // the tail or loop it carries), paired by the graph as well
+        const ownFree = atStart ? branch.terminalEnd : branch.terminalStart
+        const otherFree = otherAtStart ? other.branch.terminalEnd : other.branch.terminalStart
+        if (!ownFree || !otherFree) continue
+        const fromId = ownSide === 'from' ? branch.id : other.branch.id
+        const toId = ownSide === 'from' ? other.branch.id : branch.id
+        // (or left unpaired by it on both sides).
+        const mapped = branchMap.has(fromId) || [...branchMap.values()].includes(toId)
+        if (mapped ? branchMap.get(fromId) !== toId : false) continue
+        // The junction is on a counter in both glyphs (the neck leaves a
+        // bowl), or a short neck of its own leads from it to one (a closed
+        // lower loop hangs from its neck at a junction of its own).
+        const ownListsAll = ownSide === 'from' ? match.fromLists : match.toLists
+        const otherListsAll = ownSide === 'from' ? match.toLists : match.fromLists
+        const ownNeck = neckOf(ownListsAll, list, atStart)
+        const otherNeck = neckOf(otherListsAll, other, otherAtStart)
+        if (!ownNeck || !otherNeck) continue
+        // Both whole strokes, of a like length (not a serif against a stroke).
+        const ownSize = (ownSide === 'from' ? fromGlyph : toGlyph).size || 1
+        const otherSize = (ownSide === 'from' ? toGlyph : fromGlyph).size || 1
+        const ratio = (other.branch.length / otherSize) / Math.max(branch.length / ownSize, 1e-9)
+        if (branch.length < ownSize * TAIL_MINIMUM || other.branch.length < otherSize * TAIL_MINIMUM || ratio < 0.5 || ratio > 2) continue
+        const ownGap = (atStart ? list.samples[run.first].s : list.samples[last].s - list.samples[run.last].s) + ownNeck.extra
+        const otherEdge = atStart ? run.otherFirst : run.otherLast
+        const otherGap = (otherAtStart ? other.samples[otherEdge].s : other.samples[otherLast].s - other.samples[otherEdge].s) + otherNeck.extra
+        // Only where the place pairing stopped well short of the junction on
+        // one side, and the two junctions sit far apart: the stroke leaves
+        // its bowl at another place (not a pairing that merely frays near a
+        // crossing, as in "K" or "x").
+        if (Math.abs(ownGap / branch.radius - otherGap / other.branch.radius) < 4) continue
+        const ownNode = ownNeck.entry.samples[ownNeck.start ? 0 : ownNeck.entry.samples.length - 1].norm
+        const otherNode = otherNeck.entry.samples[otherNeck.start ? 0 : otherNeck.entry.samples.length - 1].norm
+        if (Math.hypot(ownNode.x - otherNode.x, ownNode.y - otherNode.y) < 0.25) continue
+        const key = ownSide === 'from'
+          ? `${branch.id}:${atStart}:${other.branch.id}:${otherAtStart}`
+          : `${other.branch.id}:${otherAtStart}:${branch.id}:${atStart}`
+        if (done.has(key)) continue
+        done.add(key)
+        const station = (entry, start, reach) => {
+          const margin = entry.branch.radius * reach
+          const samples = entry.samples
+          const end = samples[samples.length - 1].s
+          const found = start ? samples.find((sample) => sample.s >= margin) : [...samples].reverse().find((sample) => end - sample.s >= margin)
+          return found && found.s > entry.branch.radius && end - found.s > entry.branch.radius ? found : null
+        }
+        // Side +1 of both must face the same way: both strokes measured away
+        // from their junction.
+        const away = (entry, start) => {
+          const samples = entry.samples
+          const a = samples[start ? 0 : samples.length - 1].norm
+          const b = samples[start ? Math.min(samples.length - 1, 3) : Math.max(0, samples.length - 4)].norm
+          return { x: b.x - a.x, y: b.y - a.y }
+        }
+        const da = away(ownNeck.entry, ownNeck.start)
+        const db = away(otherNeck.entry, otherNeck.start)
+        // Tangents run along increasing arc: flipped when one stroke leaves
+        // its junction at its start and the other at its end.
+        const same = (da.x * db.x + da.y * db.y >= 0) === (ownNeck.start === otherNeck.start)
+        const ownGlyph = ownSide === 'from' ? fromGlyph : toGlyph
+        const otherGlyph = ownSide === 'from' ? toGlyph : fromGlyph
+        const ownLists = ownSide === 'from' ? match.fromLists : match.toLists
+        const otherLists = ownSide === 'from' ? match.toLists : match.fromLists
+        // The first stations out from the junction where both sides of both
+        // strokes belong to them (not to the bowl the junction is on).
+        let a = null
+        let b = null
+        for (const reach of [1.6, 2.2, 3, 4]) {
+          const own = station(ownNeck.entry, ownNeck.start, reach)
+          const partner = station(otherNeck.entry, otherNeck.start, reach)
+          if (!own || !partner) break
+          // Strokes round paired counters are paired counter by counter.
+          if (own.rings.length || partner.rings.length) break
+          const p = sidesAt(ownGlyph, ownLists, own)
+          const q = sidesAt(otherGlyph, otherLists, partner, same ? 1 : -1)
+          if (p.plus && p.minus && q.plus && q.minus) {
+            a = p
+            b = q
+            break
+          }
+        }
+        if (!a) continue
+        for (const [p, q] of [[a.plus, b.plus], [a.minus, b.minus]]) {
+          if (!p || !q) continue
+          const [f, t] = ownSide === 'from' ? [p, q] : [q, p]
+          anchors.push({ fromContour: f.contour, fromArc: f.arc, toContour: t.contour, toArc: t.arc, weight: 2, kind: 'junction', strong: true })
+        }
+      }
+    }
+  }
+  visit(match.from, 'from')
+  visit(match.to, 'to')
+  return anchors
+}
+
 // Anchors that lay the outline of a tail onto the other glyph: the two sides
 // where the tail starts onto the matched stroke's cap ends (or a short stretch
 // where it leaves the other stroke), its tip onto the middle of that, and
@@ -651,7 +810,7 @@ export function strokeAnchors(fromGlyph, toGlyph, match, contourPairs = []) {
   const backward = new Map(contourPairs.map(([a, b]) => [b, a]))
   if (!match) return { anchors: [], stretches: { from: [], to: [] } }
   const spacing = (fromGlyph.size || 1) / 14
-  const anchors = sideAnchors(fromGlyph, toGlyph, match, spacing)
+  const anchors = [...sideAnchors(fromGlyph, toGlyph, match, spacing), ...junctionAnchors(fromGlyph, toGlyph, match)]
   const stretches = { from: [], to: [] }
   for (const tail of match.tails.from) {
     const made = tailAnchors(fromGlyph, toGlyph, match.fromLists, match.toLists, tail, forward)

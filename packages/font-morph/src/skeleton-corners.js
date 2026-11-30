@@ -2747,8 +2747,16 @@ export function consistentAnchors(anchors, fromTotal, toTotal) {
 // outlines, and within a span only the heaviest run that keeps both orders
 // (and clear of the corners) is kept. With no corner anchors at all, the
 // stroke anchors alone are made consistent.
+// Strong stroke anchors (where a stroke leaves a junction) are the exception:
+// a corner anchor that crosses one is dropped instead.
 export function insertStrokeAnchors(corners, strokes, fromTotal, toTotal) {
   if (corners.length < 1) return consistentAnchors(strokes, fromTotal, toTotal)
+  const strong = strokes.filter((anchor) => anchor.strong)
+  if (strong.length) {
+    const kept = consistentAnchors([...corners.map((anchor) => ({ ...anchor, weight: 1 })), ...strong.map((anchor) => ({ ...anchor, weight: 4 }))], fromTotal, toTotal)
+    corners = kept
+    strokes = strokes.filter((anchor) => !anchor.strong)
+  }
   const ordered = [...corners].sort((a, b) => a.fromArc - b.fromArc)
   const gapFrom = fromTotal * 0.01
   const gapTo = toTotal * 0.01
