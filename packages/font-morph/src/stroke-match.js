@@ -315,7 +315,9 @@ function coverRuns(own, other, ownLists, otherLists, holeMap) {
 
 // Every stretch of `own` that has no counterpart and ends at a free end: the
 // tail of a stroke the other glyph lacks or has shorter.
-function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame) {
+// cuts: [{ point, gap, direction }] where loops of this glyph were cut open,
+// with the heading of the other glyph's free end the cut mirrors.
+function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame, cuts = []) {
   const tails = []
   for (const { list, runs, near } of coverage) {
     const { branch, samples } = list
@@ -342,6 +344,17 @@ function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame) {
       // A tail shorter than about a stroke width is a cap that ends a little
       // differently, not a stroke of its own.
       if (length < branch.radius * 2.5) continue
+      // An arm left by cutting a loop open that heads against the free end
+      // the cut mirrors: the other arm of the cut continues into that stroke
+      // end (loopOpeningAnchors lays its cap there), so this one is the part
+      // of the loop the other glyph does not have. It retracts however short
+      // it is and whatever free end the other glyph has nearby (that end is
+      // its sibling's).
+      if (cutArm(samples, end, branch, cuts)) {
+        if (!root && !(end.inward > 0 ? !branch.terminalEnd : !branch.terminalStart)) continue
+        tails.push({ branch, list, tip: end.tip, root: rootIndex, inward: end.inward, matched: root ? { otherBranch: root.run.otherBranch, otherIndex: root.otherIndex } : null, length, cut: true })
+        continue
+      }
       // A whole short stroke at a junction is a serif or a spur: the corner
       // matching and the span warp handle those better than a retraction.
       // So is a short unmatched end of a matched stroke: a terminal that ends
@@ -382,6 +395,19 @@ function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame) {
   return tails
 }
 
+// Whether a free end of a branch is the arm of a cut loop that heads against
+// the free end of the other glyph the cut mirrors.
+function cutArm(samples, end, branch, cuts) {
+  if (!cuts.length || samples.length < 3) return false
+  const tip = samples[end.tip].point
+  const back = samples[Math.max(0, Math.min(samples.length - 1, end.tip + end.inward * Math.max(1, Math.round(samples.length / 6))))].point
+  const length = Math.hypot(tip.x - back.x, tip.y - back.y) || 1
+  const heading = { x: (tip.x - back.x) / length, y: (tip.y - back.y) / length }
+  return cuts.some((cut) => cut.direction &&
+    Math.hypot(cut.point.x - tip.x, cut.point.y - tip.y) < branch.radius * 2.5 + cut.gap &&
+    heading.x * cut.direction.x + heading.y * cut.direction.y < -0.2)
+}
+
 // Free stroke ends (and pruned spurs) of a glyph, normalised: in its own
 // frame, or (with `place`, for the second glyph) laid over the first glyph by
 // the stroke matching's fit and normalised in the first glyph's frame.
@@ -395,7 +421,8 @@ function endsOf(glyph, place) {
 // The pairing of the strokes of two analysed glyphs (frames already aligned).
 // Returns { from: coverage, to: coverage, tails: { from, to } }.
 // holePairs: [[fromContour, toContour]] counters that correspond.
-export function matchStrokes(fromGlyph, toGlyph, holePairs = []) {
+// cuts: { from: [...], to: [...] } loops cut open (see tailsOf).
+export function matchStrokes(fromGlyph, toGlyph, holePairs = [], cuts = {}) {
   if (!fromGlyph?.skeleton || !toGlyph?.skeleton) return null
   const size = Math.max(fromGlyph.size || 1, 1e-6)
   const fromLists = branchSamples(fromGlyph, size / 90)
@@ -424,9 +451,9 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = []) {
     to,
     tails: {
       from: tailsOf(from, (fromGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(fromGlyph, toGlyph).map((tip) => tip.branch)),
-        { fitted: endsOf(toGlyph, place), framed: endsOf(toGlyph, null) }, fromGlyph.frame),
+        { fitted: endsOf(toGlyph, place), framed: endsOf(toGlyph, null) }, fromGlyph.frame, cuts.from ?? []),
       to: tailsOf(to, (toGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(toGlyph, fromGlyph).map((tip) => tip.branch)),
-        { fitted: endsOf(fromGlyph, null), framed: endsOf(fromGlyph, null) }, toGlyph.frame)
+        { fitted: endsOf(fromGlyph, null), framed: endsOf(fromGlyph, null) }, toGlyph.frame, cuts.to ?? [])
     }
   }
 }

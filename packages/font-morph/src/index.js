@@ -803,9 +803,9 @@ function partFromPoints(points) {
 // outline anchors it yields on the first glyph for alignContours, keeps the
 // corners of retracting tails out of the corner matching, and returns what
 // the overlays draw. Never throws; returns null when there is nothing to add.
-function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs) {
+function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs, cuts = {}) {
   try {
-    const match = matchStrokes(fromGlyph, toGlyph, holePairs)
+    const match = matchStrokes(fromGlyph, toGlyph, holePairs, cuts)
     if (!match) return null
     const { anchors, stretches } = strokeAnchors(fromGlyph, toGlyph, match, contourPairs)
     fromGlyph.strokeAnchors = anchors
@@ -967,9 +967,15 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     const indexPairs = (matches) => matches
       .map((match) => [fromContext.indexOf.get(match.from), toContext.indexOf.get(match.to)])
       .filter(([a, b]) => a !== undefined && b !== undefined)
+    // Where loops were cut open, and which way the free end each cut mirrors heads.
+    const cuts = { from: [], to: [] }
+    for (const op of plan.ops) {
+      if (op.type !== 'open' || !op.tip) continue
+      cuts[op.side].push({ point: { x: (op.a.x + op.b.x) / 2, y: (op.a.y + op.b.y) / 2 }, gap: op.gap, direction: op.tip.direction })
+    }
     const strokes = options.strokes === false
       ? null
-      : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)])
+      : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)], cuts)
 
     return {
       retracting,
