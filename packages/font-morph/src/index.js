@@ -766,13 +766,13 @@ function flattenGlyphParts(glyph) {
 
 // Centre line + skeleton-relative corner descriptors for a list of flattened
 // contours. Returns { analysis, indexOf: Map(part -> contour index), records }.
-function skeletonContextForRecords(records) {
+function skeletonContextForRecords(records, overrides = {}) {
   if (!records?.length) return null
 
   try {
     return {
       records,
-      analysis: analyzeGlyph(records.map((record) => record.contour)),
+      analysis: analyzeGlyph(records.map((record) => record.contour), overrides),
       indexOf: new Map(records.map((record, index) => [record.part, index]))
     }
   } catch {
@@ -939,7 +939,11 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
       }
 
       if (changed) {
-        const rebuilt = skeletonContextForRecords(records)
+        // The arms either side of every cut keep their free ends.
+        const keepTips = plan.ops
+          .filter((op) => op.side === side && op.type === 'open' && op.record)
+          .map((op) => ({ x: (op.a.x + op.b.x) / 2, y: (op.a.y + op.b.y) / 2, reach: op.gap / 2 + Math.hypot(op.a.x - op.b.x, op.a.y - op.b.y) }))
+        const rebuilt = skeletonContextForRecords(records, keepTips.length ? { keepTips } : {})
         if (!rebuilt) return null
         if (side === 'from') fromContext = rebuilt
         else toContext = rebuilt

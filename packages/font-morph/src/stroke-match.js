@@ -618,7 +618,7 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
   const otherList = otherLists.find((entry) => entry.branch.id === otherRoot.branch)
   const otherLast = otherList.samples.length - 1
   const atEnd = tail.matched && ((otherRoot.index <= 1 && otherList.branch.terminalStart) || (otherRoot.index >= otherLast - 1 && otherList.branch.terminalEnd))
-  const half = Math.min(otherContour.total * 0.08, (atEnd ? 0.9 : 0.35) * Math.min(otherRoot.r, rootStation.r))
+  const half = Math.min(otherContour.total * 0.08, (atEnd || tail.cut ? 0.9 : 0.35) * Math.min(otherRoot.r, rootStation.r))
   const landing = [target.arc - half, target.arc, target.arc + half]
 
   const anchors = []
