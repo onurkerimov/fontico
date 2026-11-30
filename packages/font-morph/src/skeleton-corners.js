@@ -659,7 +659,34 @@ function pruneGraph(nodes, initialBranches, width, distance, kept = null) {
       const outerRadius = outer.length ? outer.reduce((sum, value) => sum + value, 0) / outer.length : 0
       const stub = length < reference * 1.5 + 1.5
       const serif = length < reference * 3.6 + 1.5 && outerRadius < reference * 0.55
-      if ((stub || serif) && !(kept && length > reference * 0.8 && kept(ordered[ordered.length - 1]))) {
+      // A stroke that crosses another one and ends on both sides of it (the
+      // tail of a "Q" through its bowl): the part beyond the crossing
+      // continues a free-ended stroke straight on, it is not a spur.
+      const heading = (pixels) => {
+        const step = Math.min(pixels.length - 1, Math.max(2, Math.round(reference * 1.5)))
+        const dx = (pixels[step] % width) - (pixels[0] % width)
+        const dy = Math.floor(pixels[step] / width) - Math.floor(pixels[0] / width)
+        const length = Math.hypot(dx, dy) || 1
+        return { x: dx / length, y: dy / length }
+      }
+      // Free-ended strokes at this junction, or one short step away (a
+      // crossing thins into two junctions joined by a stretch of the bowl).
+      const freeHeadings = (node, exclude, depth) => (incident.get(node) ?? []).flatMap((other) => {
+        if (other === exclude || other === index) return []
+        const branchOther = branches[other]
+        if (!branchOther.alive || branchOther.closed || branchOther.a === branchOther.b) return []
+        const far = branchOther.a === node ? branchOther.b : branchOther.a
+        const pixels = branchOther.a === node ? branchOther.pixels : [...branchOther.pixels].reverse()
+        if ((incident.get(far)?.length ?? 0) === 1) return pixels.length >= 4 ? [heading(pixels)] : []
+        if (depth > 0 && pixels.length < reference * 3 + 2) return freeHeadings(far, other, depth - 1)
+        return []
+      })
+      const crossing = length > reference * 1.2 &&
+        freeHeadings(junction, index, 1).some((h) => {
+          const a = heading(ordered)
+          return a.x * h.x + a.y * h.y < -0.85
+        })
+      if ((stub || serif) && !crossing && !(kept && length > reference * 0.8 && kept(ordered[ordered.length - 1]))) {
         drop.push(index)
         pruned.push(ordered[ordered.length - 1])
       }
