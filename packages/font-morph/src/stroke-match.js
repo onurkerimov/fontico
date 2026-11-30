@@ -121,6 +121,13 @@ function labelRings(glyph, lists) {
         const hit = castRay(glyph, sample.point, { x: normal.x * sign, y: normal.y * sign }, limit)
         if (hit && glyph.contours[hit.contour].hole) sample.rings.push(hit.contour)
       }
+      // The same counter on both sides: a stroke that pokes into the counter
+      // (the inner end of the tail of a "Q"), not one that runs round it.
+      sample.inside = null
+      if (sample.rings.length === 2 && sample.rings[0] === sample.rings[1]) {
+        sample.inside = sample.rings[0]
+        sample.rings = []
+      }
     }
   }
 }
@@ -317,7 +324,9 @@ function coverRuns(own, other, ownLists, otherLists, holeMap) {
 // tail of a stroke the other glyph lacks or has shorter.
 // cuts: [{ point, gap, direction }] where loops of this glyph were cut open,
 // with the heading of the other glyph's free end the cut mirrors.
-function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame, cuts = []) {
+// poking: ids of strokes that poke into a counter whose partner has nothing
+// inside (they retract into the bowl whatever the other guards say).
+function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame, cuts = [], poking = new Set()) {
   const tails = []
   for (const { list, runs, near } of coverage) {
     const { branch, samples } = list
@@ -350,7 +359,7 @@ function tailsOf(coverage, minimumStroke, lone, otherEnds, ownFrame, cuts = []) 
       // of the loop the other glyph does not have. It retracts however short
       // it is and whatever free end the other glyph has nearby (that end is
       // its sibling's).
-      if (cutArm(samples, end, branch, cuts)) {
+      if (poking.has(branch.id) || cutArm(samples, end, branch, cuts)) {
         if (!root && !(end.inward > 0 ? !branch.terminalEnd : !branch.terminalStart)) continue
         tails.push({ branch, list, tip: end.tip, root: rootIndex, inward: end.inward, matched: root ? { otherBranch: root.run.otherBranch, otherIndex: root.otherIndex } : null, length, cut: true })
         continue
@@ -444,6 +453,18 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = [], cuts = {}) {
   const backward = new Map(holePairs.map(([a, b]) => [b, a]))
   const from = coverRuns(fromGlyph, toGlyph, fromLists, toLists, forward)
   const to = coverRuns(toGlyph, fromGlyph, toLists, fromLists, backward)
+  // Strokes that poke into a paired counter (the inner end of the tail of a
+  // "Q" that crosses its bowl) where the partner counter is empty.
+  const pokingInto = (ownLists, otherLists, map) => {
+    const occupied = new Set(otherLists.flatMap((list) => list.samples.map((sample) => sample.inside).filter((hole) => hole !== null)))
+    const result = new Set()
+    for (const list of ownLists) {
+      if (list.branch.closed) continue
+      const inside = list.samples.filter((sample) => sample.inside !== null && map.has(sample.inside) && !occupied.has(map.get(sample.inside)))
+      if (inside.length >= list.samples.length * 0.5) result.add(list.branch.id)
+    }
+    return result
+  }
   return {
     fromLists,
     toLists,
@@ -451,9 +472,9 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = [], cuts = {}) {
     to,
     tails: {
       from: tailsOf(from, (fromGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(fromGlyph, toGlyph).map((tip) => tip.branch)),
-        { fitted: endsOf(toGlyph, place), framed: endsOf(toGlyph, null) }, fromGlyph.frame, cuts.from ?? []),
+        { fitted: endsOf(toGlyph, place), framed: endsOf(toGlyph, null) }, fromGlyph.frame, cuts.from ?? [], pokingInto(fromLists, toLists, forward)),
       to: tailsOf(to, (toGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(toGlyph, fromGlyph).map((tip) => tip.branch)),
-        { fitted: endsOf(fromGlyph, null), framed: endsOf(fromGlyph, null) }, toGlyph.frame, cuts.to ?? [])
+        { fitted: endsOf(fromGlyph, null), framed: endsOf(fromGlyph, null) }, toGlyph.frame, cuts.to ?? [], pokingInto(toLists, fromLists, backward))
     }
   }
 }
