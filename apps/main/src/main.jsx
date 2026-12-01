@@ -71,6 +71,12 @@ const skeletonAlignMethods = [
   { value: 'stem', label: 'Main stem' },
   { value: 'landmarks', label: 'Landmarks' }
 ]
+// How glyphs are matched: the default corner and stroke matching, or the
+// deep matching of pen strokes (slower; for script and display letters).
+const strokeMatchers = [
+  { value: 'default', label: 'Default' },
+  { value: 'deep', label: 'Deep (script)' }
+]
 const skeletonOverlayColors = { pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
 // Each font has one colour wherever it shows: the dot by its name, its
 // spoke of the triangle, and its lines in the overlay.
@@ -102,6 +108,7 @@ const defaultState = {
   skeletonOverlay: 'off',
   skeletonAlign: noSkeletonAlign,
   skeletonAlignMethod: 'closest',
+  strokeMatcher: 'default',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
     B: { category: 'Serif', trait: 'any' },
@@ -335,12 +342,12 @@ function slotShares(mode, x, y) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: bg fg a b mix [text overlay focus align alignby], then with three fonts
+// URL: bg fg a b mix [text overlay focus align alignby match], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
 // fonts=4 a2 b2 mix2. A slot's constraint is written only when it is not the
 // default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
 // focus: the font kept singled out in the overlay (a b c a2 b2).
-function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
+function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod, strokeMatcher }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -356,6 +363,7 @@ function encodeState({ palette, mode, picks, customText, position, constraints, 
     params.set('align', encodeSkeletonAlign(skeletonAlign))
     if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
   }
+  if (strokeMatcher && strokeMatcher !== 'default') params.set('match', strokeMatcher)
   if (mode !== 2) {
     params.set('fonts', String(mode))
     for (const slot of slotsByMode[mode].slice(2)) params.set(slotParams[slot], picks[slot])
@@ -449,6 +457,7 @@ function decodeState(previous = null) {
     focusSlot: slotsByMode[mode].find((slot) => slotParams[slot] === params.get('focus')) ?? null,
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
+    strokeMatcher: decodeOption(params.get('match'), strokeMatchers, defaultState.strokeMatcher),
     constraints
   }
 }
@@ -1437,6 +1446,7 @@ function App() {
   const lastOverlayRef = useRef(initial.skeletonOverlay === 'off' ? 'skeleton' : initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
+  const [strokeMatcher, setStrokeMatcher] = useState(initial.strokeMatcher)
   const [constraints, setConstraints] = useState(initial.constraints)
   const skipHistoryPushRef = useRef(true)
   const lastHistoryPushRef = useRef(0)
@@ -1473,6 +1483,8 @@ function App() {
   const previewText = customText.trim()
   const compositionText = previewText || jointFontName
   const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
+  // Everything the engine is given besides the fonts and the text.
+  const morphOptions = useMemo(() => ({ align: alignOptions, ...(strokeMatcher === 'deep' ? { matcher: 'deep' } : {}) }), [alignOptions, strokeMatcher])
 
   const loadedA = loaded.A?.id === picks.A ? loaded.A : null
   const loadedB = loaded.B?.id === picks.B ? loaded.B : null
@@ -1495,7 +1507,7 @@ function App() {
   const activeFocus = overlayOn
     ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
     : null
-  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
+  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod, strokeMatcher }
   const query = encodeState(stateForUrl)
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
   const css = [
@@ -1577,6 +1589,7 @@ function App() {
       setHoverSlot(null)
       setSkeletonAlign(next.skeletonAlign)
       setSkeletonAlignMethod(next.skeletonAlignMethod)
+      setStrokeMatcher(next.strokeMatcher)
       setConstraints(next.constraints)
       setOpenSlot(null)
     }
@@ -1615,7 +1628,7 @@ function App() {
           return
         }
 
-        const interpolator = buildTextInterpolator(pathA, pathB, { align: alignOptions })
+        const interpolator = buildTextInterpolator(pathA, pathB, morphOptions)
 
         if (!cancelled) {
           setInterpolatorState({
@@ -1641,7 +1654,7 @@ function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [mode, compositionText, loadedA, loadedB, loadingAny, alignOptions])
+  }, [mode, compositionText, loadedA, loadedB, loadingAny, morphOptions])
 
   const renderedMorph = useMemo(() => {
     if (!interpolatorState.interpolator) return { frame: null, error: '' }
@@ -1683,11 +1696,11 @@ function App() {
     if (!multiFonts) return null
     try {
       // debug: what the overlays draw; it is a by-product of the pairing.
-      return buildTextMastersGrid(multiFonts, compositionText.replace(/\n/g, ' '), { align: alignOptions, debug: true })
+      return buildTextMastersGrid(multiFonts, compositionText.replace(/\n/g, ' '), { ...morphOptions, debug: true })
     } catch {
       return null
     }
-  }, [multiFonts, compositionText, alignOptions])
+  }, [multiFonts, compositionText, morphOptions])
   const multiView = useMemo(() => {
     if (!multiMasters) return null
     try {
@@ -1879,7 +1892,7 @@ function App() {
     const options = {
       familyName: `${activeSlots.map((slot) => families[slot]).join(' ')} Morph`,
       instances: [...activeSlots.map((slot, index) => ({ name: families[slot], location: corners[index] })), middle],
-      align: alignOptions
+      ...morphOptions
     }
     const fileName = `fontico-${activeSlots.map((slot) => safeFileName(families[slot])).join('-')}-variable.ttf`
     const started = performance.now()
@@ -2147,6 +2160,14 @@ function App() {
                     <span>Align by</span>
                     <select value={skeletonAlignMethod} onChange={(event) => setSkeletonAlignMethod(event.target.value)}>
                       {skeletonAlignMethods.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="menu-row">
+                    <span>Matching</span>
+                    <select value={strokeMatcher} onChange={(event) => setStrokeMatcher(event.target.value)}>
+                      {strokeMatchers.map((option) => (
                         <option key={option.value} value={option.value}>{option.label}</option>
                       ))}
                     </select>
