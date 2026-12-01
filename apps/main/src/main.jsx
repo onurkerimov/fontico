@@ -1,4 +1,4 @@
-import React, { Component, memo, useEffect, useMemo, useRef, useState } from 'react'
+import React, { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Check,
@@ -11,6 +11,7 @@ import {
   Layers,
   Link,
   Palette,
+  RefreshCw,
   RotateCcw,
   Share2,
   Shuffle,
@@ -19,28 +20,23 @@ import {
   X
 } from 'lucide-react'
 import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
+import { blendGlyphMasters, morphFrameToSvg, triangleWeights } from '@kerimov/font-morph/blend'
+import { axisValue } from '@kerimov/font-morph/font-file'
+import { blendSkeletonMasters } from '@kerimov/font-morph/overlay'
+import { glyphKey } from '@kerimov/font-morph/pool'
+import { familyStyles, namedInstances, resolveStyle, weightName } from '@kerimov/font-morph/styles'
+import { ensureInPool, loadFontFile, pool, styledRecord } from './engine.js'
 import {
-  axisValue,
-  blendGlyphMasters,
-  blendSkeletonMasters,
-  blendTextMasters,
-  buildTextInterpolator,
-  buildTextMastersGrid,
   canvasSize,
-  exportVariableFont,
-  exportVariableFontGrid,
-  familyStyles,
-  morphFrameHasPaths,
-  namedInstances,
-  morphFramePaths,
-  morphFrameToSvg,
-  parseFont,
-  resolveStyle,
-  styledFont,
-  textPath,
-  triangleWeights,
-  weightName
-} from '@kerimov/font-morph'
+  fitLine,
+  gridFrame,
+  layoutLine,
+  pairFrame,
+  pairFrameForSvg,
+  placePairMasters,
+  placePairing,
+  viewBoxForBounds
+} from './preview.js'
 import { bundledGoogleFonts } from '../../../src/google-fonts-catalog'
 import { eightFontsEnabled } from './features.js'
 import {
@@ -96,7 +92,6 @@ const skeletonAlignOptions = [
 const noSkeletonAlign = { xOffset: false, yOffset: false, xScale: false, yScale: false }
 const skeletonAlignMethods = [
   { value: 'closest', label: 'Closest points' },
-  { value: 'stem', label: 'Main stem' },
   { value: 'landmarks', label: 'Landmarks' }
 ]
 // How glyphs are matched: the default corner and stroke matching, or the
@@ -131,6 +126,9 @@ const defaultPalette = {
   bgLuminance: 0,
   textLuminance: 0
 }
+// What is previewed when the link carries no text (a fresh load, or the text
+// field left empty).
+const defaultPreviewText = 'Kerimov'
 const defaultState = {
   palette: defaultPalette,
   picks: {
@@ -163,7 +161,8 @@ const fallbackFonts = [
   { id: 'space-mono', family: 'Space Mono', category: 'Monospace', directory: 'spacemono', fileName: 'SpaceMono-Regular.ttf', popularity: 99, subsets: ['latin'] },
   { id: 'oswald', family: 'Oswald', category: 'Display', directory: 'oswald', fileName: 'Oswald[wght].ttf', popularity: 18, subsets: ['latin'], axes: ['wght'] }
 ]
-const fontCache = new Map()
+// What the variable font holds: the printable ASCII range.
+const exportCharacters = Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index)).join('')
 
 for (const font of fallbackFonts) {
   if (!fontMap.has(font.id)) fontMap.set(font.id, font)
@@ -222,44 +221,11 @@ function isRandomSafeFont(font) {
   return Boolean(font.directory && font.fileName && font.subsets?.includes('latin'))
 }
 
-function googleFontDirectory(family) {
-  return family.toLowerCase().replace(/[^a-z0-9]+/g, '')
-}
-
 function fallbackGoogleFontFileName(option) {
   const stem = option.family.replace(/[^a-z0-9]+/gi, '')
   const axes = option.axes?.filter((axis) => axis !== 'ital') ?? []
   if (axes.length) return `${stem}[${axes.join(',')}].ttf`
   return `${stem}-Regular.ttf`
-}
-
-function googleFontRawUrl(option, license = 'ofl') {
-  if (!option.directory || !option.fileName) return null
-  return `https://raw.githubusercontent.com/google/fonts/main/${license}/${option.directory}/${encodeURIComponent(option.fileName)}`
-}
-
-async function fetchGoogleFontFile(option, fileName = null, license = null) {
-  const resolved = {
-    ...option,
-    directory: option.directory ?? googleFontDirectory(option.family),
-    fileName: fileName ?? option.fileName ?? fallbackGoogleFontFileName(option)
-  }
-  const licenses = [...new Set([license ?? option.license, 'ofl', 'apache', 'ufl'].filter(Boolean))]
-
-  for (const license of licenses) {
-    const url = googleFontRawUrl(resolved, license)
-    if (!url) continue
-
-    try {
-      const response = await fetch(url)
-      if (!response.ok) continue
-      return { buffer: await response.arrayBuffer(), fileName: resolved.fileName }
-    } catch {
-      // Try the next known google/fonts license bucket.
-    }
-  }
-
-  throw new Error(`No parseable TTF found for ${option.family}`)
 }
 
 // How a slot value is got: the family's catalog entry, the file to fetch and
@@ -273,36 +239,9 @@ function slotSource(value) {
   return resolved ? { option, read, resolved, fileKey: `${read.family}/${resolved.fileName}` } : null
 }
 
-// One fetched and parsed file of a family (several slots can share it).
-async function loadFontFile(source) {
-  const key = source.fileKey
-  if (fontCache.has(key)) return fontCache.get(key)
-
-  const loaded = fetchGoogleFontFile(source.option, source.resolved.fileName, source.resolved.license)
-    .then(({ buffer, fileName }) => ({ key, fileName, font: parseFont(buffer) }))
-    .catch((error) => {
-      fontCache.delete(key)
-      throw error
-    })
-  fontCache.set(key, loaded)
-  return loaded
-}
-
-// The font of a slot once its file is in: the file pinned at the style's
-// location and slanted where asked. The same object for the same value, so
-// what is built from it is not rebuilt.
-const slotFontCache = new Map()
+// The font of a slot once its file is in (see styledRecord in engine.js).
 function slotFont(value, source, file) {
-  const key = `${value}|${file.key}`
-  if (!slotFontCache.has(key)) {
-    slotFontCache.set(key, {
-      id: value,
-      family: slotLabel(value),
-      font: styledFont(file.font, source.resolved),
-      synthetic: Boolean(source.resolved.slant)
-    })
-  }
-  return slotFontCache.get(key)
+  return styledRecord(value, slotLabel(value), source.resolved, file)
 }
 
 function readableTextColor(bg) {
@@ -557,25 +496,6 @@ function safeFileName(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')
 }
 
-function coreFamilyWord(family) {
-  const genericWords = new Set(['display', 'sans', 'serif', 'mono', 'slab', 'text', 'pro', 'one'])
-  return family
-    .split(/\s+/)
-    .map((word) => word.replace(/[^a-z0-9]/gi, ''))
-    .find((word) => word && !genericWords.has(word.toLowerCase())) ?? family.replace(/[^a-z0-9]/gi, '')
-}
-
-function makeJointFontName(fontA, fontB) {
-  if (fontA.id === fontB.id) return fontA.family
-  const a = coreFamilyWord(fontA.family)
-  const b = coreFamilyWord(fontB.family)
-  const prefix = a.slice(0, Math.max(3, Math.ceil(a.length * 0.65)))
-  const suffix = b.slice(Math.floor(b.length * 0.5))
-  const name = `${prefix}${suffix}`.slice(0, 18)
-
-  return name.charAt(0).toUpperCase() + name.slice(1)
-}
-
 async function copyText(value, onDone) {
   try {
     await navigator.clipboard.writeText(value)
@@ -608,7 +528,9 @@ function blendToSvg(view, { fill, background, title }) {
   const [x, y, width, height] = view.viewBox.split(' ').map(Number)
   const size = Math.max(width, height) * 1.1
   const box = [x + width / 2 - size / 2, y + height / 2 - size / 2, size, size].map((value) => Number(value.toFixed(2)))
-  const paths = view.glyphs.map((glyph) => `<path d="${glyph.d}" transform="translate(${glyph.x} 0)"/>`).join('')
+  // A glyph drawn as plain fonts exports the font with the largest share.
+  const outline = (glyph) => glyph.d ?? glyph.layers.reduce((best, layer) => (layer.opacity > best.opacity ? layer : best)).d
+  const paths = view.glyphs.map((glyph) => `<path d="${outline(glyph)}" transform="translate(${glyph.x} 0)"/>`).join('')
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box.join(' ')}" width="1000" height="1000">` +
     `<title>${escapeXml(title)}</title>` +
     `<rect x="${box[0]}" y="${box[1]}" width="${size}" height="${size}" fill="${background}"/>` +
@@ -644,69 +566,6 @@ async function makeShareImage({ palette, svg, lines }) {
   ctx.fillText(`${pointMapping} / ${toHex(background)} / ${toHex(foreground)}`, 740, 540)
 
   return canvas.toDataURL('image/png')
-}
-
-function safeMorphFramePaths(frame) {
-  try {
-    return frame ? morphFramePaths(frame).filter((glyph) => glyph.fillPath) : []
-  } catch {
-    return []
-  }
-}
-
-function safeMorphFrameHasPaths(frame) {
-  try {
-    return morphFrameHasPaths(frame)
-  } catch {
-    return false
-  }
-}
-
-function pathBounds(pathData) {
-  const values = pathData.match(/-?\d*\.?\d+(?:e[-+]?\d+)?/gi)?.map(Number) ?? []
-  const xs = []
-  const ys = []
-
-  for (let index = 0; index < values.length - 1; index += 2) {
-    xs.push(values[index])
-    ys.push(values[index + 1])
-  }
-
-  if (!xs.length || !ys.length) return null
-
-  return {
-    x1: Math.min(...xs),
-    y1: Math.min(...ys),
-    x2: Math.max(...xs),
-    y2: Math.max(...ys)
-  }
-}
-
-function mergeBounds(bounds) {
-  const validBounds = bounds.filter(Boolean)
-  if (!validBounds.length) return null
-
-  return {
-    x1: Math.min(...validBounds.map((bound) => bound.x1)),
-    y1: Math.min(...validBounds.map((bound) => bound.y1)),
-    x2: Math.max(...validBounds.map((bound) => bound.x2)),
-    y2: Math.max(...validBounds.map((bound) => bound.y2))
-  }
-}
-
-function viewBoxForBounds(bounds) {
-  if (!bounds) return '0 0 1000 1000'
-
-  const width = Math.max(bounds.x2 - bounds.x1, 1)
-  const height = Math.max(bounds.y2 - bounds.y1, 1)
-  const padding = Math.max(16, height * 0.08)
-
-  return [
-    bounds.x1 - padding,
-    bounds.y1 - padding,
-    width + padding * 2,
-    height + padding * 2
-  ].map((value) => Number(value.toFixed(2))).join(' ')
 }
 
 function drawableGlyphs(glyphs) {
@@ -1239,8 +1098,8 @@ function StyleChooser({ slot, value, onPick }) {
 // picker), a dice and the font's share. Clicking the name turns it into a
 // search field with the category / trait filters and the matching fonts.
 function FontSlot({
-  slot, family, sample, share, value, constraint, align, drop, loading, inUse = [], compact = false, failed = false,
-  open, onOpen, onPick, onConstraint, onDice, color, pinned, onPin, onHover
+  slot, family, sample, share, value, constraint, align, drop, loading, error = null, inUse = [], compact = false, failed = false,
+  open, onOpen, onPick, onConstraint, onDice, onRetry, color, pinned, onPin, onHover
 }) {
   const rootRef = useRef(null)
   const inputRef = useRef(null)
@@ -1294,7 +1153,7 @@ function FontSlot({
   return (
     <div
       ref={rootRef}
-      className={`slot slot-${align}${open ? ' slot-open' : ''}${color ? ' slot-colored' : ''}${compact ? ' slot-compact' : ''}`}
+      className={`slot slot-${align}${open ? ' slot-open' : ''}${color ? ' slot-colored' : ''}${compact ? ' slot-compact' : ''}${error ? ' slot-failed' : ''}`}
       style={{ '--share': share, '--slot-color': color ?? undefined }}
       onPointerEnter={(event) => {
         if (event.pointerType === 'mouse') onHover(true)
@@ -1305,11 +1164,23 @@ function FontSlot({
       }}
       onBlur={() => onHover(false)}
     >
-      {compact ? null : (
+      {error ? (
+        // The font did not load: said here, in its own slot, with a way to try
+        // again. The name beside it still picks another font, the dice too.
+        <div className="slot-sample slot-error" role="alert">
+          {compact ? null : <span>{error}</span>}
+          <button type="button" onClick={onRetry} aria-label={`Retry loading font ${slot} (${family})`} title={error}>
+            <RefreshCw size={12} aria-hidden="true" />
+            Retry
+          </button>
+        </div>
+      ) : compact ? null : (
         <button type="button" className="slot-sample" tabIndex="-1" aria-hidden="true" onClick={() => onOpen(!open)}>
           {sample ? (
             <svg viewBox={sample.viewBox} preserveAspectRatio={`${align === 'left' ? 'xMin' : align === 'right' ? 'xMax' : 'xMid'}YMid meet`}>
-              <GlyphPaths glyphs={sample.glyphs} maskPrefix={`fontico-sample-${slot}`} />
+              {sample.paths.map((glyph, index) => (
+                <path key={index} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
+              ))}
             </svg>
           ) : <span className="slot-sample-wait">{loading ? '···' : failed ? 'Not available' : ''}</span>}
         </button>
@@ -1618,11 +1489,75 @@ function ActionButton({ copied, icon, copiedIcon = <Check size={15} />, children
   )
 }
 
-function glyphBlendBounds(blended) {
-  return mergeBounds(blended.glyphs.map((glyph) => {
-    const own = pathBounds(glyph.d)
-    return own ? { x1: own.x1 + glyph.x, y1: own.y1, x2: own.x2 + glyph.x, y2: own.y2 } : null
-  }))
+// Re-renders when the engine pool has something new. Answers that arrive
+// together (the glyphs of a word) cause one render.
+function usePoolTick() {
+  const [tick, setTick] = useState(0)
+  const frame = useRef(0)
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+      window.cancelAnimationFrame(frame.current)
+      frame.current = 0
+    }
+  }, [])
+  const bump = useCallback(() => {
+    if (frame.current || !alive.current) return
+    frame.current = window.requestAnimationFrame(() => {
+      frame.current = 0
+      if (alive.current) setTick((current) => current + 1)
+    })
+  }, [])
+  return [tick, bump]
+}
+
+// A font's own sample: its glyphs side by side as the font sets them.
+function sampleOf(glyphs) {
+  if (!glyphs) return null
+  const line = layoutLine(glyphs)
+  const paths = line.glyphs.filter((glyph) => glyph.d).map((glyph) => ({ d: glyph.d, x: glyph.x }))
+  return paths.length ? { paths, viewBox: viewBoxForBounds(line.bounds) } : null
+}
+
+// Glyphs of the two-font preview: the morph (counters cut out with a mask),
+// or a font's own outline where there is no morph (yet).
+function PairGlyphs({ glyphs }) {
+  return (
+    <>
+      <GlyphPaths glyphs={glyphs.filter((glyph) => !glyph.layers)} maskPrefix="fontico-morph" />
+      {glyphs.flatMap((glyph) => (glyph.layers ?? []).map((layer, index) => (
+        <path
+          key={`plain-${glyph.id}-${index}`}
+          className="plain-glyph"
+          d={layer.d}
+          transform={layer.transform}
+          fill="currentColor"
+          fillRule="nonzero"
+          opacity={layer.opacity}
+        />
+      )))}
+    </>
+  )
+}
+
+// Glyphs of a blend of masters (or of plain fonts) side by side.
+function GridGlyphs({ glyphs }) {
+  return glyphs.flatMap((glyph) => (glyph.layers
+    ? glyph.layers.map((layer, index) => (
+        <path
+          key={`plain-${glyph.index}-${index}`}
+          className="plain-glyph"
+          d={layer.d}
+          transform={`translate(${glyph.x} 0)`}
+          fill="currentColor"
+          fillRule="nonzero"
+          opacity={layer.opacity}
+        />
+      ))
+    : [<path key={`blend-${glyph.index}`} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />]
+  ))
 }
 
 function App() {
@@ -1653,12 +1588,12 @@ function App() {
   const [failed, setFailed] = useState({})
   const [presetsOpen, setPresetsOpen] = useState(false)
   const presetsRef = useRef(null)
-  const [interpolatorState, setInterpolatorState] = useState({
-    interpolator: null,
-    diagnostics: null,
-    busy: true,
-    error: ''
-  })
+  // File keys that are being asked for again after they failed to load.
+  const [retries, setRetries] = useState({})
+  const [poolTick, bumpPool] = usePoolTick()
+  // Glyphs whose build broke (not: cannot be built): drawn plain, not retried.
+  const failedGlyphsRef = useRef(new Set())
+  const lastBuildRef = useRef({ fonts: '', text: '' })
   const [messages, setMessages] = useState([])
   const [copiedLink, setCopiedLink] = useState(false)
   const [copiedCss, setCopiedCss] = useState(false)
@@ -1666,9 +1601,9 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef(null)
   const downloadRef = useRef(null)
-  // The variable font is built in a worker: { busy, done, total }.
+  // The variable font is built in the workers: { busy, done, total }.
   const [fontExport, setFontExport] = useState({ busy: false, done: 0, total: 0 })
-  const exportWorkerRef = useRef(null)
+  const exportTaskRef = useRef(null)
   const liveRef = useRef(initial.position)
   const isScrubbingRef = useRef(false)
   const stateRef = useRef(null)
@@ -1679,15 +1614,8 @@ function App() {
   const activeFontB = fontMap.get(familyOf(picks.B)) ?? fontMap.get(defaultState.picks.B)
   const previewPalette = textPalette(palette)
   const morphAmount = live.x
-  // The preview word mixes the names of the first two families in use (font
-  // A's alone when every slot is one family).
-  const [nameFamilyA, nameFamilyB = nameFamilyA] = slotFamilies(mode, picks).map((id) => fontMap.get(id)).filter(Boolean)
-  const jointFontName = useMemo(
-    () => makeJointFontName(nameFamilyA ?? activeFontA, nameFamilyB ?? activeFontB),
-    [nameFamilyA, nameFamilyB, activeFontA, activeFontB]
-  )
   const previewText = customText.trim()
-  const compositionText = previewText || jointFontName
+  const compositionText = previewText || defaultPreviewText
   const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
   // Everything the engine is given besides the fonts and the text.
   const morphOptions = useMemo(() => ({ align: alignOptions, ...(strokeMatcher === 'deep' ? { matcher: 'deep' } : {}) }), [alignOptions, strokeMatcher])
@@ -1699,8 +1627,6 @@ function App() {
     const file = source ? files[source.fileKey] : null
     return [slot, file ? slotFont(picks[slot], source, file) : null]
   })), [sources, files, picks])
-  const loadedA = slotFonts.A
-  const loadedB = slotFonts.B
   // What each axis is (weight, italic or fonts), from the corners.
   const axisInfo = useMemo(() => inferAxes(mode, picks), [mode, picks])
   const currentPreset = useMemo(() => activePreset(mode, picks, availablePresets), [mode, picks])
@@ -1730,32 +1656,46 @@ function App() {
     url: shareUrl
   }).toString()}`
 
-  // Fetch the file of every slot in use.
-  const wanted = [...new Set(activeSlots.map((slot) => sources[slot]?.fileKey).filter(Boolean))].join('\n')
+  // Fetch the file of every slot in use, all at once. A file that fails only
+  // marks the slots that need it; the others load and draw as usual.
+  const wanted = [...new Set(activeSlots.map((slot) => sources[slot]?.fileKey).filter(Boolean))]
+    .map((key) => `${key}\t${retries[key] ?? 0}`)
+    .join('\n')
   useEffect(() => {
     let cancelled = false
     setMessages([])
     const byKey = new Map(activeSlots.map((slot) => [sources[slot]?.fileKey, sources[slot]]))
-    for (const key of wanted.split('\n').filter(Boolean)) {
+    for (const entry of wanted.split('\n').filter(Boolean)) {
+      const key = entry.split('\t')[0]
       const source = byKey.get(key)
       if (!source) continue
       loadFontFile(source)
         .then((file) => {
-          if (!cancelled) setFiles((current) => (current[key] === file ? current : { ...current, [key]: file }))
+          if (cancelled) return
+          setFiles((current) => (current[key] === file ? current : { ...current, [key]: file }))
+          setFailed((current) => (current[key] ? { ...current, [key]: false } : current))
         })
         .catch(() => {
-          if (cancelled) return
-          setFailed((current) => ({ ...current, [key]: true }))
-          setMessages([`Could not load ${slotLabel(source.read ? slotValue(source.read.family, source.read.style.weight, source.read.style.italic) : key)} from Google Fonts.`])
+          if (!cancelled) setFailed((current) => ({ ...current, [key]: true }))
         })
     }
     return () => {
       cancelled = true
     }
   }, [wanted])
+  // A slot whose file could not be fetched or parsed (it can be retried), as
+  // opposed to one whose family does not offer the style at all.
+  const loadFailed = (slot) => Boolean(sources[slot]) && Boolean(failed[sources[slot].fileKey])
   const isLoading = (slot) => Boolean(sources[slot]) && !slotFonts[slot] && !failed[sources[slot].fileKey]
   const isFailed = (slot) => !sources[slot] || Boolean(failed[sources[slot].fileKey])
   const loadingAny = activeSlots.some(isLoading)
+  const failedSlots = activeSlots.filter(isFailed)
+  function retryFont(slot) {
+    const key = sources[slot]?.fileKey
+    if (!key) return
+    setFailed((current) => ({ ...current, [key]: false }))
+    setRetries((current) => ({ ...current, [key]: (current[key] ?? 0) + 1 }))
+  }
 
   useEffect(() => {
     const nextUrl = `${window.location.pathname}?${query}`
@@ -1805,173 +1745,207 @@ function App() {
     return () => window.removeEventListener('popstate', onPopState)
   }, [])
 
-  // Two fonts: the pairwise interpolator (it also feeds the skeleton overlay).
+  // The fonts of the blend, in the order of the masters; null while one is
+  // not there. Everything below is asked of the engine workers: the glyph
+  // outlines of the text in every font, and the masters of every character.
+  const members = activeSlots.map((slot) => slotFonts[slot] ?? null)
+  const memberKeys = members.map((member) => member?.key ?? '').join(' ')
+  const allLoaded = members.every(Boolean)
+  const drawText = compositionText.replace(/\n/g, ' ')
+  // Each font's own sample: the preview text when it is short, else "Ag".
+  const sampleText = drawText.length <= 14 ? drawText : 'Ag'
+  // The eight corners of the cube show their names only.
+  const sampleLines = mode === 8 ? [drawText] : [drawText, sampleText]
+  // What changes the outlines: the alignment options and the matcher.
+  const plainOptions = morphOptions
+  // The overlay data is a by-product of the pairing; it is only asked for
+  // while an overlay is shown.
+  const glyphOptions = useMemo(() => ({ ...morphOptions, debug: overlayOn }), [morphOptions, overlayOn])
+
   useEffect(() => {
-    let cancelled = false
-    const canBuild = mode === 2 && loadedA?.font && loadedB?.font
-
-    if (!canBuild) {
-      setInterpolatorState({ interpolator: null, diagnostics: null, busy: mode === 2 && loadingAny, error: '' })
-      return () => {
-        cancelled = true
-      }
+    for (const member of members) {
+      if (!member) continue
+      ensureInPool(member)
+      for (const line of new Set(sampleLines)) pool.text(member.key, line).then(bumpPool, bumpPool)
     }
+  }, [memberKeys, drawText, sampleLines.join('\n')])
 
-    setInterpolatorState((current) => ({ ...current, busy: true, error: '' }))
-
-    const timer = window.setTimeout(() => {
-      try {
-        const pathA = textPath(loadedA.font, compositionText)
-        const pathB = textPath(loadedB.font, compositionText)
-
-        if (!pathA || !pathB) {
-          if (!cancelled) {
-            setInterpolatorState({
-              interpolator: null,
-              diagnostics: null,
-              busy: false,
-              error: 'Could not create text outlines for this composition.'
-            })
-          }
-          return
-        }
-
-        const interpolator = buildTextInterpolator(pathA, pathB, morphOptions)
-
-        if (!cancelled) {
-          setInterpolatorState({
-            interpolator,
-            diagnostics: interpolator.diagnostics,
-            busy: false,
-            error: ''
-          })
-        }
-      } catch {
-        if (!cancelled) {
-          setInterpolatorState({
-            interpolator: null,
-            diagnostics: null,
-            busy: false,
-            error: 'This font pair could not be interpolated with the selected mapper.'
-          })
-        }
-      }
-    }, 0)
-
-    return () => {
-      cancelled = true
-      window.clearTimeout(timer)
+  // One build per character, in the workers. Characters that were built before
+  // (for these fonts and alignment options) are there at once, so typing only
+  // builds what is new; what is queued for a text or fonts that are gone is
+  // dropped. Edits of the text wait a moment for the next key.
+  useEffect(() => {
+    if (!allLoaded) {
+      pool.keep('preview', [])
+      return undefined
     }
-  }, [mode, compositionText, loadedA, loadedB, loadingAny, morphOptions])
+    const keys = members.map((member) => member.key)
+    const request = () => {
+      members.forEach(ensureInPool)
+      const names = []
+      for (const char of new Set([...drawText])) {
+        if (!char.trim()) continue
+        const name = glyphKey(keys, char, glyphOptions)
+        names.push(name)
+        if (pool.peek(keys, char, glyphOptions) !== undefined) continue
+        pool.glyph(keys, char, glyphOptions).then(bumpPool, (error) => {
+          if (error?.cancelled) return
+          failedGlyphsRef.current.add(name)
+          bumpPool()
+        })
+      }
+      pool.keep('preview', names)
+    }
+    const typing = lastBuildRef.current.fonts === memberKeys && lastBuildRef.current.text !== drawText
+    lastBuildRef.current = { fonts: memberKeys, text: drawText }
+    if (!typing) {
+      request()
+      return undefined
+    }
+    const timer = window.setTimeout(request, 90)
+    return () => window.clearTimeout(timer)
+  }, [memberKeys, allLoaded, drawText, glyphOptions])
 
-  const renderedMorph = useMemo(() => {
-    if (!interpolatorState.interpolator) return { frame: null, error: '' }
+  // What is there of the build: per font the glyphs of the text, per
+  // character the masters (null: cannot be built; undefined: not yet).
+  const built = useMemo(() => {
+    const lines = members.map((member) => (member ? pool.peekText(member.key, drawText) ?? null : null))
+    const chars = [...drawText]
+    const keys = allLoaded ? members.map((member) => member.key) : null
+    let wantedCount = 0
+    let readyCount = 0
+    const known = new Map()
+    const masters = chars.map((char) => {
+      if (!keys || !char.trim()) return undefined
+      if (!known.has(char)) {
+        let glyph = pool.peek(keys, char, glyphOptions)
+        // Until the build with the overlay data is in, the plain one draws.
+        if (glyph === undefined) glyph = pool.peek(keys, char, plainOptions)
+        if (glyph === undefined && failedGlyphsRef.current.has(glyphKey(keys, char, glyphOptions))) glyph = null
+        known.set(char, glyph)
+        wantedCount += 1
+        if (glyph !== undefined) readyCount += 1
+      }
+      return known.get(char)
+    })
+    return { lines, masters, wanted: wantedCount, ready: readyCount, complete: Boolean(keys) && lines.every(Boolean) && readyCount === wantedCount }
+  }, [poolTick, memberKeys, allLoaded, drawText, glyphOptions, plainOptions])
 
-    try {
+  // Two fonts: each font's line set the way the font sets it and fitted to
+  // the canvas; a character morphs between its two places.
+  const pairItems = useMemo(() => {
+    if (mode !== 2 || !built.lines[0] || !built.lines[1]) return null
+    const lineA = layoutLine(built.lines[0])
+    const lineB = layoutLine(built.lines[1])
+    const fitA = fitLine(lineA)
+    const fitB = fitLine(lineB)
+    if (!fitA && !fitB) return null
+    return lineA.glyphs.map((a, index) => {
+      const b = lineB.glyphs[index]
+      const placeA = fitA?.[index] ?? null
+      const placeB = fitB?.[index] ?? null
+      const glyph = built.masters[index]
+      const usable = glyph && glyph.contours.length && placeA && placeB
       return {
-        frame: interpolatorState.interpolator.interpolate(morphAmount),
-        error: ''
+        a,
+        b,
+        placeA,
+        placeB,
+        placed: usable ? placePairMasters(glyph, placeA, placeB) : null,
+        debug: usable && glyph.debug ? placePairing(glyph.debug.pairings[1], placeA, placeB) : null
       }
-    } catch {
-      return {
-        frame: null,
-        error: 'Could not render this interpolation amount.'
-      }
-    }
-  }, [interpolatorState.interpolator, morphAmount])
-  const morph = renderedMorph.frame
-  const morphPaths = useMemo(() => safeMorphFramePaths(morph), [morph])
-  const endpointCenterPath = useMemo(() => {
-    if (mode !== 2) return null
-    if (live.x === 0 && loadedA) return textPath(loadedA.font, compositionText)
-    if (live.x === 100 && loadedB) return textPath(loadedB.font, compositionText)
-    return null
-  }, [mode, compositionText, live.x, loadedA, loadedB])
-  const centerPathBounds = useMemo(() => (
-    endpointCenterPath
-      ? pathBounds(endpointCenterPath.d)
-      : mergeBounds(morphPaths.flatMap((glyph) => [pathBounds(glyph.fillPath), pathBounds(glyph.holePath)]))
-  ), [endpointCenterPath, morphPaths])
-  const morphViewBox = useMemo(() => viewBoxForBounds(centerPathBounds), [centerPathBounds])
-
-  // Three or four fonts: compatible masters for the text, blended at the puck.
-  const multiFonts = useMemo(() => {
-    if (mode === 2) return null
-    const members = slotsByMode[mode].map((slot) => slotFonts[slot])
-    return members.every((member) => member?.font) ? members.map((member) => member.font) : null
-  }, [mode, ...slotNames.map((slot) => slotFonts[slot])])
-  const multiMasters = useMemo(() => {
-    if (!multiFonts) return null
+    })
+  }, [mode, built])
+  const pairView = useMemo(() => {
+    if (!pairItems) return null
     try {
-      // debug: what the overlays draw; it is a by-product of the pairing.
-      return buildTextMastersGrid(multiFonts, compositionText.replace(/\n/g, ' '), { ...morphOptions, debug: true })
+      const frame = pairFrame(pairItems, live.x / 100)
+      return frame.glyphs.length ? { ...frame, viewBox: viewBoxForBounds(frame.bounds) } : null
     } catch {
       return null
     }
-  }, [multiFonts, compositionText, morphOptions])
+  }, [pairItems, live.x])
+
+  // Three, four or eight fonts: the masters blended at the puck, glyph beside glyph.
+  // The same drawing serves whenever not every font is there (one still
+  // loading, one that failed): the fonts that are, cross-faded by their shares.
+  const slotWeights = activeSlots.map((slot) => shares[slot])
+  const gridSource = useMemo(() => {
+    if (mode === 2 && pairItems) return null
+    const present = built.lines.map((line, index) => (line ? index : -1)).filter((index) => index >= 0)
+    if (!present.length) return null
+    const whole = present.length === built.lines.length && mode !== 2
+    return { present, lines: present.map((index) => built.lines[index]), masters: whole ? built.masters : null, whole }
+  }, [mode, pairItems, built])
   const multiView = useMemo(() => {
-    if (!multiMasters) return null
+    if (!gridSource) return null
     try {
-      const location = mode === 3
-        ? { weights: triangleWeights(live.x / 100, live.y / 100) }
-        : mode === 8 ? [live.x / 100, live.y / 100, live.z / 100] : [live.x / 100, live.y / 100]
-      const blended = blendTextMasters(multiMasters, location)
+      let weights = slotWeights
+      if (!gridSource.whole) {
+        const own = gridSource.present.map((index) => slotWeights[index])
+        const sum = own.reduce((total, value) => total + value, 0)
+        weights = own.map((value) => (sum > 0.001 ? value / sum : 1 / own.length))
+      }
+      const frame = gridFrame(gridSource.lines, gridSource.masters, weights)
+      if (!frame.glyphs.length) return null
       // The view box hugs the ink, as it does for the two-font morph, so the
       // text is drawn at the same size in every mode.
-      const bounds = glyphBlendBounds(blended)
-      return { ...blended, floor: (bounds?.y2 ?? 250) + 26, viewBox: bounds ? viewBoxForBounds(bounds) : `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
+      return {
+        ...frame,
+        floor: (frame.bounds?.y2 ?? 250) + 26,
+        viewBox: frame.bounds ? viewBoxForBounds(frame.bounds) : `-40 -1000 ${Math.round(frame.width + 80)} 1350`
+      }
     } catch {
       return null
     }
-  }, [multiMasters, mode, live.x, live.y, live.z])
+  }, [gridSource, mode, live.x, live.y, live.z])
+  const morphedGlyphs = useMemo(() => (multiView?.glyphs ?? []).filter((glyph) => !glyph.layers), [multiView])
   useEffect(() => {
     if (activeFocus) setShownFocus(activeFocus)
   }, [activeFocus])
   useEffect(() => {
     if (skeletonOverlay !== 'off') lastOverlayRef.current = skeletonOverlay
   }, [skeletonOverlay])
-  const slotWeights = activeSlots.map((slot) => shares[slot])
   const activeColors = activeSlots.map((slot) => slotColors[slot])
   const focusIndex = activeFocus ? activeSlots.indexOf(activeFocus) : null
   const ghostIndex = activeSlots.includes(shownFocus) ? activeSlots.indexOf(shownFocus) : null
-  const skeletonDebug = mode === 2 && skeletonOverlay !== 'off'
-    ? interpolatorState.interpolator?.debug ?? null
-    : null
-  const overlayUnit = centerPathBounds
-    ? Math.max(centerPathBounds.y2 - centerPathBounds.y1, 1) / 260
+  const skeletonDebug = useMemo(
+    () => (mode === 2 && overlayOn && pairItems ? pairItems.map((item) => item.debug) : null),
+    [mode, overlayOn, pairItems]
+  )
+  const overlayUnit = pairView?.bounds
+    ? Math.max(pairView.bounds.y2 - pairView.bounds.y1, 1) / 260
     : 1
-  const hasPreview = mode === 2
-    ? Boolean(endpointCenterPath?.d) || safeMorphFrameHasPaths(morph)
-    : Boolean(multiView?.glyphs.length)
-  // Each font's own sample: the preview text when it is short, else "Ag".
-  const sampleText = compositionText.length <= 14 ? compositionText : 'Ag'
-  const samples = useMemo(() => {
-    const members = slotFonts
-    return Object.fromEntries(slotsByMode[mode].map((slot) => {
-      // The eight corners of the cube show their names only.
-      if (mode === 8 || !members[slot]?.font) return [slot, null]
-      try {
-        const path = textPath(members[slot].font, sampleText, { alignX: 'left' })
-        return [slot, path ? { glyphs: path.glyphs, viewBox: viewBoxForBounds(pathBounds(path.d ?? '')) } : null]
-      } catch {
-        return [slot, null]
-      }
-    }))
-  }, [mode, slotFonts, sampleText])
+  const hasPreview = Boolean(pairView ?? multiView)
+  // 'ready': every character is the real morph (or known not to have one);
+  // 'building': fonts are loading or characters are still being built;
+  // 'partial': a font failed, the rest is drawn plain.
+  const morphState = failedSlots.length ? 'partial' : built.complete && hasPreview ? 'ready' : 'building'
+  const buildProgress = allLoaded && built.wanted ? built.ready / built.wanted : 0
+  const samples = useMemo(() => Object.fromEntries(activeSlots.map((slot, index) => {
+    const member = members[index]
+    return [slot, member && mode !== 8 ? sampleOf(pool.peekText(member.key, sampleText)) : null]
+  })), [poolTick, memberKeys, sampleText, mode])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
-    if (loadingAny) return 'Loading font outlines...'
-    if (mode === 2) {
-      if (interpolatorState.error) return interpolatorState.error
-      if (renderedMorph.error) return renderedMorph.error
-      if (interpolatorState.busy || !hasPreview) return 'Building interpolation...'
-    } else if (!hasPreview) {
-      return multiFonts ? 'These fonts could not be blended.' : 'Building interpolation...'
+    if (failedSlots.length) {
+      const missing = failedSlots.filter((slot) => !loadFailed(slot))
+      if (missing.length === failedSlots.length) return `${[...new Set(missing.map((slot) => families[slot]))].join(' and ')}: not available in this family. Pick another style or font.`
+      const names = failedSlots.filter(loadFailed).map((slot) => families[slot])
+      return `Could not load ${[...new Set(names)].join(' and ')}. Retry, or pick another font.`
+    }
+    if (loadingAny) return 'Loading fonts...'
+    if (morphState === 'building') {
+      if (allLoaded && built.wanted && built.lines.every(Boolean) && !hasPreview && built.ready === built.wanted) return 'These fonts could not be blended.'
+      return built.wanted ? `Building the morph, ${built.ready} of ${built.wanted} characters` : 'Building interpolation...'
     }
     return ''
-  }, [hasPreview, interpolatorState, loadingAny, messages, mode, multiFonts, renderedMorph.error])
+  }, [hasPreview, morphState, loadingAny, messages, built, allLoaded, failedSlots.join(' '), memberKeys])
 
-  useEffect(() => () => exportWorkerRef.current?.terminate(), [])
+  useEffect(() => () => {
+    exportTaskRef.current?.cancel()
+    pool.keep('preview', [])
+  }, [])
 
   useEffect(() => {
     // A drag that ends outside its control still ends.
@@ -2115,7 +2089,7 @@ function App() {
       background: toHex(previewPalette.background),
       title: mode === 2 ? compositionText.replace('\n', ' / ') : shareLines.join(' / ')
     }
-    if (mode === 2) return morph ? morphFrameToSvg(morph, options) : ''
+    if (pairView) return morphFrameToSvg(pairFrameForSvg(pairView), options)
     return multiView ? blendToSvg(multiView, options) : ''
   }
 
@@ -2139,12 +2113,12 @@ function App() {
   // on "MRP3". Three: B at MRPH 100, C at MRP2 100, inside the triangle
   // MRPH + MRP2 <= 100. An axis that is weight or italic (see inferAxes) is
   // a registered wght / ital / slnt axis with its real values instead, and
-  // the named instances are then Regular, Bold, Italic ... Built in a worker
-  // so the page stays usable; the button shows how far it is.
+  // the named instances are then Regular, Bold, Italic ... Its glyphs are the
+  // same per-character builds the preview uses: what the preview already
+  // built is taken as it is, the rest is spread over the workers, and one of
+  // them writes the file. The button shows how far it is.
   function downloadVariableFont() {
-    if (fontExport.busy || !loadedA?.font || !loadedB?.font || !downloadRef.current) return
-    if (mode !== 2 && !multiFonts) return
-    const masters = multiFonts ?? [loadedA.font, loadedB.font]
+    if (fontExport.busy || !allLoaded || !downloadRef.current) return
     const axes = exportAxes(axisInfo)
     const registered = axes.some((axis) => ['wght', 'ital', 'slnt'].includes(axis.tag))
     const cornerAt = (mask) => axes.map((axis, index) => axisValue(axis, mask & (1 << index) ? 1 : 0))
@@ -2159,10 +2133,9 @@ function App() {
       instances = [...activeSlots.map((slot, index) => ({ name: families[slot], location: corners[index] })), middle]
         .filter((instance) => !seen.has(instance.name) && seen.add(instance.name))
     }
-    const options = {
+    const font = {
       familyName: `${slotFamilies(mode, picks).map((id) => fontMap.get(id)?.family ?? id).join(' ')} Morph`,
       instances,
-      ...morphOptions,
       ...(mode === 2 ? { axis: axes[0] } : { axes })
     }
     const fileName = `fontico-${activeSlots.map((slot) => safeFileName(families[slot])).join('-')}-variable.ttf`
@@ -2179,59 +2152,34 @@ function App() {
         (flat.length ? `, ${flat.length} follow axis 1 only` : '')
       ])
     }
-    const onMainThread = () => {
-      try {
-        finish(multiFonts ? exportVariableFontGrid(multiFonts, options) : exportVariableFont(loadedA.font, loadedB.font, options))
-      } catch {
-        setMessages(['Could not export a variable font for these fonts.'])
-      }
-      setFontExport({ busy: false, done: 0, total: 0 })
-    }
 
     setFontExport({ busy: true, done: 0, total: 0 })
     setMessages(['Building the variable font...'])
-    // The worker gets the font files (a master pinned on a weight axis is its
-    // source file plus the location, a slanted one also its slant) and
-    // parses them itself.
-    const buffers = []
-    const described = masters.map((master) => {
-      const font = master.slantOf ?? master
-      const buffer = (font.source ?? font).sourceBuffer
-      if (!buffer) return null
-      if (!buffers.includes(buffer)) buffers.push(buffer)
-      return { buffer: buffers.indexOf(buffer), location: font.source ? font.location : null, slant: master.slant ?? 0 }
-    })
-    let worker = null
-    try {
-      if (described.every(Boolean)) worker = new Worker(new URL('./export-worker.js', import.meta.url), { type: 'module' })
-    } catch {
-      worker = null
-    }
-    if (!worker) {
-      window.setTimeout(onMainThread, 30)
-      return
-    }
-    exportWorkerRef.current = worker
-    const stop = () => {
-      worker.terminate()
-      if (exportWorkerRef.current === worker) exportWorkerRef.current = null
-    }
-    worker.onmessage = ({ data }) => {
-      if (data.type === 'progress') {
-        setFontExport({ busy: true, done: data.done, total: data.total })
-        return
+    // The workers have the fonts as the preview uses them: a file as it is, or
+    // pinned at a style's location and slanted where the style asks for it.
+    members.forEach(ensureInPool)
+    let shown = 0
+    const task = pool.exportFont({
+      keys: members.map((member) => member.key),
+      characters: exportCharacters,
+      options: morphOptions,
+      font,
+      onProgress: (done, total) => {
+        const now = performance.now()
+        if (done !== total && now - shown < 60) return
+        shown = now
+        setFontExport({ busy: true, done, total })
       }
-      stop()
-      if (data.type === 'done') finish(data)
-      else setMessages(['Could not export a variable font for these fonts.'])
-      setFontExport({ busy: false, done: 0, total: 0 })
-    }
-    worker.onerror = () => {
-      // The worker could not start (or load its code): build here instead.
-      stop()
-      onMainThread()
-    }
-    worker.postMessage({ buffers, fonts: described, options })
+    })
+    exportTaskRef.current = task
+    task.promise
+      .then(finish, (error) => {
+        if (!error?.cancelled) setMessages(['Could not export a variable font for these fonts.'])
+      })
+      .finally(() => {
+        if (exportTaskRef.current === task) exportTaskRef.current = null
+        setFontExport({ busy: false, done: 0, total: 0 })
+      })
   }
 
   function downloadSvg() {
@@ -2267,6 +2215,8 @@ function App() {
       drop={drop}
       loading={isLoading(name)}
       failed={isFailed(name)}
+      error={loadFailed(name) ? 'Couldn\u2019t load this font' : null}
+      onRetry={() => retryFont(name)}
       compact={mode === 8}
       inUse={familiesInUse.filter((id) => id !== familyOf(picks[name]))}
       open={openSlot === name}
@@ -2284,19 +2234,15 @@ function App() {
     <>
       <svg
         className="morph-preview"
-        viewBox={multiView?.viewBox ?? morphViewBox}
+        viewBox={pairView?.viewBox ?? multiView?.viewBox ?? '0 0 1000 1000'}
         preserveAspectRatio="xMidYMid meet"
         role="img"
+        data-morph={morphState}
+        aria-busy={morphState === 'building'}
         aria-label={`${compositionText}: ${shareLines.join(', ')}`}
       >
-        {mode !== 2 ? (multiView?.glyphs ?? []).map((glyph, index) => (
-          <path key={`blend-${index}`} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
-        )) : endpointCenterPath ? (
-          <GlyphPaths glyphs={endpointCenterPath.glyphs} maskPrefix="fontico-center-endpoint" />
-        ) : (
-          <GlyphPaths glyphs={morphPaths} maskPrefix="fontico-morph" />
-        )}
-        {mode === 2 ? (
+        {pairView ? <PairGlyphs glyphs={pairView.glyphs} /> : multiView ? <GridGlyphs glyphs={multiView.glyphs} /> : null}
+        {pairView ? (
           <SkeletonOverlay
             debug={skeletonDebug}
             mode={skeletonOverlay}
@@ -2304,11 +2250,11 @@ function App() {
             unit={overlayUnit}
             focus={activeFocus === 'A' ? 'from' : activeFocus === 'B' ? 'to' : null}
           />
-        ) : multiView ? (
+        ) : multiView && gridSource?.whole ? (
           <GridOverlay
             key={skeletonOverlay}
-            masters={multiMasters}
-            placed={multiView.glyphs}
+            masters={gridSource.masters}
+            placed={morphedGlyphs}
             weights={slotWeights}
             colors={activeColors}
             mode={skeletonOverlay}
@@ -2318,6 +2264,11 @@ function App() {
           />
         ) : null}
       </svg>
+      {hasPreview && morphState === 'building' && allLoaded ? (
+        <div className="stage-progress" role="progressbar" aria-label="Building the morph" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(buildProgress * 100)}>
+          <span style={{ transform: `scaleX(${Math.max(0.04, buildProgress)})` }} />
+        </div>
+      ) : null}
       {!hasPreview ? <div className="stage-status">{statusMessage || 'Building interpolation...'}</div> : null}
     </>
   )
@@ -2431,7 +2382,7 @@ function App() {
                     type="text"
                     value={customText}
                     maxLength="48"
-                    placeholder={jointFontName}
+                    placeholder={defaultPreviewText}
                     onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
                   />
                 </section>
@@ -2490,7 +2441,7 @@ function App() {
                     <ActionButton
                       icon={<Download size={15} />}
                       onClick={downloadVariableFont}
-                      disabled={fontExport.busy || !hasPreview}
+                      disabled={fontExport.busy || !allLoaded || !hasPreview}
                       aria-busy={fontExport.busy}
                       aria-label="Variable font"
                     >
@@ -2513,7 +2464,7 @@ function App() {
                     </a>
                   </div>
                 </section>
-                <p className="menu-status">{statusMessage || `${interpolatorState.diagnostics?.mapper ?? pointMapping} interpolation ready`}</p>
+                <p className="menu-status">{statusMessage || `${pointMapping} interpolation ready`}</p>
               </div>
             ) : null}
           </div>

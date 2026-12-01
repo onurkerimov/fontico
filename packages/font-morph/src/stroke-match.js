@@ -75,19 +75,40 @@ function branchSamples(glyph, step, place = null) {
   })
 }
 
+// The samples of a set of lists side by side, for the nearest-sample scans.
+const flatLists = new WeakMap()
+function flatSamples(lists) {
+  let flat = flatLists.get(lists)
+  if (!flat) {
+    const samples = lists.flatMap((list) => list.samples)
+    flat = {
+      samples,
+      x: Float64Array.from(samples, (sample) => sample.point.x),
+      y: Float64Array.from(samples, (sample) => sample.point.y),
+      nx: Float64Array.from(samples, (sample) => sample.norm.x),
+      ny: Float64Array.from(samples, (sample) => sample.norm.y)
+    }
+    flatLists.set(lists, flat)
+  }
+  return flat
+}
+
 function nearestSample(lists, norm, tangent = null, minimumAlong = 0, allowed = null) {
+  const { samples, nx, ny } = flatSamples(lists)
+  const count = samples.length
+  const x = norm.x
+  const y = norm.y
   let best = null
   let bestDistance = Infinity
-  for (const list of lists) {
-    for (const sample of list.samples) {
-      if (allowed && !allowed(sample)) continue
-      if (tangent && Math.abs(sample.tangentNorm.x * tangent.x + sample.tangentNorm.y * tangent.y) < minimumAlong) continue
-      const distance = (sample.norm.x - norm.x) ** 2 + (sample.norm.y - norm.y) ** 2
-      if (distance < bestDistance) {
-        bestDistance = distance
-        best = sample
-      }
-    }
+  for (let index = 0; index < count; index += 1) {
+    const distance = (nx[index] - x) ** 2 + (ny[index] - y) ** 2
+    // The distance is the cheap test, so it goes first.
+    if (!(distance < bestDistance)) continue
+    const sample = samples[index]
+    if (tangent && Math.abs(sample.tangentNorm.x * tangent.x + sample.tangentNorm.y * tangent.y) < minimumAlong) continue
+    if (allowed && !allowed(sample)) continue
+    bestDistance = distance
+    best = sample
   }
   return best ? { sample: best, distance: Math.sqrt(bestDistance) } : null
 }
@@ -134,42 +155,54 @@ function labelRings(glyph, lists) {
 
 // Nearest centre-line sample of a glyph point (glyph coordinates).
 function footOf(lists, point) {
-  let best = null
+  const { samples, x, y } = flatSamples(lists)
+  const count = samples.length
+  const px = point.x
+  const py = point.y
+  let best = -1
   let bestDistance = Infinity
-  for (const list of lists) {
-    for (const sample of list.samples) {
-      const distance = (sample.point.x - point.x) ** 2 + (sample.point.y - point.y) ** 2
-      if (distance < bestDistance) {
-        bestDistance = distance
-        best = sample
-      }
+  for (let index = 0; index < count; index += 1) {
+    const distance = (x[index] - px) ** 2 + (y[index] - py) ** 2
+    if (distance < bestDistance) {
+      bestDistance = distance
+      best = index
     }
   }
-  return best
+  return best < 0 ? null : samples[best]
 }
 
 // First crossing of a ray with the outline: { contour, arc, point, distance }.
 function castRay(glyph, origin, direction, limit, only = null) {
   let best = null
-  glyph.contours.forEach((contour, contourIndex) => {
-    if (only !== null && contourIndex !== only) return
+  let bestDistance = Infinity
+  const contours = glyph.contours
+  const dirX = direction.x
+  const dirY = direction.y
+  const originX = origin.x
+  const originY = origin.y
+  for (let contourIndex = 0; contourIndex < contours.length; contourIndex += 1) {
+    if (only !== null && contourIndex !== only) continue
+    const contour = contours[contourIndex]
     const points = contour.points
     const count = points.length
-    if (count < 3) return
+    if (count < 3) continue
+    let b = points[0]
     for (let index = 0; index < count; index += 1) {
-      const a = points[index]
-      const b = points[(index + 1) % count]
+      const a = b
+      b = points[index + 1 === count ? 0 : index + 1]
       const ex = b.x - a.x
       const ey = b.y - a.y
-      const denominator = direction.x * ey - direction.y * ex
+      const denominator = dirX * ey - dirY * ex
       if (Math.abs(denominator) < 1e-12) continue
-      const wx = a.x - origin.x
-      const wy = a.y - origin.y
+      const wx = a.x - originX
+      const wy = a.y - originY
       const t = (wx * ey - wy * ex) / denominator
-      const u = (wx * direction.y - wy * direction.x) / denominator
-      if (t <= 1e-9 || t > limit || u < 0 || u > 1) continue
-      if (best && t >= best.distance) continue
+      if (t <= 1e-9 || t > limit) continue
+      const u = (wx * dirY - wy * dirX) / denominator
+      if (u < 0 || u > 1) continue
+      if (best && t >= bestDistance) continue
       const segment = contour.cum[index + 1] - contour.cum[index]
+      bestDistance = t
       best = {
         contour: contourIndex,
         arc: contour.cum[index] + segment * u,
@@ -177,7 +210,7 @@ function castRay(glyph, origin, direction, limit, only = null) {
         distance: t
       }
     }
-  })
+  }
   return best
 }
 
@@ -253,11 +286,12 @@ function coverRuns(own, other, ownLists, otherLists, holeMap) {
   const partners = new Set(holeMap.values())
   // A stretch of stroke round a counter only lies on the stroke round that
   // counter's partner; strokes round no paired counter only on each other.
-  const compatible = (sample, candidate) => {
+  const compatibleWith = (sample) => {
     const ownPaired = sample.rings.filter((hole) => holeMap.has(hole))
-    const otherPaired = candidate.rings.filter((hole) => partners.has(hole))
-    if (!ownPaired.length && !otherPaired.length) return true
-    return ownPaired.some((hole) => candidate.rings.includes(holeMap.get(hole)))
+    return (candidate) => {
+      if (!ownPaired.length && !candidate.rings.some((hole) => partners.has(hole))) return true
+      return ownPaired.some((hole) => candidate.rings.includes(holeMap.get(hole)))
+    }
   }
   for (const list of ownLists) {
     const hits = list.samples.map((sample) => {
@@ -286,7 +320,7 @@ function coverRuns(own, other, ownLists, otherLists, holeMap) {
           return best
         }
       }
-      const hit = nearestSample(otherLists, sample.norm, sample.tangentNorm, 0.55, (candidate) => compatible(sample, candidate))
+      const hit = nearestSample(otherLists, sample.norm, sample.tangentNorm, 0.55, compatibleWith(sample))
       if (!hit) return null
       const reach = 0.9 * (sample.rn + hit.sample.rn) + TAU
       return hit.distance < reach ? hit.sample : null
@@ -312,7 +346,7 @@ function coverRuns(own, other, ownLists, otherLists, holeMap) {
     // (any direction): a stretch that does is not missing there, however
     // badly it lines up (a hairline the centre line barely follows).
     const near = list.samples.map((sample) => {
-      const hit = nearestSample(otherLists, sample.norm, null, 0, (candidate) => compatible(sample, candidate))
+      const hit = nearestSample(otherLists, sample.norm, null, 0, compatibleWith(sample))
       return Boolean(hit && hit.distance < 1.2 * (sample.rn + hit.sample.rn) + TAU)
     })
     result.push({ list, runs: kept, near })
