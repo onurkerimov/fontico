@@ -510,7 +510,7 @@ function median(values) {
   return sorted[Math.floor(sorted.length / 2)]
 }
 
-function extractGraph(image, width, distance) {
+function extractGraph(image, width, distance, kept = null) {
   const degree = new Uint8Array(image.length)
   const skeletonPixels = []
   for (let index = 0; index < image.length; index += 1) {
@@ -607,10 +607,11 @@ function extractGraph(image, width, distance) {
     branches.push({ a: node.id, b: node.id, pixels: path, closed: true })
   }
 
-  return pruneGraph(nodes, branches, width, distance)
+  return pruneGraph(nodes, branches, width, distance, kept)
 }
 
-function pruneGraph(nodes, initialBranches, width, distance) {
+// kept(pixel): free ends that are never pruned (the arms a cut loop leaves).
+function pruneGraph(nodes, initialBranches, width, distance, kept = null) {
   let branches = initialBranches.map((branch) => ({ ...branch, alive: true }))
   // Free ends of the spurs that get dropped: the glyph does have a (small)
   // stroke end there, it just is not part of the centre line.
@@ -658,7 +659,34 @@ function pruneGraph(nodes, initialBranches, width, distance) {
       const outerRadius = outer.length ? outer.reduce((sum, value) => sum + value, 0) / outer.length : 0
       const stub = length < reference * 1.5 + 1.5
       const serif = length < reference * 3.6 + 1.5 && outerRadius < reference * 0.55
-      if (stub || serif) {
+      // A stroke that crosses another one and ends on both sides of it (the
+      // tail of a "Q" through its bowl): the part beyond the crossing
+      // continues a free-ended stroke straight on, it is not a spur.
+      const heading = (pixels) => {
+        const step = Math.min(pixels.length - 1, Math.max(2, Math.round(reference * 1.5)))
+        const dx = (pixels[step] % width) - (pixels[0] % width)
+        const dy = Math.floor(pixels[step] / width) - Math.floor(pixels[0] / width)
+        const length = Math.hypot(dx, dy) || 1
+        return { x: dx / length, y: dy / length }
+      }
+      // Free-ended strokes at this junction, or one short step away (a
+      // crossing thins into two junctions joined by a stretch of the bowl).
+      const freeHeadings = (node, exclude, depth) => (incident.get(node) ?? []).flatMap((other) => {
+        if (other === exclude || other === index) return []
+        const branchOther = branches[other]
+        if (!branchOther.alive || branchOther.closed || branchOther.a === branchOther.b) return []
+        const far = branchOther.a === node ? branchOther.b : branchOther.a
+        const pixels = branchOther.a === node ? branchOther.pixels : [...branchOther.pixels].reverse()
+        if ((incident.get(far)?.length ?? 0) === 1) return pixels.length >= 4 ? [heading(pixels)] : []
+        if (depth > 0 && pixels.length < reference * 3 + 2) return freeHeadings(far, other, depth - 1)
+        return []
+      })
+      const crossing = length > reference * 1.2 &&
+        freeHeadings(junction, index, 1).some((h) => {
+          const a = heading(ordered)
+          return a.x * h.x + a.y * h.y < -0.85
+        })
+      if ((stub || serif) && !crossing && !(kept && length > reference * 0.8 && kept(ordered[ordered.length - 1]))) {
         drop.push(index)
         pruned.push(ordered[ordered.length - 1])
       }
@@ -719,7 +747,17 @@ export function buildSkeleton(contours, overrides = {}) {
   const { grid, width, height, cell, originX, originY, size } = raster
   const distance = chamferDistance(grid, width, height)
   const thinned = thin(grid, width, height)
-  const { branches: rawBranches, pruned } = extractGraph(thinned, width, distance)
+  // An arm left by cutting a loop open ends at the cut: it is a stroke of its
+  // own (one the other glyph may lack), not a spur, however short.
+  const keepPoints = (options.keepTips ?? []).map((point) => ({
+    x: (point.x - originX) / cell - 0.5,
+    y: (point.y - originY) / cell - 0.5,
+    reach: (point.reach ?? 0) / cell + 2
+  }))
+  const kept = keepPoints.length
+    ? (pixel) => keepPoints.some((point) => Math.hypot((pixel % width) - point.x, Math.floor(pixel / width) - point.y) < point.reach)
+    : null
+  const { branches: rawBranches, pruned } = extractGraph(thinned, width, distance, kept)
   if (!rawBranches.length) return null
 
   const toWorld = (pixel) => ({
@@ -2736,8 +2774,16 @@ export function consistentAnchors(anchors, fromTotal, toTotal) {
 // outlines, and within a span only the heaviest run that keeps both orders
 // (and clear of the corners) is kept. With no corner anchors at all, the
 // stroke anchors alone are made consistent.
+// Strong stroke anchors (where a stroke leaves a junction) are the exception:
+// a corner anchor that crosses one is dropped instead.
 export function insertStrokeAnchors(corners, strokes, fromTotal, toTotal) {
   if (corners.length < 1) return consistentAnchors(strokes, fromTotal, toTotal)
+  const strong = strokes.filter((anchor) => anchor.strong)
+  if (strong.length) {
+    const kept = consistentAnchors([...corners.map((anchor) => ({ ...anchor, weight: 1 })), ...strong.map((anchor) => ({ ...anchor, weight: 4 }))], fromTotal, toTotal)
+    corners = kept
+    strokes = strokes.filter((anchor) => !anchor.strong)
+  }
   const ordered = [...corners].sort((a, b) => a.fromArc - b.fromArc)
   const gapFrom = fromTotal * 0.01
   const gapTo = toTotal * 0.01
