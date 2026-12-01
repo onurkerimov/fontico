@@ -6,6 +6,7 @@ import {
   Copy,
   Crosshair,
   Dices,
+  Grid2x2,
   Download,
   Layers,
   Link,
@@ -20,9 +21,11 @@ import {
 } from 'lucide-react'
 import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
 import { blendGlyphMasters, morphFrameToSvg, triangleWeights } from '@kerimov/font-morph/blend'
+import { axisValue } from '@kerimov/font-morph/font-file'
 import { blendSkeletonMasters } from '@kerimov/font-morph/overlay'
 import { glyphKey } from '@kerimov/font-morph/pool'
-import { ensureInPool, loadGoogleFont, pool } from './engine.js'
+import { familyStyles, namedInstances, resolveStyle, weightName } from '@kerimov/font-morph/styles'
+import { ensureInPool, loadFontFile, pool, styledRecord } from './engine.js'
 import {
   canvasSize,
   fitLine,
@@ -35,6 +38,29 @@ import {
   viewBoxForBounds
 } from './preview.js'
 import { bundledGoogleFonts } from '../../../src/google-fonts-catalog'
+import { eightFontsEnabled } from './features.js'
+import {
+  activePreset,
+  applyPreset,
+  decodeSlotValue,
+  exportAxes,
+  familyOffers,
+  inferAxes,
+  legacyBaseSlot,
+  presets,
+  readSlot,
+  replaceFamily,
+  slotFamilies,
+  slotLabel,
+  slotNames,
+  slotParams,
+  slotsByMode,
+  slotValue,
+  styleLabel,
+  stylesInUse,
+  stylesOf,
+  useFamilyNames
+} from './slots.js'
 import './styles.css'
 
 const compositionMarks = [0, 25, 50, 75, 100]
@@ -68,19 +94,28 @@ const skeletonAlignMethods = [
   { value: 'closest', label: 'Closest points' },
   { value: 'landmarks', label: 'Landmarks' }
 ]
+// How glyphs are matched: the default corner and stroke matching, or the
+// deep matching of pen strokes (slower; for script and display letters).
+const strokeMatchers = [
+  { value: 'default', label: 'Default' },
+  { value: 'deep', label: 'Deep (script)' }
+]
 const skeletonOverlayColors = { pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
 // Each font has one colour wherever it shows: the dot by its name, its
 // spoke of the triangle, and its lines in the overlay.
-const slotColors = { A: '#2f7bff', B: '#ff4d6d', C: '#f59f00', A2: '#12b886', B2: '#a06bff' }
+const slotColors = {
+  A: '#2f7bff', B: '#ff4d6d', C: '#f59f00', A2: '#12b886', B2: '#a06bff',
+  AZ: '#00a7b5', BZ: '#d6336c', A2Z: '#c9a100', B2Z: '#7c8a00'
+}
 const pairOverlays = ['anchors', 'structure', 'aligned', 'parts']
 const structurePalette = ['#2f7bff', '#ff8a00', '#12a150', '#ff4d6d', '#8b5cf6', '#00a7b5', '#c9a100', '#d6336c']
-// Font slots: A and B always; C is the third font of the triangle; A2 and B2
-// are the far corners of the four-font pad.
-const slotsByMode = { 2: ['A', 'B'], 3: ['A', 'B', 'C'], 4: ['A', 'B', 'A2', 'B2'] }
-const slotNames = ['A', 'B', 'C', 'A2', 'B2']
-const slotParams = { A: 'a', B: 'b', C: 'c', A2: 'a2', B2: 'b2' }
-// The slot whose family an extra slot can reuse at another weight ("@700").
-const slotBase = { C: 'A', A2: 'A', B2: 'B' }
+// Font slots (see slots.js): A and B always; C is the third font of the
+// triangle; A2 and B2 the top corners of the pad; AZ, BZ, A2Z, B2Z the far
+// face of the eight-font cube, which a build can leave out
+// (VITE_DISABLE_8_FONTS=1, see the README).
+const cubeEnabled = eightFontsEnabled(import.meta.env)
+const modes = cubeEnabled ? [2, 3, 4, 8] : [2, 3, 4]
+const availablePresets = presets.filter((preset) => preset.mode !== 8 || cubeEnabled)
 const anyConstraint = { category: 'all', trait: 'any' }
 // The colours of a fresh load (and of "Reset" in the menu): very light grey
 // text on black.
@@ -96,26 +131,30 @@ const defaultPalette = {
 const defaultPreviewText = 'Kerimov'
 const defaultState = {
   palette: defaultPalette,
-  picks: { A: 'inter', B: 'playfair-display', C: 'space-mono', A2: 'roboto', B2: 'merriweather' },
+  picks: {
+    A: 'inter', B: 'playfair-display', C: 'space-mono', A2: 'roboto', B2: 'merriweather',
+    AZ: 'inter:i', BZ: 'playfair-display:i', A2Z: 'roboto:i', B2Z: 'merriweather:i'
+  },
   customText: '',
   composition: 50,
   skeletonOverlay: 'off',
   skeletonAlign: noSkeletonAlign,
   skeletonAlignMethod: 'closest',
+  strokeMatcher: 'default',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
     B: { category: 'Serif', trait: 'any' },
     C: anyConstraint,
     A2: anyConstraint,
-    B2: anyConstraint
+    B2: anyConstraint,
+    AZ: anyConstraint,
+    BZ: anyConstraint,
+    A2Z: anyConstraint,
+    B2Z: anyConstraint
   }
 }
 
 const fontMap = new Map(bundledGoogleFonts.map((font) => [font.id, font]))
-// A corner of the four-font mode can be "the same family as A / B at another
-// weight": the value is then "@700" instead of a font id.
-const weightSteps = [100, 200, 300, 400, 500, 600, 700, 800, 900]
-const cornerWeight = (value) => (/^@\d{1,4}$/.test(value ?? '') ? Number(value.slice(1)) : null)
 const fallbackFonts = [
   { id: 'inter', family: 'Inter', category: 'Sans Serif', directory: 'inter', fileName: 'Inter[opsz,wght].ttf', popularity: 1, subsets: ['latin'], axes: ['opsz', 'wght'] },
   { id: 'playfair-display', family: 'Playfair Display', category: 'Serif', directory: 'playfairdisplay', fileName: 'PlayfairDisplay[wght].ttf', popularity: 31, subsets: ['latin'], axes: ['wght'] },
@@ -128,6 +167,8 @@ const exportCharacters = Array.from({ length: 95 }, (_, index) => String.fromCha
 for (const font of fallbackFonts) {
   if (!fontMap.has(font.id)) fontMap.set(font.id, font)
 }
+useFamilyNames((id) => fontMap.get(id)?.family ?? id)
+const familyOf = (value) => readSlot(value)?.family ?? null
 
 const fonts = [...fontMap.values()].sort((a, b) => {
   const categoryDelta = categoryRank(a.category) - categoryRank(b.category)
@@ -178,6 +219,29 @@ function randomItem(items) {
 
 function isRandomSafeFont(font) {
   return Boolean(font.directory && font.fileName && font.subsets?.includes('latin'))
+}
+
+function fallbackGoogleFontFileName(option) {
+  const stem = option.family.replace(/[^a-z0-9]+/gi, '')
+  const axes = option.axes?.filter((axis) => axis !== 'ital') ?? []
+  if (axes.length) return `${stem}[${axes.join(',')}].ttf`
+  return `${stem}-Regular.ttf`
+}
+
+// How a slot value is got: the family's catalog entry, the file to fetch and
+// how to pin it ({ fileName, license, location, slant }), or null when the
+// family does not offer the style.
+function slotSource(value) {
+  const read = readSlot(value)
+  const option = read ? fontMap.get(read.family) : null
+  if (!option) return null
+  const resolved = resolveStyle(stylesOf(read.family), read.style, option.fileName ?? fallbackGoogleFontFileName(option))
+  return resolved ? { option, read, resolved, fileKey: `${read.family}/${resolved.fileName}` } : null
+}
+
+// The font of a slot once its file is in (see styledRecord in engine.js).
+function slotFont(value, source, file) {
+  return styledRecord(value, slotLabel(value), source.resolved, file)
 }
 
 function readableTextColor(bg) {
@@ -231,17 +295,33 @@ function createRandomPalette() {
   }
 }
 
-function randomFontFor(constraint, exclude = []) {
+// A random family within the constraint, other than those in `exclude`,
+// that offers every one of `styles` where any family does.
+function randomFontFor(constraint, exclude = [], styles = []) {
   const options = constrainedRandomFonts(constraint)
   const fresh = options.filter((font) => !exclude.includes(font.id))
-  return randomItem(fresh.length ? fresh : options).id
+  const pool = fresh.length ? fresh : options
+  const fitting = styles.length ? pool.filter((font) => familyOffers(font.id, styles)) : pool
+  return randomItem(fitting.length ? fitting : pool).id
 }
 
-// A new font for each of the given slots, each within its own constraint and
-// all different where the constraints allow.
-function randomPicks(slots, constraints) {
+// New families for the slots: every family in use is replaced everywhere it
+// is used, each slot keeping its style (a bold slot stays bold), within the
+// constraint of the first slot that uses it. `only`: just that family.
+function rerolledPicks(mode, picks, constraints, only = null) {
+  const families = slotFamilies(mode, picks)
   const next = {}
-  for (const slot of slots) next[slot] = randomFontFor(constraints[slot], Object.values(next))
+  const taken = []
+  for (const family of families) {
+    if (only && family !== only) {
+      taken.push(family)
+      continue
+    }
+    const first = slotsByMode[mode].find((slot) => familyOf(picks[slot]) === family)
+    const fresh = randomFontFor(constraints[first], [...families, ...taken], stylesInUse(mode, picks, family))
+    taken.push(fresh)
+    Object.assign(next, replaceFamily(mode, picks, family, fresh))
+  }
   return next
 }
 
@@ -259,16 +339,23 @@ function clampPercent(value) {
 }
 
 // Three fonts: x is the share of B, y the share of C, and x + y <= 100.
-function normalizePosition(mode, x, y) {
+// z is the third axis of the eight-font cube (kept, unused, in other modes).
+function normalizePosition(mode, x, y, z = 0) {
   const cy = clampPercent(y)
   const cx = clampPercent(x)
-  return mode === 3 ? { x: Math.min(cx, 100 - cy), y: cy } : { x: cx, y: cy }
+  const cz = clampPercent(z)
+  return mode === 3 ? { x: Math.min(cx, 100 - cy), y: cy, z: cz } : { x: cx, y: cy, z: cz }
 }
 
 // Share of each active font at a position, as fractions that sum to 1.
-function slotShares(mode, x, y) {
+function slotShares(mode, x, y, z = 0) {
   const fx = x / 100
   const fy = y / 100
+  if (mode === 8) {
+    const fz = z / 100
+    const at = [fx, fy, fz]
+    return Object.fromEntries(slotsByMode[8].map((slot, mask) => [slot, at.reduce((share, value, axis) => share * (mask & (1 << axis) ? value : 1 - value), 1)]))
+  }
   if (mode === 3) {
     const [a, b, c] = triangleWeights(fx, fy)
     return { A: a, B: b, C: c }
@@ -277,12 +364,15 @@ function slotShares(mode, x, y) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: bg fg a b mix [text overlay focus align alignby], then with three fonts
+// URL: bg fg a b mix [text overlay focus align alignby match], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
-// fonts=4 a2 b2 mix2. A slot's constraint is written only when it is not the
+// fonts=4 a2 b2 mix2, with eight fonts=8 a2 b2 az bz a2z b2z mix2 mix3.
+// A slot is a family id with an optional style: a=inter, a2=inter:700,
+// b=inter:700i (see slots.js); old links' a2=@700 still read.
+// A slot's constraint is written only when it is not the
 // default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
 // focus: the font kept singled out in the overlay (a b c a2 b2).
-function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
+function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod, strokeMatcher }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -298,17 +388,20 @@ function encodeState({ palette, mode, picks, customText, position, constraints, 
     params.set('align', encodeSkeletonAlign(skeletonAlign))
     if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
   }
+  if (strokeMatcher && strokeMatcher !== 'default') params.set('match', strokeMatcher)
   if (mode !== 2) {
     params.set('fonts', String(mode))
     for (const slot of slotsByMode[mode].slice(2)) params.set(slotParams[slot], picks[slot])
     params.set('mix2', String(position.y))
+    if (mode === 8) params.set('mix3', String(position.z))
   }
   for (const slot of slotsByMode[mode]) {
     const fallback = defaultState.constraints[slot]
     if (constraints[slot].category !== fallback.category) params.set(`${slotParams[slot]}c`, constraints[slot].category)
     if (constraints[slot].trait !== fallback.trait) params.set(`${slotParams[slot]}t`, constraints[slot].trait)
   }
-  return params.toString()
+  // ":" (family:style) and "@" read fine unescaped in a query.
+  return params.toString().replace(/%3A/gi, ':').replace(/%40/g, '@')
 }
 
 function decodeHexColor(value) {
@@ -353,13 +446,15 @@ function decodeState(previous = null) {
   const params = new URLSearchParams(window.location.search)
   const bg = decodeHexColor(params.get('bg'))
   const text = decodeHexColor(params.get('fg'))
-  const mode = params.get('fonts') === '4' ? 4 : params.get('fonts') === '3' ? 3 : 2
+  const wantedMode = Number(params.get('fonts'))
+  // The cube, when this build leaves it out, opens as its front face.
+  const mode = wantedMode === 8 ? (cubeEnabled ? 8 : 4) : [3, 4].includes(wantedMode) ? wantedMode : 2
   const picks = {}
   const constraints = {}
   for (const slot of slotNames) {
-    const value = params.get(slotParams[slot])
-    const valid = fontMap.has(value) || (slotBase[slot] && cornerWeight(value) !== null)
-    picks[slot] = valid ? value : previous?.picks[slot] ?? defaultState.picks[slot]
+    const base = legacyBaseSlot(slot)
+    const decoded = decodeSlotValue(slot, params.get(slotParams[slot]), base ? picks[base] : null, (id) => fontMap.has(id))
+    picks[slot] = decoded ?? previous?.picks[slot] ?? defaultState.picks[slot]
     const fallback = slotsByMode[mode].includes(slot)
       ? defaultState.constraints[slot]
       : previous?.constraints[slot] ?? defaultState.constraints[slot]
@@ -385,12 +480,14 @@ function decodeState(previous = null) {
     position: normalizePosition(
       mode,
       decodeComposition(params.get('mix'), defaultState.composition),
-      decodeComposition(params.get('mix2'), mode === 2 ? previous?.position.y ?? 0 : 0)
+      decodeComposition(params.get('mix2'), mode === 2 ? previous?.position.y ?? 0 : 0),
+      decodeComposition(params.get('mix3'), mode === 8 ? 0 : previous?.position.z ?? 0)
     ),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
     focusSlot: slotsByMode[mode].find((slot) => slotParams[slot] === params.get('focus')) ?? null,
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
+    strokeMatcher: decodeOption(params.get('match'), strokeMatchers, defaultState.strokeMatcher),
     constraints
   }
 }
@@ -899,37 +996,11 @@ function GridOverlay({ masters, placed, weights, colors, mode, focus, ghost, flo
   )
 }
 
-// Weights the loaded font can be pinned at, other than its default.
-function weightOptions(loaded) {
-  const axis = loaded?.metrics?.axes?.find((candidate) => candidate.tag === 'wght')
-  if (!axis) return []
-  return weightSteps.filter((weight) => weight >= axis.min && weight <= axis.max && weight !== axis.default)
-}
-
-// value: a font id (then `loaded` is that font once fetched) or "@700" (then
-// the slot is `base` pinned at that weight, which a worker does: the record
-// only says which font and where).
-function resolveCorner(value, base, loaded) {
-  const weight = cornerWeight(value)
-  if (weight === null) return loaded?.id === value ? loaded : null
-  if (!base) return null
-  const variable = weightOptions(base).length > 0
-  if (!variable) return { ...base, id: `${base.id}${value}`, weight: null }
-  return {
-    id: `${base.id}${value}`,
-    family: `${base.family} ${weight}`,
-    key: `${base.key}@wght${weight}`,
-    base,
-    location: { wght: weight },
-    weight
-  }
-}
-
 const pickerLimit = 80
 
 // Fonts for the open picker: within the slot's constraint, narrowed by the
 // search; when the constraint leaves nothing, the search runs over everything.
-function searchFonts(query, constraint) {
+function searchFonts(query, constraint, inUse = []) {
   const needle = query.trim().toLowerCase()
   const match = (list) => {
     if (!needle) return list
@@ -941,16 +1012,93 @@ function searchFonts(query, constraint) {
     (constraint.category === 'all' || font.category === constraint.category) && matchesTrait(font, constraint.trait)
   ))
   const byPopularity = (list) => [...list].sort((a, b) => (a.popularity ?? 9999) - (b.popularity ?? 9999))
-  const results = match(byPopularity(inside))
-  if (results.length || !needle) return { results: results.slice(0, pickerLimit), outside: false }
-  return { results: match(byPopularity(fonts)).slice(0, pickerLimit), outside: true }
+  // With no search, the families of the other slots come first.
+  const used = needle ? [] : inUse.map((id) => fontMap.get(id)).filter(Boolean)
+  const results = [...used, ...match(byPopularity(inside)).filter((font) => !used.includes(font))]
+  if (results.length || !needle) return { results: results.slice(0, pickerLimit), outside: false, used: used.length }
+  return { results: match(byPopularity(fonts)).slice(0, pickerLimit), outside: true, used: 0 }
+}
+
+// The value a slot gets when another family is picked for it: the same
+// style where the family has it, else its default style (a synthetic slant
+// stays a slant).
+function withFamily(value, family) {
+  const read = readSlot(value)
+  if (!read) return family
+  const { weight, italic } = read.style
+  if (familyOffers(family, [read.style])) return slotValue(family, weight, italic)
+  if (italic === 'slant') return slotValue(family, null, 'slant')
+  return familyOffers(family, [{ weight, italic: null }]) ? slotValue(family, weight) : slotValue(family)
+}
+
+// The weight / italic chips of the picker for a slot value.
+function StyleChooser({ slot, value, onPick }) {
+  const read = readSlot(value)
+  if (!read) return null
+  const entry = stylesOf(read.family)
+  const offered = familyStyles(entry)
+  const { weight, italic } = read.style
+  const shownWeight = weight ?? offered.defaultWeight
+  const italicHere = offered.italics.includes(shownWeight)
+  const name = fontMap.get(read.family)?.family ?? read.family
+  const setWeight = (next) => {
+    const keep = italic === 'italic' && !offered.italics.includes(next) ? null : italic
+    onPick(slotValue(read.family, next, keep))
+  }
+  return (
+    <div className="picker-styles" role="group" aria-label={`Style of ${name} for font ${slot}`}>
+      <div className="picker-weights">
+        <span>Weight</span>
+        {offered.weights.length > 1 ? offered.weights.map((option) => (
+          <button
+            key={option}
+            type="button"
+            className={shownWeight === option ? 'active' : ''}
+            aria-pressed={shownWeight === option}
+            title={weightName(option)}
+            onClick={() => setWeight(option)}
+          >
+            {option}
+          </button>
+        )) : <em>{name} has one weight</em>}
+      </div>
+      <div className="picker-weights">
+        <span>Italic</span>
+        <button type="button" className={!italic ? 'active' : ''} aria-pressed={!italic} onClick={() => onPick(slotValue(read.family, weight))}>
+          Upright
+        </button>
+        <button
+          type="button"
+          className={italic === 'italic' ? 'active' : ''}
+          aria-pressed={italic === 'italic'}
+          disabled={!italicHere}
+          title={italicHere ? `${name} Italic` : offered.italics.length ? `No italic at ${shownWeight}` : `${name} has no italic`}
+          onClick={() => onPick(slotValue(read.family, weight, 'italic'))}
+        >
+          Italic
+        </button>
+        {!italicHere || italic === 'slant' ? (
+          <button
+            type="button"
+            className={`synthetic${italic === 'slant' ? ' active' : ''}`}
+            aria-pressed={italic === 'slant'}
+            title="The upright sheared 12°: not a designed italic"
+            onClick={() => onPick(slotValue(read.family, weight, 'slant'))}
+          >
+            Slanted (synthetic)
+          </button>
+        ) : null}
+        {!offered.italics.length ? <em>no italic</em> : null}
+      </div>
+    </div>
+  )
 }
 
 // One font of the blend: its sample, and under it the name (which is the
 // picker), a dice and the font's share. Clicking the name turns it into a
 // search field with the category / trait filters and the matching fonts.
 function FontSlot({
-  slot, family, sample, share, value, constraint, align, drop, loading, error, weightBase,
+  slot, family, sample, share, value, constraint, align, drop, loading, error = null, inUse = [], compact = false, failed = false,
   open, onOpen, onPick, onConstraint, onDice, onRetry, color, pinned, onPin, onHover
 }) {
   const rootRef = useRef(null)
@@ -958,12 +1106,12 @@ function FontSlot({
   const listRef = useRef(null)
   const [query, setQuery] = useState('')
   const [active, setActive] = useState(0)
-  const { results, outside } = useMemo(
-    () => (open ? searchFonts(query, constraint) : { results: [], outside: false }),
-    [open, query, constraint]
+  const usedKey = inUse.join(' ')
+  const { results, outside, used } = useMemo(
+    () => (open ? searchFonts(query, constraint, usedKey ? usedKey.split(' ') : []) : { results: [], outside: false, used: 0 }),
+    [open, query, constraint, usedKey]
   )
-  const weights = weightBase?.weights ?? []
-  const chosenWeight = cornerWeight(value)
+  const currentFamily = familyOf(value)
   const listId = `font-list-${slot}`
 
   useEffect(() => {
@@ -998,14 +1146,14 @@ function FontSlot({
       setActive((current) => (current + step + results.length) % results.length)
     } else if (event.key === 'Enter') {
       event.preventDefault()
-      if (results[active]) choose(results[active].id)
+      if (results[active]) choose(withFamily(value, results[active].id))
     }
   }
 
   return (
     <div
       ref={rootRef}
-      className={`slot slot-${align}${open ? ' slot-open' : ''}${color ? ' slot-colored' : ''}${error ? ' slot-failed' : ''}`}
+      className={`slot slot-${align}${open ? ' slot-open' : ''}${color ? ' slot-colored' : ''}${compact ? ' slot-compact' : ''}${error ? ' slot-failed' : ''}`}
       style={{ '--share': share, '--slot-color': color ?? undefined }}
       onPointerEnter={(event) => {
         if (event.pointerType === 'mouse') onHover(true)
@@ -1020,13 +1168,13 @@ function FontSlot({
         // The font did not load: said here, in its own slot, with a way to try
         // again. The name beside it still picks another font, the dice too.
         <div className="slot-sample slot-error" role="alert">
-          <span>{error}</span>
-          <button type="button" onClick={onRetry} aria-label={`Retry loading font ${slot} (${family})`}>
+          {compact ? null : <span>{error}</span>}
+          <button type="button" onClick={onRetry} aria-label={`Retry loading font ${slot} (${family})`} title={error}>
             <RefreshCw size={12} aria-hidden="true" />
             Retry
           </button>
         </div>
-      ) : (
+      ) : compact ? null : (
         <button type="button" className="slot-sample" tabIndex="-1" aria-hidden="true" onClick={() => onOpen(!open)}>
           {sample ? (
             <svg viewBox={sample.viewBox} preserveAspectRatio={`${align === 'left' ? 'xMin' : align === 'right' ? 'xMax' : 'xMid'}YMid meet`}>
@@ -1034,7 +1182,7 @@ function FontSlot({
                 <path key={index} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
               ))}
             </svg>
-          ) : <span className="slot-sample-wait">{loading ? '···' : ''}</span>}
+          ) : <span className="slot-sample-wait">{loading ? '···' : failed ? 'Not available' : ''}</span>}
         </button>
       )}
       <div className="slot-line">
@@ -1079,11 +1227,11 @@ function FontSlot({
             title="Change font"
             onClick={() => onOpen(true)}
           >
-            <span>{family}</span>
+            <span>{family}{compact && loading ? ' ···' : ''}</span>
             <ChevronDown size={12} aria-hidden="true" />
           </button>
         )}
-        <button type="button" className="slot-dice" aria-label={`Random font ${slot}`} title="Random font (within this slot's filters)" onClick={onDice}>
+        <button type="button" className="slot-dice" aria-label={`Random font ${slot}`} title="Random family (within this slot's filters), keeping the style; every slot of this family changes with it" onClick={onDice}>
           <Dices size={15} />
         </button>
         <strong className="slot-share" aria-label={`${Math.round(share * 100)} percent`}>{Math.round(share * 100)}%</strong>
@@ -1111,23 +1259,7 @@ function FontSlot({
               ))}
             </select>
           </div>
-          {weights.length || chosenWeight !== null ? (
-            <div className="picker-weights" role="group" aria-label={`${weightBase.family} at another weight`}>
-              <span>{weightBase.family} at</span>
-              {weights.map((weight) => (
-                <button
-                  key={weight}
-                  type="button"
-                  className={chosenWeight === weight ? 'active' : ''}
-                  aria-pressed={chosenWeight === weight}
-                  onClick={() => choose(`@${weight}`)}
-                >
-                  {weight}
-                </button>
-              ))}
-              {chosenWeight !== null && !weights.includes(chosenWeight) ? <em>{chosenWeight} not available</em> : null}
-            </div>
-          ) : null}
+          <StyleChooser slot={slot} value={value} onPick={onPick} />
           {outside ? <p className="picker-note">Nothing within the filters. From all fonts:</p> : null}
           <ul ref={listRef} id={listId} className="picker-list" role="listbox" aria-label={`Fonts for font ${slot}`}>
             {results.map((font, index) => (
@@ -1136,13 +1268,13 @@ function FontSlot({
                 id={`${listId}-${font.id}`}
                 role="option"
                 aria-selected={index === active}
-                className={font.id === value ? 'current' : ''}
+                className={`${font.id === currentFamily ? 'current' : ''}${index === used - 1 ? ' last-used' : ''}`}
                 onPointerMove={() => setActive(index)}
                 onPointerDown={(event) => event.preventDefault()}
-                onClick={() => choose(font.id)}
+                onClick={() => choose(withFamily(value, font.id))}
               >
                 <span>{font.family}</span>
-                <small>{font.category}</small>
+                <small>{index < used ? 'In use' : font.category}</small>
               </li>
             ))}
             {!results.length ? <li className="picker-empty" role="presentation">No fonts found</li> : null}
@@ -1174,7 +1306,8 @@ function snapTriangle(x, y) {
 // triangle: three fonts, A bottom-left, B bottom-right, C top; x is the share
 //   of B and y the share of C (x + y <= 100), so the puck sits at
 //   (x + y / 2, y) on screen.
-function PadField({ shape, x, y, shares, label, colors, onMove, onStart, onCommit, children }) {
+// axes: what x and y are ({ label, up }, see inferAxes), drawn on the edges.
+function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onStart, onCommit, children }) {
   const fieldRef = useRef(null)
   const draggingRef = useRef(false)
   const triangle = shape === 'triangle'
@@ -1274,11 +1407,75 @@ function PadField({ shape, x, y, shares, label, colors, onMove, onStart, onCommi
           <span className="pad-axis pad-axis-y" aria-hidden="true" />
         </>
       )}
-      {!triangle && colors ? colors.map((color, index) => (
+      {!triangle && colors ? colors.slice(0, 4).map((color, index) => (
         <span key={index} className={`pad-corner pad-corner-${index}`} style={{ background: color }} aria-hidden="true" />
       )) : null}
+      {!triangle && axes ? (
+        <>
+          <span className="pad-label pad-label-x" aria-hidden="true">{axisCaption(axes[0], '→', '←')}</span>
+          {/* Written upwards, so "→" points up. */}
+          <span className="pad-label pad-label-y" aria-hidden="true">{axisCaption(axes[1], '→', '←')}</span>
+        </>
+      ) : null}
       {children}
       <span className="pad-puck" aria-hidden="true" />
+    </div>
+  )
+}
+
+// "Weight ↑" (the arrow points to the bolder end), "Italic →",
+// "Inter → Lora".
+function axisCaption(info, forward, back) {
+  if (!info) return ''
+  if (info.kind === 'font') return info.label === 'Fonts' ? `Fonts ${forward}` : info.label
+  if (info.kind === 'weight') return `${info.label} ${info.up === -1 ? back : forward}`
+  return `${info.label} ${forward}`
+}
+
+// The presets, by how many families they use. Each says what its axes are
+// with the fonts in use; one the fonts cannot fill says why.
+function PresetMenu({ mode, picks, current, onChoose }) {
+  const families = slotFamilies(mode, picks)
+  const name = (id) => fontMap.get(id)?.family ?? id
+  const groups = [1, 2, 3, 4].map((count) => ({ count, items: availablePresets.filter((preset) => preset.fonts === count) }))
+  return (
+    <div className="menu preset-menu" id="preset-menu" role="dialog" aria-label="Axis presets">
+      {groups.map((group) => (
+        <section key={group.count}>
+          <h2>{group.count === 1 ? `1 font${families[0] ? ` · ${name(families[0])}` : ''}` : `${group.count} fonts`}</h2>
+          <div className="preset-list">
+            {group.items.map((preset) => {
+              // Only what this preset can say from the families in use;
+              // missing ones are picked when it is chosen.
+              const known = families.slice(0, preset.fonts)
+              const check = known.length === preset.fonts ? applyPreset(preset, known, picks) : { picks: {}, slanted: [] }
+              const unavailable = check.unavailable ?? null
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`preset-item${current?.id === preset.id ? ' active' : ''}`}
+                  aria-pressed={current?.id === preset.id}
+                  disabled={Boolean(unavailable)}
+                  title={unavailable ?? preset.detail}
+                  onClick={() => onChoose(preset)}
+                >
+                  <span className="preset-icon" aria-hidden="true">{preset.mode === 8 ? '◇' : preset.mode === 3 ? '△' : preset.mode === 4 ? '□' : '—'}</span>
+                  <span className="preset-text">
+                    <strong>{preset.label}</strong>
+                    <small>
+                      {unavailable ?? preset.detail}
+                      {check.slanted?.length ? ' · synthetic slant' : ''}
+                    </small>
+                  </span>
+                  {current?.id === preset.id ? <Check size={14} aria-hidden="true" /> : null}
+                </button>
+              )
+            })}
+          </div>
+        </section>
+      ))}
+      <p className="menu-hint">Presets fill the slots from the fonts you have; any slot can still be changed.</p>
     </div>
   )
 }
@@ -1382,13 +1579,16 @@ function App() {
   const lastOverlayRef = useRef(initial.skeletonOverlay === 'off' ? 'skeleton' : initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
+  const [strokeMatcher, setStrokeMatcher] = useState(initial.strokeMatcher)
   const [constraints, setConstraints] = useState(initial.constraints)
   const skipHistoryPushRef = useRef(true)
   const lastHistoryPushRef = useRef(0)
-  // Fetched fonts by slot; one is current when its id is the slot's pick.
-  const [loaded, setLoaded] = useState({})
+  // Fetched font files by file key (see slotSource), and the keys that failed.
+  const [files, setFiles] = useState({})
   const [failed, setFailed] = useState({})
-  // Slots whose font is being asked for again after it failed to load.
+  const [presetsOpen, setPresetsOpen] = useState(false)
+  const presetsRef = useRef(null)
+  // File keys that are being asked for again after they failed to load.
   const [retries, setRetries] = useState({})
   const [poolTick, bumpPool] = usePoolTick()
   // Glyphs whose build broke (not: cannot be built): drawn plain, not retried.
@@ -1401,7 +1601,7 @@ function App() {
   const [menuOpen, setMenuOpen] = useState(false)
   const menuRef = useRef(null)
   const downloadRef = useRef(null)
-  // The variable font is built in a worker: { busy, done, total }.
+  // The variable font is built in the workers: { busy, done, total }.
   const [fontExport, setFontExport] = useState({ busy: false, done: 0, total: 0 })
   const exportTaskRef = useRef(null)
   const liveRef = useRef(initial.position)
@@ -1410,36 +1610,35 @@ function App() {
   stateRef.current = { palette, picks, constraints, position }
 
   const activeSlots = slotsByMode[mode]
-  const activeFontA = fontMap.get(picks.A) ?? fontMap.get(defaultState.picks.A)
-  const activeFontB = fontMap.get(picks.B) ?? fontMap.get(defaultState.picks.B)
+  const activeFontA = fontMap.get(familyOf(picks.A)) ?? fontMap.get(defaultState.picks.A)
+  const activeFontB = fontMap.get(familyOf(picks.B)) ?? fontMap.get(defaultState.picks.B)
   const previewPalette = textPalette(palette)
   const morphAmount = live.x
   const previewText = customText.trim()
   const compositionText = previewText || defaultPreviewText
   const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
+  // Everything the engine is given besides the fonts and the text.
+  const morphOptions = useMemo(() => ({ align: alignOptions, ...(strokeMatcher === 'deep' ? { matcher: 'deep' } : {}) }), [alignOptions, strokeMatcher])
 
-  const loadedA = loaded.A?.id === picks.A ? loaded.A : null
-  const loadedB = loaded.B?.id === picks.B ? loaded.B : null
-  // The extra slots: a font of their own, or font A / B at another weight.
-  const resolvedC = useMemo(() => resolveCorner(picks.C, loadedA, loaded.C), [picks.C, loadedA, loaded.C])
-  const resolvedA2 = useMemo(() => resolveCorner(picks.A2, loadedA, loaded.A2), [picks.A2, loadedA, loaded.A2])
-  const resolvedB2 = useMemo(() => resolveCorner(picks.B2, loadedB, loaded.B2), [picks.B2, loadedB, loaded.B2])
-  const resolved = { A: loadedA, B: loadedB, C: resolvedC, A2: resolvedA2, B2: resolvedB2 }
-  const familyOf = (slot) => {
-    if (resolved[slot]) return resolved[slot].family
-    const weight = cornerWeight(picks[slot])
-    if (weight !== null) return `${(slotBase[slot] === 'A' ? activeFontA : activeFontB).family} ${weight}`
-    return fontMap.get(picks[slot])?.family ?? slot
-  }
-  const families = Object.fromEntries(activeSlots.map((slot) => [slot, familyOf(slot)]))
-  const shares = slotShares(mode, live.x, live.y)
-  const committedShares = slotShares(mode, position.x, position.y)
+  // Every slot: where its font comes from and, once the file is in, the font.
+  const sources = useMemo(() => Object.fromEntries(slotNames.map((slot) => [slot, slotSource(picks[slot])])), [picks])
+  const slotFonts = useMemo(() => Object.fromEntries(slotNames.map((slot) => {
+    const source = sources[slot]
+    const file = source ? files[source.fileKey] : null
+    return [slot, file ? slotFont(picks[slot], source, file) : null]
+  })), [sources, files, picks])
+  // What each axis is (weight, italic or fonts), from the corners.
+  const axisInfo = useMemo(() => inferAxes(mode, picks), [mode, picks])
+  const currentPreset = useMemo(() => activePreset(mode, picks, availablePresets), [mode, picks])
+  const families = Object.fromEntries(activeSlots.map((slot) => [slot, slotLabel(picks[slot])]))
+  const shares = slotShares(mode, live.x, live.y, live.z)
+  const committedShares = slotShares(mode, position.x, position.y, position.z)
   const shareLines = activeSlots.map((slot) => `${Math.round(committedShares[slot] * 100)}% ${families[slot]}`)
   const overlayOn = skeletonOverlay !== 'off'
   const activeFocus = overlayOn
     ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
     : null
-  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
+  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod, strokeMatcher }
   const query = encodeState(stateForUrl)
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
   const css = [
@@ -1449,6 +1648,7 @@ function App() {
     ...activeSlots.map((slot) => `--composition-${slot.toLowerCase()}-percent: ${Math.round(committedShares[slot] * 100)};`),
     `--composition-morph-amount: ${position.x};`,
     ...(mode === 2 ? [] : [`--composition-morph-amount-2: ${position.y};`]),
+    ...(mode === 8 ? [`--composition-morph-amount-3: ${position.z};`] : []),
     `--composition-mapper: ${pointMapping};`
   ].join('\n')
   const twitterUrl = `https://twitter.com/intent/tweet?${new URLSearchParams({
@@ -1456,46 +1656,45 @@ function App() {
     url: shareUrl
   }).toString()}`
 
-  // Fetch the font of every slot in use, all at once. A font that fails only
-  // marks its own slot; the others load and draw as usual.
-  const wanted = activeSlots
-    .filter((slot) => fontMap.has(picks[slot]))
-    .map((slot) => `${slot}:${picks[slot]}:${retries[slot] ?? 0}`)
-    .join(' ')
+  // Fetch the file of every slot in use, all at once. A file that fails only
+  // marks the slots that need it; the others load and draw as usual.
+  const wanted = [...new Set(activeSlots.map((slot) => sources[slot]?.fileKey).filter(Boolean))]
+    .map((key) => `${key}\t${retries[key] ?? 0}`)
+    .join('\n')
   useEffect(() => {
     let cancelled = false
     setMessages([])
-    for (const entry of wanted.split(' ').filter(Boolean)) {
-      const [slot, id] = entry.split(':')
-      const option = fontMap.get(id)
-      loadGoogleFont(option)
-        .then((font) => {
+    const byKey = new Map(activeSlots.map((slot) => [sources[slot]?.fileKey, sources[slot]]))
+    for (const entry of wanted.split('\n').filter(Boolean)) {
+      const key = entry.split('\t')[0]
+      const source = byKey.get(key)
+      if (!source) continue
+      loadFontFile(source)
+        .then((file) => {
           if (cancelled) return
-          setLoaded((current) => (current[slot] === font ? current : { ...current, [slot]: font }))
-          setFailed((current) => (current[slot] === id ? { ...current, [slot]: null } : current))
+          setFiles((current) => (current[key] === file ? current : { ...current, [key]: file }))
+          setFailed((current) => (current[key] ? { ...current, [key]: false } : current))
         })
         .catch(() => {
-          if (!cancelled) setFailed((current) => ({ ...current, [slot]: id }))
+          if (!cancelled) setFailed((current) => ({ ...current, [key]: true }))
         })
     }
     return () => {
       cancelled = true
     }
   }, [wanted])
-  const isLoading = (slot) => fontMap.has(picks[slot]) && loaded[slot]?.id !== picks[slot] && failed[slot] !== picks[slot]
+  // A slot whose file could not be fetched or parsed (it can be retried), as
+  // opposed to one whose family does not offer the style at all.
+  const loadFailed = (slot) => Boolean(sources[slot]) && Boolean(failed[sources[slot].fileKey])
+  const isLoading = (slot) => Boolean(sources[slot]) && !slotFonts[slot] && !failed[sources[slot].fileKey]
+  const isFailed = (slot) => !sources[slot] || Boolean(failed[sources[slot].fileKey])
   const loadingAny = activeSlots.some(isLoading)
-  // The slot whose own font failed, or whose font is another slot's at
-  // another weight and that one failed.
-  const failedSource = (slot) => {
-    if (fontMap.has(picks[slot])) return failed[slot] === picks[slot] ? slot : null
-    const base = slotBase[slot]
-    return base && failed[base] === picks[base] ? base : null
-  }
-  const failedSlots = activeSlots.filter((slot) => failedSource(slot))
+  const failedSlots = activeSlots.filter(isFailed)
   function retryFont(slot) {
-    const source = failedSource(slot) ?? slot
-    setFailed((current) => ({ ...current, [source]: null }))
-    setRetries((current) => ({ ...current, [source]: (current[source] ?? 0) + 1 }))
+    const key = sources[slot]?.fileKey
+    if (!key) return
+    setFailed((current) => ({ ...current, [key]: false }))
+    setRetries((current) => ({ ...current, [key]: (current[key] ?? 0) + 1 }))
   }
 
   useEffect(() => {
@@ -1538,6 +1737,7 @@ function App() {
       setHoverSlot(null)
       setSkeletonAlign(next.skeletonAlign)
       setSkeletonAlignMethod(next.skeletonAlignMethod)
+      setStrokeMatcher(next.strokeMatcher)
       setConstraints(next.constraints)
       setOpenSlot(null)
     }
@@ -1548,24 +1748,27 @@ function App() {
   // The fonts of the blend, in the order of the masters; null while one is
   // not there. Everything below is asked of the engine workers: the glyph
   // outlines of the text in every font, and the masters of every character.
-  const members = activeSlots.map((slot) => resolved[slot] ?? null)
+  const members = activeSlots.map((slot) => slotFonts[slot] ?? null)
   const memberKeys = members.map((member) => member?.key ?? '').join(' ')
   const allLoaded = members.every(Boolean)
   const drawText = compositionText.replace(/\n/g, ' ')
   // Each font's own sample: the preview text when it is short, else "Ag".
   const sampleText = drawText.length <= 14 ? drawText : 'Ag'
-  const plainOptions = useMemo(() => ({ align: alignOptions }), [alignOptions])
+  // The eight corners of the cube show their names only.
+  const sampleLines = mode === 8 ? [drawText] : [drawText, sampleText]
+  // What changes the outlines: the alignment options and the matcher.
+  const plainOptions = morphOptions
   // The overlay data is a by-product of the pairing; it is only asked for
   // while an overlay is shown.
-  const glyphOptions = useMemo(() => ({ align: alignOptions, debug: overlayOn }), [alignOptions, overlayOn])
+  const glyphOptions = useMemo(() => ({ ...morphOptions, debug: overlayOn }), [morphOptions, overlayOn])
 
   useEffect(() => {
     for (const member of members) {
       if (!member) continue
       ensureInPool(member)
-      for (const line of new Set([drawText, sampleText])) pool.text(member.key, line).then(bumpPool, bumpPool)
+      for (const line of new Set(sampleLines)) pool.text(member.key, line).then(bumpPool, bumpPool)
     }
-  }, [memberKeys, drawText, sampleText])
+  }, [memberKeys, drawText, sampleLines.join('\n')])
 
   // One build per character, in the workers. Characters that were built before
   // (for these fonts and alignment options) are there at once, so typing only
@@ -1663,7 +1866,7 @@ function App() {
     }
   }, [pairItems, live.x])
 
-  // Three or four fonts: the masters blended at the puck, glyph beside glyph.
+  // Three, four or eight fonts: the masters blended at the puck, glyph beside glyph.
   // The same drawing serves whenever not every font is there (one still
   // loading, one that failed): the fonts that are, cross-faded by their shares.
   const slotWeights = activeSlots.map((slot) => shares[slot])
@@ -1695,7 +1898,7 @@ function App() {
     } catch {
       return null
     }
-  }, [gridSource, mode, live.x, live.y])
+  }, [gridSource, mode, live.x, live.y, live.z])
   const morphedGlyphs = useMemo(() => (multiView?.glyphs ?? []).filter((glyph) => !glyph.layers), [multiView])
   useEffect(() => {
     if (activeFocus) setShownFocus(activeFocus)
@@ -1721,12 +1924,14 @@ function App() {
   const buildProgress = allLoaded && built.wanted ? built.ready / built.wanted : 0
   const samples = useMemo(() => Object.fromEntries(activeSlots.map((slot, index) => {
     const member = members[index]
-    return [slot, member ? sampleOf(pool.peekText(member.key, sampleText)) : null]
+    return [slot, member && mode !== 8 ? sampleOf(pool.peekText(member.key, sampleText)) : null]
   })), [poolTick, memberKeys, sampleText, mode])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
     if (failedSlots.length) {
-      const names = failedSlots.map((slot) => families[failedSource(slot)] ?? families[slot])
+      const missing = failedSlots.filter((slot) => !loadFailed(slot))
+      if (missing.length === failedSlots.length) return `${[...new Set(missing.map((slot) => families[slot]))].join(' and ')}: not available in this family. Pick another style or font.`
+      const names = failedSlots.filter(loadFailed).map((slot) => families[slot])
       return `Could not load ${[...new Set(names)].join(' and ')}. Retry, or pick another font.`
     }
     if (loadingAny) return 'Loading fonts...'
@@ -1756,6 +1961,22 @@ function App() {
   }, [])
 
   useEffect(() => {
+    if (!presetsOpen) return undefined
+    const onPointerDown = (event) => {
+      if (!presetsRef.current?.contains(event.target)) setPresetsOpen(false)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setPresetsOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [presetsOpen])
+
+  useEffect(() => {
     if (!menuOpen) return undefined
     const onPointerDown = (event) => {
       if (!menuRef.current?.contains(event.target)) setMenuOpen(false)
@@ -1772,11 +1993,11 @@ function App() {
   }, [menuOpen])
 
   function samePosition(a, b) {
-    return a.x === b.x && a.y === b.y
+    return a.x === b.x && a.y === b.y && a.z === b.z
   }
 
-  function moveTo(x, y = liveRef.current.y, forMode = mode) {
-    const next = normalizePosition(forMode, x, y)
+  function moveTo(x, y = liveRef.current.y, forMode = mode, z = liveRef.current.z) {
+    const next = normalizePosition(forMode, x, y, z)
     liveRef.current = next
     setLive((current) => (samePosition(current, next) ? current : next))
     if (!isScrubbingRef.current) setPosition((current) => (samePosition(current, next) ? current : next))
@@ -1808,9 +2029,38 @@ function App() {
     setPicks((current) => ({ ...current, [slot]: value }))
   }
 
+  // A new family for the slot and every other slot of the same family, each
+  // keeping its style.
   function randomizeSlot(slot) {
-    const others = activeSlots.map((name) => picks[name])
-    pickFont(slot, randomFontFor(constraints[slot], others))
+    const family = familyOf(picks[slot])
+    if (!family) return
+    setPicks((current) => ({ ...current, ...rerolledPicks(mode, current, constraints, family) }))
+  }
+
+  // Fills the slots by a preset from the families in use (more, where it
+  // needs them, from the other slots or at random) and centres the puck.
+  function choosePreset(preset) {
+    const families = slotFamilies(mode, picks)
+    for (const slot of slotNames) {
+      const family = familyOf(picks[slot])
+      if (family && fontMap.has(family) && !families.includes(family)) families.push(family)
+    }
+    const slotsInOrder = ['A', 'B', 'C', 'A2', 'B2']
+    while (families.length < preset.fonts) {
+      families.push(randomFontFor(constraints[slotsInOrder[families.length]] ?? anyConstraint, families))
+    }
+    const result = applyPreset(preset, families.slice(0, preset.fonts), picks)
+    if (!result.picks) {
+      setMessages([`${preset.label}: ${result.unavailable}.`])
+      return
+    }
+    setPresetsOpen(false)
+    setOpenSlot(null)
+    setPicks((current) => ({ ...current, ...result.picks }))
+    setMode(preset.mode)
+    isScrubbingRef.current = false
+    const center = preset.mode === 3 ? padCenter.triangle : preset.mode === 2 ? [defaultState.composition, liveRef.current.y] : padCenter.square
+    moveTo(center[0], center[1], preset.mode, preset.mode === 8 ? 50 : liveRef.current.z)
   }
 
   function randomizeColors() {
@@ -1822,9 +2072,10 @@ function App() {
   }
 
   function randomizeFonts() {
-    setPicks((current) => ({ ...current, ...randomPicks(activeSlots, constraints) }))
+    setPicks((current) => ({ ...current, ...rerolledPicks(mode, current, constraints) }))
     isScrubbingRef.current = false
-    moveTo(...(mode === 3 ? padCenter.triangle : mode === 4 ? padCenter.square : [defaultState.composition]))
+    if (mode === 8) moveTo(50, 50, mode, 50)
+    else moveTo(...(mode === 3 ? padCenter.triangle : mode === 4 ? padCenter.square : [defaultState.composition]))
   }
 
   function randomizeEverything() {
@@ -1842,7 +2093,7 @@ function App() {
     return multiView ? blendToSvg(multiView, options) : ''
   }
 
-  const fileStem = `fontico-${[position.x, ...(mode === 2 ? [] : [position.y])].join('-')}-${activeSlots.map((slot) => safeFileName(families[slot])).join('-')}`
+  const fileStem = `fontico-${[position.x, ...(mode === 2 ? [] : [position.y]), ...(mode === 8 ? [position.z] : [])].join('-')}-${activeSlots.map((slot) => safeFileName(families[slot])).join('-')}`
 
   async function downloadImage() {
     if (!downloadRef.current) return
@@ -1858,18 +2109,34 @@ function App() {
   }
 
   // A real variable font. Two fonts: A at 0, B at 100 on the "MRPH" axis.
-  // Four: A2 / B2 at 100 on a second axis "MRP2". Three: B at MRPH 100, C at
-  // MRP2 100, inside the triangle MRPH + MRP2 <= 100. Its glyphs are the same
-  // per-character builds the preview uses: what the preview already built is
-  // taken as it is, the rest is spread over the workers, and one of them
-  // writes the file. The button shows how far it is.
+  // Four: A2 / B2 at 100 on a second axis "MRP2"; eight: the far face at 100
+  // on "MRP3". Three: B at MRPH 100, C at MRP2 100, inside the triangle
+  // MRPH + MRP2 <= 100. An axis that is weight or italic (see inferAxes) is
+  // a registered wght / ital / slnt axis with its real values instead, and
+  // the named instances are then Regular, Bold, Italic ... Its glyphs are the
+  // same per-character builds the preview uses: what the preview already
+  // built is taken as it is, the rest is spread over the workers, and one of
+  // them writes the file. The button shows how far it is.
   function downloadVariableFont() {
     if (fontExport.busy || !allLoaded || !downloadRef.current) return
-    const corners = { 2: [[0], [100]], 3: [[0, 0], [100, 0], [0, 100]], 4: [[0, 0], [100, 0], [0, 100], [100, 100]] }[mode]
-    const middle = { 2: { name: 'Half', location: [50] }, 3: { name: 'Middle', location: [33.33, 33.33] }, 4: { name: 'Middle', location: [50, 50] } }[mode]
+    const axes = exportAxes(axisInfo)
+    const registered = axes.some((axis) => ['wght', 'ital', 'slnt'].includes(axis.tag))
+    const cornerAt = (mask) => axes.map((axis, index) => axisValue(axis, mask & (1 << index) ? 1 : 0))
+    const triangleCorners = [cornerAt(0), cornerAt(1), cornerAt(2)]
+    let instances
+    if (registered && mode !== 3) {
+      instances = namedInstances(axes)
+    } else {
+      const corners = activeSlots.map((_, index) => (mode === 3 ? triangleCorners[index] : cornerAt(index)))
+      const middle = { name: 'Middle', location: axes.map((axis) => axisValue(axis, mode === 3 ? 1 / 3 : 0.5)) }
+      const seen = new Set()
+      instances = [...activeSlots.map((slot, index) => ({ name: families[slot], location: corners[index] })), middle]
+        .filter((instance) => !seen.has(instance.name) && seen.add(instance.name))
+    }
     const font = {
-      familyName: `${activeSlots.map((slot) => families[slot]).join(' ')} Morph`,
-      instances: [...activeSlots.map((slot, index) => ({ name: families[slot], location: corners[index] })), middle]
+      familyName: `${slotFamilies(mode, picks).map((id) => fontMap.get(id)?.family ?? id).join(' ')} Morph`,
+      instances,
+      ...(mode === 2 ? { axis: axes[0] } : { axes })
     }
     const fileName = `fontico-${activeSlots.map((slot) => safeFileName(families[slot])).join('-')}-variable.ttf`
     const started = performance.now()
@@ -1888,12 +2155,14 @@ function App() {
 
     setFontExport({ busy: true, done: 0, total: 0 })
     setMessages(['Building the variable font...'])
+    // The workers have the fonts as the preview uses them: a file as it is, or
+    // pinned at a style's location and slanted where the style asks for it.
     members.forEach(ensureInPool)
     let shown = 0
     const task = pool.exportFont({
       keys: members.map((member) => member.key),
       characters: exportCharacters,
-      options: { align: alignOptions },
+      options: morphOptions,
       font,
       onProgress: (done, total) => {
         const now = performance.now()
@@ -1932,10 +2201,7 @@ function App() {
   const exportLabel = fontExport.busy
     ? `Building ${fontExport.total ? Math.round((100 * fontExport.done) / fontExport.total) : 0}%`
     : 'Variable font'
-  const weightBases = {
-    A: { family: activeFontA.family, weights: weightOptions(loadedA) },
-    B: { family: activeFontB.family, weights: weightOptions(loadedB) }
-  }
+  const familiesInUse = slotFamilies(mode, picks)
   const slot = (name, align, drop) => (
     <FontSlot
       key={name}
@@ -1948,9 +2214,11 @@ function App() {
       align={align}
       drop={drop}
       loading={isLoading(name)}
-      error={failedSource(name) ? (failedSource(name) === name ? 'Couldn\u2019t load this font' : `Font ${failedSource(name)} didn\u2019t load`) : null}
+      failed={isFailed(name)}
+      error={loadFailed(name) ? 'Couldn\u2019t load this font' : null}
       onRetry={() => retryFont(name)}
-      weightBase={slotBase[name] ? weightBases[slotBase[name]] : null}
+      compact={mode === 8}
+      inUse={familiesInUse.filter((id) => id !== familyOf(picks[name]))}
       open={openSlot === name}
       onOpen={(next) => setOpenSlot((current) => (next ? name : current === name ? null : current))}
       onPick={(value) => pickFont(name, value)}
@@ -2021,7 +2289,7 @@ function App() {
         </div>
         <div className="toolbar-actions">
           <div className="mode-switch" role="group" aria-label="Number of fonts">
-            {[2, 3, 4].map((count) => (
+            {modes.map((count) => (
               <button
                 key={count}
                 type="button"
@@ -2035,6 +2303,28 @@ function App() {
               </button>
             ))}
             <span aria-hidden="true">fonts</span>
+          </div>
+          <div className="menu-anchor" ref={presetsRef}>
+            <button
+              type="button"
+              className={`tool-button preset-button${presetsOpen ? ' active' : ''}`}
+              aria-label={`Axis presets${currentPreset ? `: ${currentPreset.label}` : ''}`}
+              title="Axis presets: weight, italic and font axes from the fonts you have"
+              aria-expanded={presetsOpen}
+              aria-controls="preset-menu"
+              onClick={() => setPresetsOpen((current) => !current)}
+            >
+              <Grid2x2 size={16} />
+              <span>{currentPreset?.label ?? 'Axes'}</span>
+            </button>
+            {presetsOpen ? (
+              <PresetMenu
+                mode={mode}
+                picks={picks}
+                current={currentPreset}
+                onChoose={choosePreset}
+              />
+            ) : null}
           </div>
           <button type="button" className="tool-button" onClick={randomizeFonts} aria-label="Randomize fonts" title="Randomize the fonts (each within its own filters)">
             <Dices size={17} />
@@ -2120,6 +2410,14 @@ function App() {
                     </select>
                   </label>
                   <label className="menu-row">
+                    <span>Matching</span>
+                    <select value={strokeMatcher} onChange={(event) => setStrokeMatcher(event.target.value)}>
+                      {strokeMatchers.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="menu-row">
                     <span>Overlay</span>
                     <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>
                       {skeletonOverlayOptions.map((option) => (
@@ -2181,6 +2479,12 @@ function App() {
             {slot('B2', 'right', 'down')}
           </div>
         ) : null}
+        {mode === 8 ? (
+          <div className="blend-row blend-row-top">
+            <div className="slot-pair">{slot('A2', 'left', 'down')}{slot('A2Z', 'left', 'down')}</div>
+            <div className="slot-pair">{slot('B2', 'right', 'down')}{slot('B2Z', 'right', 'down')}</div>
+          </div>
+        ) : null}
 
         {mode === 2 ? (
           <div className="blend-field">{preview}</div>
@@ -2189,9 +2493,10 @@ function App() {
             shape={mode === 3 ? 'triangle' : 'square'}
             x={live.x}
             y={live.y}
-            label={mode === 3 ? 'Three-font blend' : 'Four-font blend'}
+            label={mode === 3 ? 'Three-font blend' : mode === 8 ? 'Eight-font blend, front face' : 'Four-font blend'}
             shares={valueText}
             colors={overlayOn ? activeColors : null}
+            axes={mode === 3 ? null : axisInfo}
             onStart={startScrubbing}
             onMove={(x, y) => moveTo(x, y)}
             onCommit={commitPosition}
@@ -2201,7 +2506,7 @@ function App() {
         )}
 
         <div className="blend-row blend-row-bottom">
-          {slot('A', 'left', 'up')}
+          {mode === 8 ? <div className="slot-pair">{slot('A', 'left', 'up')}{slot('AZ', 'left', 'up')}</div> : slot('A', 'left', 'up')}
           {mode === 2 ? (
             <div className="mix" style={{ '--slider-progress': `${live.x}%` }}>
               <input
@@ -2234,24 +2539,45 @@ function App() {
                   </button>
                 ))}
               </div>
+              {axisInfo[0].kind !== 'font' ? <span className="mix-axis">{axisCaption(axisInfo[0], '→', '←')}</span> : null}
             </div>
           ) : (
             <div className="pad-readout">
-              {mode === 4 ? <span>{live.x} · {live.y}</span> : null}
+              {mode === 8 ? (
+                <label className="depth" style={{ '--slider-progress': `${live.z}%` }}>
+                  <span>{axisCaption(axisInfo[2], '→', '←')}</span>
+                  <input
+                    type="range"
+                    min="0"
+                    max="100"
+                    step="1"
+                    aria-label={`Third axis: ${axisInfo[2].label}`}
+                    aria-valuetext={valueText}
+                    value={live.z}
+                    onPointerDown={startScrubbing}
+                    onPointerUp={commitPosition}
+                    onPointerCancel={commitPosition}
+                    onChange={(event) => moveTo(liveRef.current.x, liveRef.current.y, mode, event.target.value)}
+                    onBlur={commitPosition}
+                  />
+                </label>
+              ) : null}
+              {mode === 4 || mode === 8 ? <span>{live.x} · {live.y}{mode === 8 ? ` · ${live.z}` : ''}</span> : null}
               <button
                 type="button"
                 aria-label="Center"
                 title="Centre (or double-click the field)"
                 onClick={() => {
                   isScrubbingRef.current = false
-                  moveTo(...padCenter[mode === 3 ? 'triangle' : 'square'])
+                  if (mode === 8) moveTo(50, 50, mode, 50)
+                  else moveTo(...padCenter[mode === 3 ? 'triangle' : 'square'])
                 }}
               >
                 <Crosshair size={15} />
               </button>
             </div>
           )}
-          {slot('B', 'right', 'up')}
+          {mode === 8 ? <div className="slot-pair">{slot('B', 'right', 'up')}{slot('BZ', 'right', 'up')}</div> : slot('B', 'right', 'up')}
         </div>
       </section>
 

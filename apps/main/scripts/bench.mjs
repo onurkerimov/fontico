@@ -161,13 +161,15 @@ if (shots) fs.mkdirSync(shots, { recursive: true })
 if (args.keep) fs.mkdirSync(args.keep, { recursive: true })
 const scenarios = {
   two: 'a=inter&b=playfair-display&mix=50',
-  four: 'a=inter&b=playfair-display&fonts=4&a2=roboto&b2=merriweather&mix=50&mix2=50'
+  four: 'a=inter&b=playfair-display&fonts=4&a2=roboto&b2=merriweather&mix=50&mix2=50',
+  // Italic (a synthetic slant) x weight x fonts: eight corners from two files.
+  eight: 'a=inter&b=inter:o&fonts=8&a2=inter:700&b2=inter:700o&az=roboto&bz=roboto:o&a2z=roboto:700&b2z=roboto:700o&mix=50&mix2=50&mix3=50'
 }
 const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
 const summary = {}
 const all = []
 for (const [name, query] of Object.entries(scenarios)) {
-  if (args.only && args.only !== name) continue
+  if (args.only && !args.only.split(',').includes(name)) continue
   const results = []
   for (let run = 0; run < runs; run += 1) {
     results.push(await scenario(browser, name, query, run === 0 ? shots : null))

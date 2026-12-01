@@ -1,6 +1,6 @@
 import opentype from 'opentype.js'
 import paper from 'paper'
-import { buildVariableFont } from './variable-font.js'
+import { axisValue, buildVariableFont } from './variable-font.js'
 import { mergeGridStructure } from './grid-structure.js'
 import { blendSkeletonMasters, skeletonMasters } from './grid-skeleton.js'
 import {
@@ -18,6 +18,7 @@ import {
 } from './skeleton-corners.js'
 import { decomposeStrokes, matchStrokes, strokeAnchors } from './stroke-match.js'
 import { blendGlyphMasters, blendTextMasters, canvasSize, morphFrameHasPaths, morphFramePaths, morphFrameToSvg, triangleWeights } from './blend.js'
+import { deepAlignment, deepMatchGlyphs, preferDeep } from './deep-match.js'
 
 
 export const glyphBox = 790
@@ -30,6 +31,8 @@ export const pointMappingOptions = [
 import { fontVariationAxes } from './instance-font.js'
 
 export { canInstanceFont, fontVariationAxes, instanceFont } from './instance-font.js'
+export { axisValue } from './variable-font.js'
+export * from './font-styles.js'
 export { blendSkeletonMasters }
 export { blendGlyphMasters, blendTextMasters, canvasSize, morphFrameHasPaths, morphFramePaths, morphFrameToSvg, triangleWeights }
 
@@ -949,6 +952,22 @@ function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs, cuts = {}, wit
   }
 }
 
+function deepMatchSafe(fromGlyph, toGlyph, contourPairs, curves, forced) {
+  try {
+    return deepMatchGlyphs(fromGlyph, toGlyph, contourPairs, { count: pointCount, curves, foldShare: foldedShare, forced })
+  } catch {
+    return null
+  }
+}
+
+function preferDeepSafe(deep, aligned, other) {
+  try {
+    return preferDeep(deep, aligned, other, foldedShare)
+  } catch {
+    return false
+  }
+}
+
 function pointOnContour(contour, arc) {
   if (!contour) return null
   const count = contour.points.length
@@ -1074,11 +1093,15 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     const strokes = options.strokes === false
       ? null
       : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)], cuts, options.strokeParts !== false)
+    // options.matcher = 'deep': pen strokes paired globally (deep-match.js).
+    const deep = options.matcher === 'deep'
+      ? deepMatchSafe(fromContext.analysis, toContext.analysis, [...indexPairs(outerMatches), ...indexPairs(holeMatches)], !options.polyline, forced)
+      : null
 
     return {
       retracting,
       originals: original,
-      context: { from: fromContext, to: toContext, forced },
+      context: deep ? { from: fromContext, to: toContext, forced, deep } : { from: fromContext, to: toContext, forced },
       outerMatches,
       holeMatches,
       structure: {
@@ -1086,7 +1109,8 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
         ops: plan.ops,
         retracting,
         branchPairs: [...matchBranches(fromContext.analysis.skeleton, toContext.analysis.skeleton)],
-        strokes
+        strokes,
+        ...(deep ? { deep: { strokes: deep.strokes, pairs: deep.pairs, tried: deep.tried } } : {})
       }
     }
   } catch {
@@ -1323,6 +1347,8 @@ function resampledFallback(from, to) {
 // tests and debugging; the app always uses curves).
 function buildPointInterpolator(from, to, context = null, options = {}) {
   const curved = !options.polyline
+  // The deep matching's alignment, kept as it is when it does not fold.
+  const deep = context?.deep ? deepAlignment(context.deep, context.from?.indexOf.get(from), context.to?.indexOf.get(to)) : null
   let aligned = alignBySkeletonCorners(from, to, context, curved)
 
   // Corner anchors that fold on the way: the best-turn mapping (no anchors,
@@ -1355,6 +1381,9 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
     const slack = aligned?.strokeAnchors ? 0.004 : 0
     if (best && (!aligned || bestShare + slack < own || (Math.abs(bestShare - own) <= 1e-9 && best.folds < aligned.folds))) aligned = best
   }
+  // The deep matching's alignment where this one strays from its pairing of
+  // pen strokes.
+  if (deep && preferDeepSafe(context.deep, deep, aligned)) aligned = deep
   if (!aligned) return resampledFallback(from, to)
 
   return {
@@ -1590,16 +1619,19 @@ export function exportVariableFont(fontA, fontB, {
 // em): entries = [{ char, glyph }] in the order they go into the font, a null
 // glyph is left out and listed in `skipped`, one that follows the first axis
 // only in `flat`. fonts: the fonts, or just their metrics (fontMetrics), in
-// the order of the masters: two for one axis, three or four for two axes (see
-// exportVariableFontGrid). Returns { bytes, glyphCount, skipped, flat }.
+// the order of the masters: two for one axis, three or four for two axes,
+// eight for three (see exportVariableFontGrid). Returns { bytes, glyphCount, skipped, flat }.
 export function variableFontFromGlyphs(fonts, entries, {
   familyName = 'Fontico Morph',
   axis = { tag: 'MRPH', name: 'Morph' },
-  axes = [axis, { tag: 'MRP2', name: 'Morph 2' }],
+  axes = null,
   instances = null
 } = {}) {
-  if (fonts.length < 2 || fonts.length > 4) throw new Error('variableFontFromGlyphs needs two, three or four fonts')
+  if (![2, 3, 4, 8].includes(fonts.length)) throw new Error('variableFontFromGlyphs needs two, three, four or eight fonts')
   const pair = fonts.length === 2
+  const axisCount = pair ? 1 : fonts.length === 8 ? 3 : 2
+  axes = axes ?? [axis, ...defaultGridAxes.slice(1)].slice(0, axisCount)
+  if (axes.length !== axisCount) throw new Error(`variableFontFromGlyphs: ${fonts.length} fonts need ${axisCount} ${axisCount === 1 ? 'axis' : 'axes'}`)
   const triangle = fonts.length === 3
   const unitsPerEm = 1000
   const glyphs = []
@@ -1621,13 +1653,13 @@ export function variableFontFromGlyphs(fonts, entries, {
     glyphs,
     axes: used,
     instances: instances ?? (pair
-      ? [0, 50, 100].map((value) => ({ name: `${used[0].name} ${value}`, location: [value] }))
+      ? [0, 0.5, 1].map((t) => ({ name: `${used[0].name} ${Math.round(axisValue(used[0], t) * 100) / 100}`, location: [axisValue(used[0], t)] }))
       : triangle
         ? [
-            { name: `${axes[0].name} 0 ${axes[1].name} 0`, location: [0, 0] },
-            { name: `${axes[0].name} 100 ${axes[1].name} 0`, location: [100, 0] },
-            { name: `${axes[0].name} 0 ${axes[1].name} 100`, location: [0, 100] },
-            { name: 'Middle', location: [33.33, 33.33] }
+            { name: `${axes[0].name} 0 ${axes[1].name} 0`, location: [axisValue(axes[0], 0), axisValue(axes[1], 0)] },
+            { name: `${axes[0].name} 100 ${axes[1].name} 0`, location: [axisValue(axes[0], 1), axisValue(axes[1], 0)] },
+            { name: `${axes[0].name} 0 ${axes[1].name} 100`, location: [axisValue(axes[0], 0), axisValue(axes[1], 1)] },
+            { name: 'Middle', location: [axisValue(axes[0], 1 / 3), axisValue(axes[1], 1 / 3)] }
           ]
         : null),
     ...(pair ? {} : { triangle }),
@@ -1813,6 +1845,11 @@ function mergeWalks(reference, others, built, options, advances) {
 
 // A two-axis variable font from four fonts at the corners of the design
 // space: fonts = [A, B, A2, B2]; axis 0 runs A -> B, axis 1 runs A -> A2.
+// With eight fonts, a cube of three axes: font i sits at the corner whose
+// axis k is at its end when bit k of i is set ([A, B, A2, B2] at the start
+// of axis 2, then the same four at its end).
+// Axes are { tag, name, from?, to? } (see buildVariableFont): a weight axis
+// can be { tag: 'wght', name: 'Weight', from: 400, to: 700 }.
 // With three fonts [A, B, C] axis 0 runs A -> B and axis 1 runs A -> C, and
 // the (1, 1) corner gets no delta of its own: the font draws
 // A + x(B - A) + y(C - A), the barycentric blend on the triangle x + y <= 100
@@ -1823,7 +1860,7 @@ export function exportVariableFontGrid(fonts, {
   characters = defaultExportCharacters,
   ...options
 } = {}) {
-  if (fonts.length !== 3 && fonts.length !== 4) throw new Error('exportVariableFontGrid needs three or four fonts')
+  if (![3, 4, 8].includes(fonts.length)) throw new Error('exportVariableFontGrid needs three, four or eight fonts')
   const wanted = [...new Set([...characters])]
   const entries = wanted.map((char, index) => {
     options.onProgress?.(index, wanted.length)
@@ -1833,7 +1870,7 @@ export function exportVariableFontGrid(fonts, {
   return variableFontFromGlyphs(fonts, entries, options)
 }
 
-// Compatible outlines of one character in two, three or four fonts, as the
+// Compatible outlines of one character in two, three, four or eight fonts, as the
 // previews and the export use them: buildGlyphMasters for two fonts (with
 // `outers` and the `smooth` joints of every contour), buildGlyphMastersGrid
 // for more, where a character whose outlines cannot share one structure
@@ -1914,8 +1951,9 @@ export function fontMetrics(font) {
     unitsPerEm: font.unitsPerEm,
     ascender: font.ascender,
     descender: font.descender,
-    axes: fontVariationAxes(font.source ?? font),
-    location: font.location ?? null
+    axes: fontVariationAxes((font.slantOf ?? font).source ?? font.slantOf ?? font),
+    location: (font.slantOf ?? font).location ?? null,
+    slant: font.slant ?? 0
   }
 }
 
@@ -1947,6 +1985,8 @@ export function textGlyphs(font, text, { unitsPerEm = 1000 } = {}) {
   })
 }
 
+const defaultGridAxes = [{ tag: 'MRPH', name: 'Morph' }, { tag: 'MRP2', name: 'Morph 2' }, { tag: 'MRP3', name: 'Morph 3' }]
+
 // The masters of a glyph that follows the first axis only: master i is the
 // first font when bit 0 of i is clear, the second when it is set.
 function firstAxisMasters(pair, count) {
@@ -1968,7 +2008,7 @@ function firstAxisMasters(pair, count) {
   return flat
 }
 
-// Compatible outlines for every character of a text in three or four fonts
+// Compatible outlines for every character of a text in three, four or eight fonts
 // (see exportVariableFontGrid for the order; blend three with { weights }). A character whose outlines
 // cannot share one structure follows the first axis only; one a font lacks
 // is null. options.debug gives every glyph its `debug` (see gridDebug).

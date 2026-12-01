@@ -3,7 +3,9 @@
 // answers one request at a time:
 //
 //   { op: 'font', key, buffer }            parse a font file          -> metrics
-//   { op: 'font', key, base, location }    pin font `base` on its axes -> metrics
+//   { op: 'font', key, base, location, slant }
+//                                          font `base` pinned on its axes and / or
+//                                          slanted (styledFont)        -> metrics
 //   { op: 'drop', key }                    forget a font
 //   { op: 'text', key, text }              glyphs of a line (textGlyphs)
 //   { op: 'glyph', keys, char, options }   compatible masters (buildGlyph)
@@ -17,8 +19,8 @@
 import {
   buildGlyph,
   fontMetrics,
-  instanceFont,
   parseFont,
+  styledFont,
   textGlyphs,
   variableFontFromGlyphs
 } from './index.js'
@@ -38,7 +40,7 @@ export function createEngineHost() {
       case 'font': {
         const font = message.buffer
           ? parseFont(message.buffer)
-          : instanceFont(fontFor(message.base), message.location ?? {})
+          : styledFont(fontFor(message.base), { location: message.location ?? null, slant: message.slant ?? 0 })
         // A font that parses but has no outlines to offer is no use here.
         if (!font || !(font.unitsPerEm > 0) || typeof font.charToGlyph !== 'function') throw new Error(`Font ${message.key} could not be read`)
         fonts.set(message.key, font)

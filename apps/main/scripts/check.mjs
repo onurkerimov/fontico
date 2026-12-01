@@ -5,6 +5,7 @@
 //
 //   pnpm --dir apps/main exec vite build
 //   node apps/main/scripts/check.mjs [--dist apps/main/dist] [--fonts DIR] [--shots DIR]
+//                                    [--cube no]  (a build with VITE_DISABLE_8_FONTS=1)
 //
 // Fonts are answered from --fonts (see serve.mjs). Exits non-zero on a failure.
 
@@ -32,7 +33,7 @@ const check = (name, ok, detail = '') => {
 }
 
 async function open(query, { blocked = () => [] } = {}) {
-  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true })
   const page = await context.newPage()
   const errors = []
   page.on('pageerror', (error) => errors.push(error.message))
@@ -144,6 +145,72 @@ for (const [name, query] of [
   check(`${name}: no page errors`, errors.length === 0, errors.join('; '))
   await page.waitForTimeout(300)
   await shot(page, name)
+  await context.close()
+}
+
+// ---- Styles, presets, the deep matcher and the eight-font cube
+{
+  const names = (page) => page.locator('.slot-name').allTextContents()
+  // A slot with a style: the same file pinned at a weight, by a worker.
+  const { page, context, errors } = await open('a=inter:300&b=playfair-display:800&mix=50')
+  await waitFor(page, 'ready')
+  check('slots with a weight build', await page.locator('svg.morph-preview path[d]').count() > 0, (await names(page)).join(' / '))
+  check('and are named by their style', (await names(page)).join(' / ') === 'Inter Light / Playfair Display ExtraBold', (await names(page)).join(' / '))
+  // A synthetic slant, and a weight: two axes from one file.
+  await page.goto(`${origin}/?a=inter&b=inter:o&fonts=4&a2=inter:700&b2=inter:700o&mix=50&mix2=50`)
+  await waitFor(page, 'ready')
+  check('weight x slant of one family builds from one file', await page.locator('svg.morph-preview path[d]').count() > 0, (await names(page)).join(' / '))
+  // A preset fills the slots.
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=50`)
+  await waitFor(page, 'ready')
+  await page.locator('.preset-button').click()
+  await page.locator('.preset-item', { hasText: 'Weight range' }).click()
+  await waitFor(page, 'ready')
+  const preset = new URL(page.url()).searchParams
+  check('a preset fills the slots with styles of one family', preset.get('a') === 'inter:100' && preset.get('b') === 'inter:900', `${preset.get('a')} -> ${preset.get('b')}`)
+  // The variable font of a weight axis, through the pool.
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  const [download] = await Promise.all([
+    page.waitForEvent('download', { timeout: 120000 }),
+    page.getByRole('button', { name: 'Variable font' }).click()
+  ])
+  const bytes = fs.readFileSync(await download.path())
+  check('its variable font has a wght axis', bytes.includes(Buffer.from('wght')) && bytes.includes(Buffer.from('fvar')), `${bytes.length} bytes`)
+  // The deep matcher is its own build (and its own cache entry).
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=50&text=Kerimoving&match=deep`)
+  await waitFor(page, 'ready')
+  check('match=deep builds', await page.locator('svg.morph-preview path:not(.plain-glyph)').count() > 0)
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  check('and shows in the menu', (await page.locator('.menu select').evaluateAll((list) => list.map((item) => item.value))).includes('deep'))
+  await page.locator('.menu select').filter({ hasText: 'Deep (script)' }).selectOption('default')
+  await waitFor(page, 'ready')
+  check('switching the matcher off drops it from the URL', new URL(page.url()).searchParams.get('match') === null)
+  check('no page errors', errors.length === 0, errors.join('; '))
+  check('no long task', await page.evaluate(() => window.__longest) < 50, `${Math.round(await page.evaluate(() => window.__longest))} ms`)
+  await context.close()
+}
+{
+  const cube = 'a=inter&b=inter:o&fonts=8&a2=inter:700&b2=inter:700o&az=roboto&bz=roboto:o&a2z=roboto:700&b2z=roboto:700o&mix=50&mix2=50&mix3=50'
+  const { page, context, errors } = await open(cube)
+  if (args.cube === 'no') {
+    await waitFor(page, 'ready')
+    check('without the cube, an eight-font link opens four fonts', await page.locator('.blend-8').count() === 0 && await page.getByRole('button', { name: '8 fonts' }).count() === 0)
+    await page.locator('.preset-button').click()
+    check('and no preset needs eight', await page.locator('.preset-item', { hasText: 'Weight × Italic × Fonts' }).count() === 0)
+  } else {
+    await waitFor(page, 'ready')
+    check('the eight-font cube builds', await page.locator('svg.morph-preview path:not(.plain-glyph)').count() > 0 && await page.locator('.slot-name:visible').count() === 8)
+    await shot(page, 'cube-eight')
+    await page.getByRole('button', { name: 'Options, export and share' }).click()
+    const [download] = await Promise.all([
+      page.waitForEvent('download', { timeout: 180000 }),
+      page.getByRole('button', { name: 'Variable font' }).click()
+    ])
+    const bytes = fs.readFileSync(await download.path())
+    check('its variable font has three axes', ['wght', 'slnt', 'MRPH'].every((tag) => bytes.includes(Buffer.from(tag))), `${bytes.length} bytes, ${await page.locator('.menu-status').textContent()}`)
+    check('no long task', await page.evaluate(() => window.__longest) < 50, `${Math.round(await page.evaluate(() => window.__longest))} ms`)
+  }
+  check('no page errors', errors.length === 0, errors.join('; '))
   await context.close()
 }
 

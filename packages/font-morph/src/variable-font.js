@@ -153,10 +153,22 @@ function checksum(bytes) {
   return sum
 }
 
+// The user value of an axis at the share t (0..1) of the way from the masters
+// at its first end to those at its second end.
+export function axisValue(axis, t) {
+  const from = axis.from ?? 0
+  const to = axis.to ?? 100
+  return from + (to - from) * t
+}
+
 // glyphs: [{ unicode, advances: [per master], contours: [{ masters: [pieces per master] }] }]
-// axes:   [{ tag, name }]  (K axes, 2^K masters; values run 0..100)
-// instances: [{ name, location: [0..100 per axis] }] named instances for font
-//         menus; by default the corners and the middle of the design space.
+// axes:   [{ tag, name, from?, to? }]  (K axes, 2^K masters). An axis runs
+//         from `from` (the masters with its bit clear, the default) to `to`
+//         (default 0 -> 100). `to` may be below `from`: a wght axis from
+//         700 to 400 keeps the bold masters as the default and reaches the
+//         others at its minimum (the tuples peak at -1).
+// instances: [{ name, location: [user value per axis] }] named instances for
+//         font menus; by default the corners and the middle of the design space.
 // triangle: two axes and three masters per glyph (A, B = axis 1, C = axis 2);
 //         the (1, 1) corner gets no delta, so the font draws
 //         A + x(B - A) + y(C - A), the barycentric blend on x + y <= 100.
@@ -166,12 +178,19 @@ export function buildVariableFont({ glyphs, axes, instances = null, triangle = f
   const masterCount = 1 << axisCount
   if (triangle && axisCount !== 2) throw new Error('buildVariableFont: a triangle needs two axes')
   const ownMasters = triangle ? 3 : masterCount
+  const ranges = axes.map((axis) => {
+    const from = axis.from ?? 0
+    const to = axis.to ?? 100
+    if (!Number.isFinite(from) || !Number.isFinite(to) || from === to) throw new Error(`buildVariableFont: axis ${axis.tag} needs two different ends`)
+    return { from, to, min: Math.min(from, to), max: Math.max(from, to), peak: to > from ? 1 : -1 }
+  })
+  const label = (value) => String(Math.round(value * 100) / 100)
   const named = instances ?? [
     ...Array.from({ length: masterCount }, (_, mask) => ({
-      name: axes.map((axis, index) => `${axis.name} ${mask & (1 << index) ? 100 : 0}`).join(' '),
-      location: axes.map((_, index) => (mask & (1 << index) ? 100 : 0))
+      name: axes.map((axis, index) => `${axis.name} ${label(axisValue(axis, mask & (1 << index) ? 1 : 0))}`).join(' '),
+      location: axes.map((axis, index) => axisValue(axis, mask & (1 << index) ? 1 : 0))
     })),
-    { name: axes.map((axis) => `${axis.name} 50`).join(' '), location: axes.map(() => 50) }
+    { name: axes.map((axis) => `${axis.name} ${label(axisValue(axis, 0.5))}`).join(' '), location: axes.map((axis) => axisValue(axis, 0.5)) }
   ]
   const all = [{ unicode: null, advances: Array(ownMasters).fill(Math.round(unitsPerEm / 2)), contours: [] }, ...glyphs]
   const built = all.map((glyph) => {
@@ -251,7 +270,7 @@ export function buildVariableFont({ glyphs, axes, instances = null, triangle = f
     for (const tuple of tuples) {
       variationData.u16(tuple.data.length)
       variationData.u16(0x8000 | 0x2000)
-      for (let axis = 0; axis < axisCount; axis += 1) variationData.f2dot14(tuple.mask & (1 << axis) ? 1 : 0)
+      for (let axis = 0; axis < axisCount; axis += 1) variationData.f2dot14(tuple.mask & (1 << axis) ? ranges[axis].peak : 0)
     }
     for (const tuple of tuples) variationData.raw(tuple.data)
     variationData.pad(4)
@@ -268,11 +287,15 @@ export function buildVariableFont({ glyphs, axes, instances = null, triangle = f
   const fvar = new Writer()
   fvar.u16(1); fvar.u16(0); fvar.u16(16); fvar.u16(2); fvar.u16(axisCount); fvar.u16(20); fvar.u16(named.length); fvar.u16(4 + 4 * axisCount)
   axes.forEach((axis, index) => {
-    fvar.tag(axis.tag); fvar.fixed(0); fvar.fixed(0); fvar.fixed(100); fvar.u16(0); fvar.u16(256 + index)
+    const range = ranges[index]
+    fvar.tag(axis.tag); fvar.fixed(range.min); fvar.fixed(range.from); fvar.fixed(range.max); fvar.u16(0); fvar.u16(256 + index)
   })
   named.forEach((instance, index) => {
     fvar.u16(256 + axisCount + index); fvar.u16(0)
-    for (let axis = 0; axis < axisCount; axis += 1) fvar.fixed(Math.max(0, Math.min(100, instance.location[axis] ?? 0)))
+    for (let axis = 0; axis < axisCount; axis += 1) {
+      const range = ranges[axis]
+      fvar.fixed(Math.max(range.min, Math.min(range.max, instance.location[axis] ?? range.from)))
+    }
   })
   const stat = new Writer()
   stat.u16(1); stat.u16(1); stat.u16(8); stat.u16(axisCount); stat.u32(20); stat.u16(0); stat.u32(0); stat.u16(2)
@@ -289,8 +312,8 @@ export function buildVariableFont({ glyphs, axes, instances = null, triangle = f
   hvar.u16(axisCount); hvar.u16(regionCount)
   for (let mask = 1; mask < masterCount; mask += 1) {
     for (let axis = 0; axis < axisCount; axis += 1) {
-      const on = mask & (1 << axis)
-      hvar.f2dot14(0); hvar.f2dot14(on ? 1 : 0); hvar.f2dot14(on ? 1 : 0)
+      const peak = mask & (1 << axis) ? ranges[axis].peak : 0
+      hvar.f2dot14(Math.min(0, peak)); hvar.f2dot14(peak); hvar.f2dot14(Math.max(0, peak))
     }
   }
   hvar.u16(built.length); hvar.u16(regionCount); hvar.u16(regionCount)
@@ -366,7 +389,9 @@ export function buildVariableFont({ glyphs, axes, instances = null, triangle = f
 
   const os2 = new Writer()
   os2.u16(4); os2.i16(Math.round(advances.reduce((sum, value) => sum + value, 0) / advances.length))
-  os2.u16(400); os2.u16(5); os2.u16(0)
+  // usWeightClass: the default instance's weight when there is a wght axis.
+  const weightAxis = ranges[axes.findIndex((axis) => axis.tag === 'wght')]
+  os2.u16(weightAxis ? Math.max(1, Math.min(1000, Math.round(weightAxis.from))) : 400); os2.u16(5); os2.u16(0)
   os2.i16(650); os2.i16(600); os2.i16(0); os2.i16(75); os2.i16(650); os2.i16(600); os2.i16(0); os2.i16(350); os2.i16(50); os2.i16(300)
   os2.i16(0)
   for (let index = 0; index < 10; index += 1) os2.u8(0)

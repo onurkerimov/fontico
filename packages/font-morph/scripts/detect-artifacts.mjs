@@ -3,6 +3,7 @@
 //
 //   node scripts/detect-artifacts.mjs [--fonts DIR] [--chars '$&4'] [--jobs grid1,pair1]
 //                                     [--steps 9] [--out report.json] [--compare before.json]
+//                                     [--matcher deep]
 //
 // Jobs: four 4-font grids (9x9 cells of the two-axis design space) and three
 // 2-font morphs (t = 0..100 in 9 steps). Every printable ASCII glyph by default.
@@ -142,11 +143,11 @@ function thinOutsideArea(ink, allowed, frame) {
 }
 
 // Measures one glyph of one job. Returns a record with per-cell values and flags.
-export function analyseGlyph(fonts, char, { steps = 9, unit = 2 } = {}) {
+export function analyseGlyph(fonts, char, { steps = 9, unit = 2, options = {} } = {}) {
   const axes = fonts.length === 4 ? 2 : 1
   let masters
   try {
-    masters = axes === 2 ? buildGlyphMastersGrid(fonts, char) : buildGlyphMasters(fonts[0], fonts[1], char)
+    masters = axes === 2 ? buildGlyphMastersGrid(fonts, char, options) : buildGlyphMasters(fonts[0], fonts[1], char, options)
   } catch {
     masters = null
   }
@@ -241,10 +242,10 @@ export function analyseGlyph(fonts, char, { steps = 9, unit = 2 } = {}) {
   }
 }
 
-async function runJob(name, fontsDir, chars, steps) {
+async function runJob(name, fontsDir, chars, steps, options = {}) {
   const files = await Promise.all(JOBS[name].map((id) => fontPath(fontsDir, id)))
   const fonts = files.map(loadFont)
-  return { job: name, fonts: JOBS[name], glyphs: [...chars].map((char) => analyseGlyph(fonts, char, { steps })) }
+  return { job: name, fonts: JOBS[name], glyphs: [...chars].map((char) => analyseGlyph(fonts, char, { steps, options })) }
 }
 
 function summarise(report) {
@@ -319,7 +320,7 @@ if (isMainThread && process.argv[1] === fileURLToPath(import.meta.url)) {
   for (const job of jobs) for (const id of JOBS[job]) await fontPath(fontsDir, id)
   const started = Date.now()
   const results = await Promise.all(jobs.map((job) => new Promise((resolve, reject) => {
-    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { job, fontsDir, chars, steps } })
+    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { job, fontsDir, chars, steps, matcher: args.matcher ?? null } })
     worker.on('message', resolve)
     worker.on('error', reject)
   })))
@@ -330,6 +331,6 @@ if (isMainThread && process.argv[1] === fileURLToPath(import.meta.url)) {
   if (args.out) fs.writeFileSync(args.out, JSON.stringify({ ...report, summary: { total: summary.total, cellsFlagged: summary.cellsFlagged, unbuilt: summary.unbuilt } }))
   if (args.compare) console.log(compare(JSON.parse(fs.readFileSync(args.compare, 'utf8')), report))
 } else if (!isMainThread) {
-  const { job, fontsDir, chars, steps } = workerData
-  parentPort.postMessage(await runJob(job, fontsDir, chars, steps))
+  const { job, fontsDir, chars, steps, matcher } = workerData
+  parentPort.postMessage(await runJob(job, fontsDir, chars, steps, matcher ? { matcher } : {}))
 }

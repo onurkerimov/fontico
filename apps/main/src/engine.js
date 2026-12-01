@@ -20,8 +20,8 @@ pool.warm()
 
 const fontStore = 'fontico-fonts-v1'
 const fetchTimeout = 20000
-const keptFonts = 16
-// Fetched fonts by id, most recently used last: Promise<record>.
+const keptFonts = 32
+// Fetched font files by file key, most recently used last: Promise<record>.
 const fontCache = new Map()
 
 function googleFontDirectory(family) {
@@ -64,12 +64,13 @@ async function fetchBuffer(url) {
 
 // The font file: from the Cache API when it was fetched before, else from the
 // google/fonts repository. Most families are under ofl/; when that misses, the
-// other two licence folders are tried together.
-async function fetchGoogleFontFile(option) {
+// other licence folders are tried together. fileName / license: a file of the
+// family other than its default one (a style, see slots.js).
+async function fetchGoogleFontFile(option, fileName = null, license = null) {
   const resolved = {
     ...option,
     directory: option.directory ?? googleFontDirectory(option.family),
-    fileName: option.fileName ?? fallbackGoogleFontFileName(option)
+    fileName: fileName ?? option.fileName ?? fallbackGoogleFontFileName(option)
   }
   const stored = `${globalThis.location?.origin ?? ''}/__fonts/${encodeURIComponent(option.id)}/${encodeURIComponent(resolved.fileName)}`
   const store = await openStore()
@@ -81,9 +82,9 @@ async function fetchGoogleFontFile(option) {
     }
   } catch { /* fetch it again */ }
 
-  const licenses = option.license ? [option.license] : ['ofl', 'apache', 'ufl']
-  const attempt = (license) => {
-    const url = googleFontRawUrl(resolved, license)
+  const licenses = [...new Set([license ?? option.license, 'ofl', 'apache', 'ufl'].filter(Boolean))]
+  const attempt = (folder) => {
+    const url = googleFontRawUrl(resolved, folder)
     return url ? fetchBuffer(url) : Promise.reject(new Error('No file name'))
   }
   let found = null
@@ -98,33 +99,32 @@ async function fetchGoogleFontFile(option) {
   return { buffer: found.buffer, fileName: resolved.fileName, cached: false }
 }
 
-// Fetches a font of the catalog and has a worker parse it. Resolves to
-// { id, family, fileName, category, key, buffer, metrics }; rejects when the
-// file cannot be fetched or parsed (and can then be asked for again).
-export function loadGoogleFont(option) {
-  const known = fontCache.get(option.id)
+// One file of a family, fetched and parsed by a worker (several slots can
+// share it). source: { option, resolved: { fileName, license }, fileKey }.
+// Resolves to { key, fileName, buffer, metrics }; rejects when the file
+// cannot be fetched or parsed (and can then be asked for again).
+export function loadFontFile(source) {
+  const key = source.fileKey
+  const known = fontCache.get(key)
   if (known) {
-    fontCache.delete(option.id)
-    fontCache.set(option.id, known)
+    fontCache.delete(key)
+    fontCache.set(key, known)
     return known
   }
-  const loaded = fetchGoogleFontFile(option)
+  const loaded = fetchGoogleFontFile(source.option, source.resolved.fileName, source.resolved.license)
     .then(async ({ buffer, fileName }) => ({
-      id: option.id,
-      family: option.family,
+      key,
       fileName,
-      category: option.category,
-      key: option.id,
       buffer,
-      metrics: await pool.addFont(option.id, { buffer })
+      metrics: await pool.addFont(key, { buffer })
     }))
     .catch((error) => {
-      if (fontCache.get(option.id) === loaded) fontCache.delete(option.id)
-      console.warn(`Font ${option.family} did not load:`, error?.message ?? error)
-      pool.removeFont(option.id)
+      if (fontCache.get(key) === loaded) fontCache.delete(key)
+      console.warn(`Font file ${key} did not load:`, error?.message ?? error)
+      pool.removeFont(key)
       throw error
     })
-  fontCache.set(option.id, loaded)
+  fontCache.set(key, loaded)
   if (fontCache.size > keptFonts) {
     const oldest = fontCache.keys().next().value
     fontCache.delete(oldest)
@@ -133,13 +133,42 @@ export function loadGoogleFont(option) {
   return loaded
 }
 
-// Makes sure the workers can be given a font again after the pool forgot it
-// (fonts are dropped from the pool when many others were loaded since), and
-// registers a font pinned at a weight: { key, base, location }.
+// The font of a slot once its file is in: the file as it is, or pinned at the
+// style's location and / or slanted, which a worker does: the record only
+// says which file and how. The same object for the same value and file.
+const styledRecords = new Map()
+export function styledRecord(value, label, resolved, file) {
+  const name = `${value}|${file.key}`
+  let record = styledRecords.get(name)
+  if (!record || record.file !== file) {
+    const location = resolved.location ?? null
+    const slant = resolved.slant ?? 0
+    const styled = Boolean(location || slant)
+    record = {
+      id: value,
+      family: label,
+      file,
+      key: styled ? `${file.key}#${JSON.stringify(location ?? {})}#${slant}` : file.key,
+      base: styled ? file : null,
+      buffer: styled ? null : file.buffer,
+      location,
+      slant,
+      synthetic: Boolean(slant),
+      metrics: file.metrics
+    }
+    styledRecords.set(name, record)
+    if (styledRecords.size > 200) styledRecords.delete(styledRecords.keys().next().value)
+  }
+  return record
+}
+
+// Makes sure the workers can be given a font (again, after the pool forgot it:
+// files are dropped from the pool when many others were loaded since), and
+// registers a styled font: its file plus the location and the slant.
 export function ensureInPool(record) {
   if (!record) return
   if (record.base) {
     ensureInPool(record.base)
-    pool.addFont(record.key, { base: record.base.key, location: record.location }).catch(() => {})
+    pool.addFont(record.key, { base: record.base.key, location: record.location, slant: record.slant }).catch(() => {})
   } else if (record.buffer) pool.addFont(record.key, { buffer: record.buffer }).catch(() => {})
 }

@@ -9,6 +9,7 @@ import {
   exportVariableFont,
   exportVariableFontGrid,
   fontMetrics,
+  slantFont,
   textGlyphs,
   variableFontFromGlyphs
 } from '../src/index.js'
@@ -310,6 +311,59 @@ test('warmed workers get a font as soon as it is added', async () => {
   pool.warm()
   assert.equal(pool.stats().workers, 3, 'never more than the size of the pool')
   pool.dispose()
+})
+
+test('the deep matcher is its own glyph, built with its own option', async () => {
+  const { pool, sent } = poolOf(1)
+  await withFonts(pool, ['thin', 'bold'])
+  const keys = ['thin', 'bold']
+  assert.notEqual(glyphKey(keys, 'o', { matcher: 'deep' }), glyphKey(keys, 'o', {}))
+  assert.equal(glyphKey(keys, 'o', { matcher: 'default' }), glyphKey(keys, 'o', {}))
+  const plain = await pool.glyph(keys, 'o')
+  const deep = await pool.glyph(keys, 'o', { matcher: 'deep' })
+  assert.equal(sent('glyph').length, 2)
+  assert.equal(sent('glyph')[0].options.matcher, undefined)
+  assert.equal(sent('glyph')[1].options.matcher, 'deep')
+  assert.deepEqual(deep, buildGlyph([library.thin, library.bold], 'o', { matcher: 'deep' }))
+  assert.deepEqual(plain, buildGlyph([library.thin, library.bold], 'o'))
+  assert.equal(pool.peek(keys, 'o', { matcher: 'deep' }), deep)
+  pool.dispose()
+})
+
+test('a slanted font is made in the worker from its file, and is another font', async () => {
+  const { pool, sent } = poolOf(1)
+  await withFonts(pool, ['thin', 'bold'])
+  await pool.addFont('thin#slant', { base: 'thin', location: null, slant: 12 })
+  assert.equal(sent('font').find((message) => message.key === 'thin#slant').slant, 12)
+  const slanted = await pool.glyph(['thin', 'thin#slant'], 'l')
+  assert.deepEqual(slanted, buildGlyph([library.thin, slantFont(library.thin, 12)], 'l'))
+  const upright = await pool.glyph(['thin', 'bold'], 'l')
+  assert.notDeepEqual(slanted.contours, upright.contours)
+  // The same key with another slant replaces the font.
+  await pool.addFont('thin#slant', { base: 'thin', location: null, slant: 20 })
+  assert.equal(sent('font').filter((message) => message.key === 'thin#slant').length, 2)
+  pool.dispose()
+})
+
+test('eight fonts: the glyphs of a cube and its three-axis font go through the pool', async () => {
+  await still(async () => {
+    const { pool } = poolOf(3)
+    await withFonts(pool, ['thin', 'bold', 'wide', 'slab'])
+    const specs = [['thin', 0], ['bold', 0], ['wide', 0], ['slab', 0], ['thin', 12], ['bold', 12], ['wide', 12], ['slab', 12]]
+    const keys = await Promise.all(specs.map(async ([name, slant]) => {
+      if (!slant) return name
+      await pool.addFont(`${name}#o`, { base: name, slant })
+      return `${name}#o`
+    }))
+    const fonts = specs.map(([name, slant]) => (slant ? slantFont(library[name], slant) : library[name]))
+    const glyph = await pool.glyph(keys, 'o')
+    assert.equal(glyph.contours[0].masters.length, 8)
+    assert.deepEqual(glyph, buildGlyph(fonts, 'o'))
+    const axes = [{ tag: 'MRPH', name: 'Morph' }, { tag: 'wght', name: 'Weight', from: 400, to: 700 }, { tag: 'slnt', name: 'Slant', from: 0, to: -12 }]
+    const result = await pool.exportFont({ keys, characters: 'lo-', font: { familyName: 'Cube', axes } }).promise
+    assert.deepEqual(new Uint8Array(result.bytes), exportVariableFontGrid(fonts, { characters: 'lo-', familyName: 'Cube', axes }).bytes)
+    pool.dispose()
+  })
 })
 
 test('a font pinned on an axis is made in the worker from its base font', async () => {

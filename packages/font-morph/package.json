@@ -9,6 +9,8 @@
     "./curves": "./src/skeleton-corners.js",
     "./overlay": "./src/grid-skeleton.js",
     "./host": "./src/host.js",
+    "./styles": "./src/font-styles.js",
+    "./font-file": "./src/variable-font.js",
     "./pool": "./src/pool.js"
   },
   "scripts": {

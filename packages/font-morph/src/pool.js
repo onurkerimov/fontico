@@ -5,7 +5,7 @@
 //
 //   const pool = createEnginePool({ createWorker: () => new Worker(...), size: 4 })
 //   await pool.addFont('inter', { buffer })              -> metrics, or rejects
-//   await pool.addFont('inter@700', { base: 'inter', location: { wght: 700 } })
+//   await pool.addFont('inter@700', { base: 'inter', location: { wght: 700 }, slant: 0 })
 //   await pool.text('inter', 'Hamburg')                  -> glyph outlines
 //   await pool.glyph(['inter', 'lora'], 'a', { align })  -> masters or null
 //   pool.peek(['inter', 'lora'], 'a', { align })         -> masters, null or undefined
@@ -24,7 +24,8 @@ export class CancelledError extends Error {
   }
 }
 
-// One string per (fonts, options that change the outlines, character).
+// One string per (fonts, options that change the outlines, character): the
+// alignment options and the matcher ('deep' or the default).
 export function glyphKey(keys, char, options = {}) {
   return `${keys.join('|')}\n${optionsKey(options)}\n${char}`
 }
@@ -33,7 +34,7 @@ function optionsKey(options) {
   const align = options.align ?? {}
   const on = ['xOffset', 'yOffset', 'xScale', 'yScale'].filter((name) => align[name])
   // The method only matters when something is fitted.
-  return `${on.join(',')}${on.length ? `:${align.method ?? 'closest'}` : ''}${options.debug ? '+debug' : ''}`
+  return `${on.join(',')}${on.length ? `:${align.method ?? 'closest'}` : ''}${options.matcher === 'deep' ? '+deep' : ''}${options.debug ? '+debug' : ''}`
 }
 
 // A worker that runs the host on the calling thread, for when real workers
@@ -177,7 +178,7 @@ export function createEnginePool({
     let loading
     if (source.base !== undefined) {
       ensureFont(entry, source.base).catch(() => {})
-      loading = send(entry, { op: 'font', key, base: source.base, location: source.location })
+      loading = send(entry, { op: 'font', key, base: source.base, location: source.location ?? null, slant: source.slant ?? 0 })
     } else loading = send(entry, { op: 'font', key, buffer: source.buffer })
     counts.fontLoads += 1
     entry.fonts.set(key, loading)
@@ -285,7 +286,7 @@ export function createEnginePool({
 
   function sameSource(a, b) {
     if (a.buffer || b.buffer) return a.buffer === b.buffer
-    return a.base === b.base && JSON.stringify(a.location ?? {}) === JSON.stringify(b.location ?? {})
+    return a.base === b.base && (a.slant ?? 0) === (b.slant ?? 0) && JSON.stringify(a.location ?? {}) === JSON.stringify(b.location ?? {})
   }
 
   function removeFont(key) {
@@ -355,7 +356,12 @@ export function createEnginePool({
       priority,
       needs: keys,
       owner,
-      run: (post) => post({ op: 'glyph', keys, char, options: { align: options.align ?? null, debug: Boolean(options.debug) } })
+      run: (post) => post({
+        op: 'glyph',
+        keys,
+        char,
+        options: { align: options.align ?? null, debug: Boolean(options.debug), ...(options.matcher === 'deep' ? { matcher: 'deep' } : {}) }
+      })
     })
     job.name = name
     const entry = { job, promise: job.promise, keys }
@@ -392,8 +398,9 @@ export function createEnginePool({
 
   let exports = 0
 
-  // A variable font of `characters` in the fonts `keys`. options: what changes
-  // the outlines (align). font: { familyName, instances, axes }.
+  // A variable font of `characters` in the fonts `keys` (two, three, four or
+  // eight). options: what changes the outlines (align, matcher).
+  // font: { familyName, instances, axis | axes }.
   // onProgress(done, total) counts the glyphs as they are there, cached or
   // built. Returns { promise, cancel }.
   function exportFont({ keys, characters, options = {}, font = {}, onProgress = null }) {

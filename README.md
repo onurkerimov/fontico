@@ -38,6 +38,34 @@ The app ships with a bundled Google Fonts metadata catalog generated from `fonts
 
 When a family is selected, Fontico resolves a parseable TTF file on demand from the public `google/fonts` repository. This avoids requiring a Google Fonts Developer API key and avoids the WOFF2 parsing limitation of the CSS API.
 
+## Styles, Axes and Presets
+
+Every font slot (an end of the slider, a vertex of the triangle, a corner of the pad or cube) is a family plus a style: a weight and upright or italic. The picker under a font's name lists the weights the family offers and its italic. Weights of a variable family are instances of its variable file (`wght`); a static family's weights are its own files. Italic comes from the family's italic file, or from an `ital` / `slnt` axis. Families without an italic say so; for them the picker offers **Slanted (synthetic)**, the upright sheared 12°, labelled as such everywhere.
+
+What each family offers comes from `src/google-fonts-styles.ts`, generated from the `METADATA.pb` files of `google/fonts`:
+
+```bash
+NODE_USE_ENV_PROXY=1 node scripts/build-google-fonts-styles.mjs
+```
+
+What an axis is follows from its corners: when both ends of every edge along it are the same family and differ only in weight it is a weight axis, only in italic an italic axis, otherwise a font axis. The pad is labelled accordingly ("Weight →" up the side means up is bolder), and the exported variable font uses the registered `wght` / `ital` / `slnt` tags with the real values (e.g. `wght` 400–700) and named instances such as Regular, Bold, Italic, Bold Italic. Font-to-font axes keep the custom `MRPH` / `MRP2` / `MRP3` tags.
+
+The **Axes** button next to the font count holds presets that fill the slots from the fonts already chosen: Weight (Regular → Bold), Weight range (lightest → heaviest), Italic, Weight × Italic (x italic, y weight), Crossfade, Fonts × Weight, Fonts × Italic, Three fonts (triangle at one weight), Four fonts, and Weight × Italic × Fonts (the eight-font cube). Presets are shortcuts: any slot can still be set to any font and style. The dice keeps styles: re-rolling a slot gives a new family in the same style, and changes every slot of that family together.
+
+URLs write a slot as `inter`, `inter:700`, `inter:700i` or `oswald:400o` (synthetic slant). Old links (`a2=@700`, meaning font A at 700) still open.
+
+## Eight Fonts (three axes)
+
+With eight fonts the pad gets a third axis: the four corners of the pad at the start of the third axis and four more at its end, with a slider under the pad for the third axis. Building it pairs each font with one reference font, so it costs about 7/3 of four fonts (measured with `packages/font-morph/scripts/grid-timing.mjs`: "Kerimov" 1.6 s for four corners, 4.0 s for eight).
+
+The mode is on by default. To hide it (for example in production), build with:
+
+```bash
+VITE_DISABLE_8_FONTS=1 pnpm --dir apps/main exec vite build
+```
+
+`1`, `true`, `yes` or `on` turn it off; links with `fonts=8` then open the front four corners. The switch is read in `apps/main/src/features.js`.
+
 ## Supported Formats
 
 Google Fonts:

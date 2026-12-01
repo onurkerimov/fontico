@@ -31,10 +31,11 @@ export async function routeFonts(page, { fontsDir = defaultFontsDir, delay = 100
     .map((name) => [name.slice(0, -4).replace(/[^a-z0-9]/g, ''), path.join(fontsDir, name)]))
   const headers = { 'access-control-allow-origin': '*' }
   await page.route('https://raw.githubusercontent.com/**', async (route) => {
-    const [, , , , license, directory] = new URL(route.request().url()).pathname.split('/')
+    const [, , , , license, directory, fileName = ''] = decodeURIComponent(new URL(route.request().url()).pathname).split('/')
     await new Promise((resolve) => setTimeout(resolve, delay))
     const file = local.get(directory)
-    if (license !== 'ofl' || !file || blocked().includes(directory)) return route.fulfill({ status: 404, body: 'Not found', headers })
+    // Only the families' default (roman) files are kept locally.
+    if (license !== 'ofl' || !file || /Italic/.test(fileName) || blocked().includes(directory)) return route.fulfill({ status: 404, body: 'Not found', headers })
     return route.fulfill({ status: 200, body: fs.readFileSync(file), contentType: 'font/ttf', headers })
   })
 }
