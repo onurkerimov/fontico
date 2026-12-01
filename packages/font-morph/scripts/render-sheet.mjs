@@ -13,6 +13,7 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { JOBS } from './detect-artifacts.mjs'
 import { loadPlaywright } from './playwright.mjs'
+import { loadFontSpec } from './font-spec.mjs'
 
 const args = {}
 const argv = process.argv.slice(2)
@@ -28,14 +29,13 @@ fs.mkdirSync(out, { recursive: true })
 // --src renders with another copy of the engine (say, a checkout of an older
 // commit) for before / after sheets.
 const src = path.resolve(args.src ?? path.join(path.dirname(new URL(import.meta.url).pathname), '..', 'src'))
-const { parseFont, buildGlyphMasters, buildGlyphMastersGrid, blendGlyphMasters } = await import(pathToFileURL(path.join(src, 'index.js')).href)
+const { parseFont, instanceFont, buildGlyphMasters, buildGlyphMastersGrid, blendGlyphMasters } = await import(pathToFileURL(path.join(src, 'index.js')).href)
 
-// --ids a,b[,c,d] renders fonts that are not a job.
+// --ids a,b[,c,d] renders fonts that are not a job; a style as the app's
+// slots write it pins a weight or picks the italic: inter:700, inter:700i
+// (see font-spec.mjs).
 const ids = args.ids ? args.ids.split(',') : JOBS[job]
-const fonts = ids.map((id) => {
-  const bytes = fs.readFileSync(path.join(fontsDir, `${id}.ttf`))
-  return parseFont(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
-})
+const fonts = ids.map((id) => loadFontSpec(fontsDir, id, { parseFont, instanceFont }))
 const grid = fonts.length === 4
 
 function sheet(char) {

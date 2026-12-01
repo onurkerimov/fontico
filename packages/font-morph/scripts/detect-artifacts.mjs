@@ -3,7 +3,7 @@
 //
 //   node scripts/detect-artifacts.mjs [--fonts DIR] [--chars '$&4'] [--jobs grid1,pair1]
 //                                     [--steps 9] [--out report.json] [--compare before.json]
-//                                     [--matcher deep]
+//                                     [--matcher deep] [--ids a,b[,c,d]] [--name custom]
 //
 // Jobs: four 4-font grids (9x9 cells of the two-axis design space) and three
 // 2-font morphs (t = 0..100 in 9 steps). Every printable ASCII glyph by default.
@@ -26,6 +26,10 @@
 // font's own outline by more than about 6 units (cut artefacts such as
 // chamfers beside opened-loop cuts), ignoring differences of flattening.
 //
+// --ids runs one job of other fonts (named --name, "custom" by default)
+// instead; a font may carry a style as the app's slots write it: inter:700,
+// inter:700i (font-spec.mjs).
+//
 // Fonts are read from --fonts (default $FONTICO_FONTS or ~/.cache/fontico-fonts)
 // as <id>.ttf and downloaded from the Google Fonts repository when missing.
 
@@ -35,7 +39,8 @@ import path from 'node:path'
 import crypto from 'node:crypto'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { fileURLToPath } from 'node:url'
-import { parseFont, buildGlyphMasters, buildGlyphMastersGrid, defaultExportCharacters } from '../src/index.js'
+import { parseFont, instanceFont, buildGlyphMasters, buildGlyphMastersGrid, defaultExportCharacters } from '../src/index.js'
+import { loadFontSpec } from './font-spec.mjs'
 import {
   blendPieces,
   cornerWeights,
@@ -242,7 +247,11 @@ export function analyseGlyph(fonts, char, { steps = 9, unit = 2, options = {} } 
   }
 }
 
-async function runJob(name, fontsDir, chars, steps, options = {}) {
+async function runJob(name, fontsDir, chars, steps, options = {}, ids = null) {
+  if (ids) {
+    const fonts = ids.map((id) => loadFontSpec(fontsDir, id, { parseFont, instanceFont }))
+    return { job: name, fonts: ids, glyphs: [...chars].map((char) => analyseGlyph(fonts, char, { steps, options })) }
+  }
   const files = await Promise.all(JOBS[name].map((id) => fontPath(fontsDir, id)))
   const fonts = files.map(loadFont)
   return { job: name, fonts: JOBS[name], glyphs: [...chars].map((char) => analyseGlyph(fonts, char, { steps, options })) }
@@ -315,12 +324,13 @@ if (isMainThread && process.argv[1] === fileURLToPath(import.meta.url)) {
   const fontsDir = args.fonts ?? process.env.FONTICO_FONTS ?? path.join(os.homedir(), '.cache', 'fontico-fonts')
   const chars = args.chars ?? defaultExportCharacters.slice(1)
   const steps = Number(args.steps ?? 9)
-  const jobs = args.jobs ? args.jobs.split(',') : Object.keys(JOBS)
+  const ids = typeof args.ids === 'string' ? args.ids.split(',') : null
+  const jobs = ids ? [typeof args.name === 'string' ? args.name : 'custom'] : args.jobs ? args.jobs.split(',') : Object.keys(JOBS)
   // Download serially before the workers start.
-  for (const job of jobs) for (const id of JOBS[job]) await fontPath(fontsDir, id)
+  if (!ids) for (const job of jobs) for (const id of JOBS[job]) await fontPath(fontsDir, id)
   const started = Date.now()
   const results = await Promise.all(jobs.map((job) => new Promise((resolve, reject) => {
-    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { job, fontsDir, chars, steps, matcher: args.matcher ?? null } })
+    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { job, fontsDir, chars, steps, matcher: args.matcher ?? null, ids } })
     worker.on('message', resolve)
     worker.on('error', reject)
   })))
@@ -331,6 +341,6 @@ if (isMainThread && process.argv[1] === fileURLToPath(import.meta.url)) {
   if (args.out) fs.writeFileSync(args.out, JSON.stringify({ ...report, summary: { total: summary.total, cellsFlagged: summary.cellsFlagged, unbuilt: summary.unbuilt } }))
   if (args.compare) console.log(compare(JSON.parse(fs.readFileSync(args.compare, 'utf8')), report))
 } else if (!isMainThread) {
-  const { job, fontsDir, chars, steps, matcher } = workerData
-  parentPort.postMessage(await runJob(job, fontsDir, chars, steps, matcher ? { matcher } : {}))
+  const { job, fontsDir, chars, steps, matcher, ids } = workerData
+  parentPort.postMessage(await runJob(job, fontsDir, chars, steps, matcher ? { matcher } : {}, ids))
 }

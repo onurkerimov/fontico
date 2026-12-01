@@ -19,6 +19,8 @@ import {
 import { decomposeStrokes, matchStrokes, strokeAnchors } from './stroke-match.js'
 import { blendGlyphMasters, blendTextMasters, canvasSize, morphFrameHasPaths, morphFramePaths, morphFrameToSvg, triangleWeights } from './blend.js'
 import { deepAlignment, deepMatchGlyphs, preferDeep } from './deep-match.js'
+import { planContourJoins } from './contour-join.js'
+import { compatibleGroups, compatibleMasters, compatibleShapePairs } from './direct-match.js'
 
 
 export const glyphBox = 790
@@ -1007,6 +1009,22 @@ function pointOnContour(contour, arc) {
   return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }
 }
 
+// Outer contours that one glyph draws apart, touching, where the other draws
+// them as one contour are joined through a zero-width bridge
+// (contour-join.js): planned as 'open' ops with `join: true`.
+// options.joins = false turns this off.
+function addContourJoins(plan, from, to, options = {}) {
+  if (options.joins === false) return
+  for (const [side, glyph, other] of [['from', from, to], ['to', to, from]]) {
+    try {
+      const parents = plan.ops.filter((op) => op.side === side && op.type === 'open').map((op) => op.outer)
+      plan.ops.push(...planContourJoins(glyph, other, side, { parents }))
+    } catch {
+      // No joins on this side.
+    }
+  }
+}
+
 // Decides the structure correspondence of two glyphs from their centre lines
 // before any outline points are matched: which counters pair up, which loop
 // opens into an open stroke of the other glyph, and where a counter without a
@@ -1021,6 +1039,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     alignGlyphs(fromContext.analysis, toContext.analysis, align ?? {})
 
     const plan = planStructure(fromContext.analysis, toContext.analysis)
+    addContourJoins(plan, fromContext.analysis, toContext.analysis, options)
     const original = { from: fromContext.records, to: toContext.records }
     const holeMatches = plan.holePairs.map((pair) => ({
       from: original.from[pair.from].part,
@@ -1047,7 +1066,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
               op.a = forced.a
               op.b = forced.b
             }
-            const merged = openLoop(outerRecord.contour, holeRecord.contour, op.a, op.b, op.gap)
+            const merged = openLoop(outerRecord.contour, holeRecord.contour, op.a, op.b, op.gap, { join: Boolean(op.join) })
             if (side === 'from') op.cut = merged.cutOrigin
             const drawn = merged.points.map((point) => ({ x: point.dx ?? point.x, y: point.dy ?? point.y }))
             const replacement = {
@@ -1059,6 +1078,11 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
             records = records.filter((record) => record !== holeRecord).map((record) => (record === outerRecord ? replacement : record))
             changed = true
             op.record = replacement
+            continue
+          }
+          // Outer contours that could not be joined stay apart.
+          if (op.join) {
+            op.type = 'apart'
             continue
           }
           op.type = 'point'
@@ -1079,7 +1103,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
       if (changed) {
         // The arms either side of every cut keep their free ends.
         const keepTips = plan.ops
-          .filter((op) => op.side === side && op.type === 'open' && op.record)
+          .filter((op) => op.side === side && op.type === 'open' && op.record && !op.join)
           .map((op) => ({ x: (op.a.x + op.b.x) / 2, y: (op.a.y + op.b.y) / 2, reach: op.gap / 2 + Math.hypot(op.a.x - op.b.x, op.a.y - op.b.y) }))
         const rebuilt = skeletonContextForRecords(records, keepTips.length ? { keepTips } : {})
         if (!rebuilt) return null
@@ -1093,6 +1117,10 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     const forced = []
     for (const op of plan.ops) {
       if (op.type !== 'open' || !op.record) continue
+      if (op.join) {
+        delete op.record
+        continue
+      }
       const own = op.side === 'from' ? fromContext : toContext
       const other = op.side === 'from' ? toContext : fromContext
       const index = own.records.findIndex((record) => record === op.record || record.replaces?.some((old) => op.record.replaces.includes(old)))
@@ -1502,6 +1530,128 @@ function buildCompoundGlyphInterpolator(from, to, options = {}) {
   }
 }
 
+// Point-compatible glyphs (direct-match.js): their own points blended
+// directly, raw contours to raw contours. options.direct = false turns it off.
+function directGlyphInterpolator(fromPath, toPath, options = {}) {
+  // The polygon output belongs to the skeleton mapping.
+  if (options.polyline) return null
+  const direct = compatibleMasters([fromPath, toPath], options)
+  if (!direct) return null
+  const count = direct.contours.length
+  return {
+    masters: direct.contours.map((contour) => contour.masters),
+    pairs: direct.contours.map(() => null),
+    grid: null,
+    debug: null,
+    interpolate: (amount) => {
+      const t = amount / 100
+      return {
+        fills: direct.contours.map(({ masters: [a, b] }) => curvesToPath(a.map((piece, index) => piece.map((value, k) => value + (b[index][k] - value) * t)))),
+        holes: []
+      }
+    },
+    diagnostics: {
+      mapper: 'direct',
+      skeletonPartCount: 0,
+      curvePartCount: count,
+      partCount: count,
+      pointCount,
+      anchorCount: null,
+      averageCost: 0
+    }
+  }
+}
+
+// What buildGlyphMasters(Grid) returns for point-compatible outlines. With
+// options.debug the overlays still get every font's centre line and the
+// strokes matched with the first font's (nothing else was matched).
+function directGlyphMasters(advances, direct, sides, options) {
+  const result = { advances, contours: direct.contours }
+  // Raw contours, counters included, all filled: the non-zero rule draws the
+  // counters (see the pair preview's `outers`).
+  if (options.pairDetails) result.outers = direct.contours.length
+  if (options.debug) {
+    const forced = options.gridReference
+    const order = sides.map((_, index) => index)
+    if (Number.isInteger(forced) && forced > 0 && forced < sides.length) order.unshift(...order.splice(forced, 1))
+    try {
+      const contexts = sides.map((side) => skeletonContextForGlyph(normalizedGlyph(side.d)))
+      const built = order.slice(1).map((index) => {
+        const context = contexts[index]
+        const from = contexts[order[0]]?.analysis
+        const to = context?.analysis
+        if (!from || !to) return { debug: null }
+        alignGlyphs(from, to, options.align ?? {})
+        return { debug: directPairingDebug(from, to) }
+      })
+      result.debug = gridDebug(built, order)
+      result.debug.fonts = contexts.map((context) => context?.analysis ?? null)
+    } catch {
+      result.debug = { reference: 0, fonts: order.map(() => null), pairings: order.map(() => null), skeleton: [] }
+    }
+  }
+  return result
+}
+
+function directPairingDebug(from, to) {
+  return {
+    from,
+    to,
+    structure: {
+      holePairs: [],
+      ops: [],
+      retracting: [],
+      branchPairs: [...matchBranches(from.skeleton, to.skeleton)],
+      strokes: null,
+      direct: true
+    },
+    alignment: to.alignment ?? null,
+    parts: []
+  }
+}
+
+// A pairing of the reference of a grid with a font whose outline is
+// point-compatible with it, in the shape buildCompoundGlyphInterpolator
+// gives (what the merge of the pairings reads): the unioned contours of the
+// two matched whole curve to whole curve. null when the unions differ.
+function directPairing(reference, other, options = {}) {
+  try {
+    const fromContext = skeletonContextForGlyph(reference)
+    const toContext = skeletonContextForGlyph(other)
+    if (!fromContext || !toContext) return null
+    const fromShapes = fromContext.analysis.contours
+    const toShapes = toContext.analysis.contours
+    const pairs = compatibleShapePairs(fromShapes, toShapes)
+    if (!pairs) return null
+    const fromRecords = fromContext.records
+    const toRecords = toContext.records
+    let debug = null
+    if (options.debug) {
+      alignGlyphs(fromContext.analysis, toContext.analysis, options.align ?? {})
+      debug = directPairingDebug(fromContext.analysis, toContext.analysis)
+    }
+    return {
+      direct: true,
+      masters: pairs.map((pair) => [pair.fromCurves, pair.toCurves]),
+      pairs: pairs.map((pair) => ({
+        fromPart: fromRecords[pair.from].part,
+        curves: { fromCurves: pair.fromCurves, toCurves: pair.toCurves, ranges: pair.ranges, smooth: pair.smooth },
+        fromShape: fromShapes[pair.from],
+        toShape: toShapes[pair.to]
+      })),
+      grid: {
+        context: { from: fromContext, to: toContext, forced: [] },
+        originals: fromRecords,
+        ops: [],
+        matches: pairs.map((pair) => ({ from: fromRecords[pair.from].part, to: toRecords[pair.to].part, hole: fromRecords[pair.from].hole }))
+      },
+      debug
+    }
+  } catch {
+    return null
+  }
+}
+
 // options.align = { xOffset, yOffset, xScale, yScale, method }: fit that part
 // of the placement of each glyph of `to` over its partner in `from` on their
 // centre lines before anything is matched.
@@ -1524,7 +1674,8 @@ export function buildTextInterpolator(from, to, ...rest) {
 
     if (!fromGlyph || !toGlyph) throw new Error('No glyph available for interpolation')
 
-    return buildCompoundGlyphInterpolator(normalizedGlyph(fromGlyph.d), normalizedGlyph(toGlyph.d), options)
+    return directGlyphInterpolator(fromGlyph.d, toGlyph.d, options) ??
+      buildCompoundGlyphInterpolator(normalizedGlyph(fromGlyph.d), normalizedGlyph(toGlyph.d), options)
   })
   const average = (values) => {
     const numeric = values.filter((value) => typeof value === 'number')
@@ -1570,6 +1721,8 @@ export function buildGlyphMasters(fontA, fontB, char, options = {}) {
   const advances = sides.map((side) => side.advance)
   if (!sides[0].d && !sides[1].d) return { advances, contours: [] }
   if (!sides[0].d || !sides[1].d) return null
+  const direct = compatibleMasters([sides[0].d, sides[1].d], options)
+  if (direct) return directGlyphMasters(advances, direct, sides, options)
   try {
     const built = buildCompoundGlyphInterpolator(normalizedGlyph(sides[0].d), normalizedGlyph(sides[1].d), { ...options, strokeParts: Boolean(options.debug) })
     if (built.masters.some((masters) => !masters)) return null
@@ -1721,14 +1874,22 @@ export function buildGlyphMastersGrid(fonts, char, options = {}) {
   const advances = sides.map((side) => side.advance)
   if (sides.every((side) => !side.d)) return { advances, contours: [] }
   if (sides.some((side) => !side.d)) return null
+  const direct = compatibleMasters(sides.map((side) => side.d), options)
+  if (direct) return directGlyphMasters(advances, direct, sides, options)
   try {
     const glyphs = sides.map((side) => normalizedGlyph(side.d))
     options = { ...options, strokeParts: Boolean(options.debug) }
-    const order = gridReferenceOrder(glyphs, options.gridReference)
+    // Fonts whose outlines are point-compatible (instances of one family):
+    // the reference is one of the largest such group, and is paired with the
+    // rest of its group point for point.
+    const group = compatibleGroups(sides.map((side) => side.d), options)[0]
+    const compatible = group.length > 1 ? group : null
+    const order = gridReferenceOrder(glyphs, options.gridReference, compatible)
+    const directWith = order.map((index) => Boolean(compatible?.includes(index) && compatible.includes(order[0])))
     if (order[0] !== 0) {
       // Built with another font as the reference, then put back in the
       // caller's order.
-      const built = buildGlyphMastersGridFrom(order.map((index) => glyphs[index]), order.map((index) => advances[index]), options)
+      const built = buildGlyphMastersGridFrom(order.map((index) => glyphs[index]), order.map((index) => advances[index]), options, directWith)
       if (!built) return null
       const back = order.map((_, slot) => order.indexOf(slot))
       return withGridDebug({
@@ -1736,7 +1897,7 @@ export function buildGlyphMastersGrid(fonts, char, options = {}) {
         contours: built.contours.map((contour) => ({ ...contour, masters: back.map((at) => contour.masters[at]) }))
       }, built.pairings, order, options)
     }
-    const built = buildGlyphMastersGridFrom(glyphs, advances, options)
+    const built = buildGlyphMastersGridFrom(glyphs, advances, options, directWith)
     return built ? withGridDebug({ advances: built.advances, contours: built.contours }, built.pairings, order, options) : null
   } catch (error) {
     options.onError?.(error)
@@ -1756,16 +1917,21 @@ function withGridDebug(result, pairings, order, options) {
 // The reference is the font whose filled shape (each glyph stretched to the
 // same box) differs least from the others in all; the first font unless
 // another one is clearly closer to the rest. `forced` (an index) overrides.
-function gridReferenceOrder(glyphs, forced) {
+// `prefer`: the fonts the reference must be one of (a group of
+// point-compatible ones, so their pairings with it are direct).
+function gridReferenceOrder(glyphs, forced, prefer = null) {
   const order = glyphs.map((_, index) => index)
   let pick = 0
   if (Number.isInteger(forced) && forced >= 0 && forced < glyphs.length) pick = forced
   else if (forced !== 'first' && glyphs.length > 2) {
     const masks = glyphs.map((glyph) => fillMask(glyph))
+    const pool = prefer ?? order
     if (masks.every(Boolean)) {
       const totals = masks.map((mask, i) => masks.reduce((sum, other, j) => sum + (i === j ? 0 : maskDistance(mask, other)), 0))
-      const best = totals.indexOf(Math.min(...totals))
-      if (totals[best] < totals[0] * 0.8) pick = best
+      const best = pool.reduce((a, b) => (totals[b] < totals[a] ? b : a))
+      if (!pool.includes(0) || totals[best] < totals[0] * 0.8) pick = best
+    } else if (!pool.includes(0)) {
+      pick = pool[0]
     }
   }
   if (pick) {
@@ -1813,12 +1979,14 @@ function maskDistance(a, b) {
   return count
 }
 
-function buildGlyphMastersGridFrom(glyphs, advances, options) {
+// directWith[k]: font k is point-compatible with the reference (font 0).
+function buildGlyphMastersGridFrom(glyphs, advances, options, directWith = []) {
   try {
     const reference = glyphs[0]
     const parts = [...reference.outers, ...reference.holes]
     const others = glyphs.slice(1)
-    const built = others.map((other) => buildCompoundGlyphInterpolator(reference, other, options))
+    const built = others.map((other, k) => (directWith[k + 1] && directPairing(reference, other, options)) ||
+      buildCompoundGlyphInterpolator(reference, other, options))
     const pairings = built.map((pairing) => pairing.pairs)
     // Every pairing kept the contours of the reference as they are: the cuts
     // are merged contour by contour.

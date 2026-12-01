@@ -141,15 +141,19 @@ test('the test fonts build: a pair and a grid', () => {
   assert.equal(grid.contours[0].masters.length, 4)
 })
 
+// The box fonts are point-compatible (direct-match.js), which needs no
+// analysis: the tests of the analysis cache and the overlays turn that off.
+const analysed = { direct: false }
+
 test('remembered glyphs and analyses give the same masters as a fresh engine', () => {
   const fonts = [library.thin, library.bold, library.wide, library.slab]
   clearGlyphCache({ limit: 0 })
-  const fresh = [...'lo-'].map((char) => buildGlyph(fonts, char))
-  const freshPair = [...'lo-'].map((char) => buildGlyph([fonts[0], fonts[1]], char))
+  const fresh = [...'lo-'].map((char) => buildGlyph(fonts, char, analysed))
+  const freshPair = [...'lo-'].map((char) => buildGlyph([fonts[0], fonts[1]], char, analysed))
   clearGlyphCache({ limit: 1200 })
-  const first = [...'lo-'].map((char) => buildGlyph(fonts, char))
-  const pair = [...'lo-'].map((char) => buildGlyph([fonts[0], fonts[1]], char))
-  const again = [...'lo-'].map((char) => buildGlyph(fonts, char))
+  const first = [...'lo-'].map((char) => buildGlyph(fonts, char, analysed))
+  const pair = [...'lo-'].map((char) => buildGlyph([fonts[0], fonts[1]], char, analysed))
+  const again = [...'lo-'].map((char) => buildGlyph(fonts, char, analysed))
   assert.ok(analysisCacheStats.hits > 0, 'an analysis was reused')
   assert.deepEqual(first, fresh)
   assert.deepEqual(again, fresh)
@@ -159,16 +163,16 @@ test('remembered glyphs and analyses give the same masters as a fresh engine', (
 test('an analysis is reused, not redone, from the second pairing of a glyph on', () => {
   clearGlyphCache()
   const fonts = [library.thin, library.bold, library.wide, library.slab]
-  buildGlyph(fonts, 'l')
+  buildGlyph(fonts, 'l', analysed)
   const afterGrid = { ...analysisCacheStats }
   // The reference is paired three times: analysed twice, copied once.
   assert.ok(afterGrid.hits >= 1)
-  buildGlyph([fonts[0], fonts[3]], 'l')
+  buildGlyph([fonts[0], fonts[3]], 'l', analysed)
   assert.equal(analysisCacheStats.misses - afterGrid.misses <= 1, true, 'at most the font that was only seen once is analysed again')
 })
 
 test('overlay data is plain, keeps shared corners shared and survives a copy', () => {
-  const glyph = buildGlyph([library.thin, library.bold], 'o', { debug: true })
+  const glyph = buildGlyph([library.thin, library.bold], 'o', { ...analysed, debug: true })
   const copy = structuredClone(glyph)
   assert.deepEqual(copy, glyph)
   const pairing = copy.debug.pairings[1]
@@ -178,16 +182,25 @@ test('overlay data is plain, keeps shared corners shared and survives a copy', (
   assert.ok(listed.length > 0)
   assert.ok(listed.every((corner) => corners.has(corner)), 'a paired corner is the corner of its contour')
   // The overlay data does not change the outlines.
-  assert.deepEqual(buildGlyph([library.thin, library.bold], 'o').contours, glyph.contours)
+  assert.deepEqual(buildGlyph([library.thin, library.bold], 'o', analysed).contours, glyph.contours)
+  // Point-compatible glyphs have overlay data too, and it is plain as well.
+  const direct = buildGlyph([library.thin, library.bold], 'o', { debug: true })
+  assert.deepEqual(structuredClone(direct), direct)
+  assert.ok(direct.debug.fonts.every((font) => font?.skeleton?.branches.length > 0))
 })
 
 test('a two-font glyph says which contours are filled and which joints are smooth', () => {
-  const glyph = buildGlyph([library.thin, library.bold], 'o')
+  const glyph = buildGlyph([library.thin, library.bold], 'o', analysed)
   assert.equal(glyph.outers, 1)
   assert.equal(glyph.contours.length, 2)
   for (const contour of glyph.contours) {
     if (contour.smooth) assert.equal(contour.smooth.length, contour.masters[0].length)
   }
+  // Blended point for point, the raw contours are all filled: the counter
+  // runs the other way round, and the non-zero rule leaves it open.
+  const direct = buildGlyph([library.thin, library.bold], 'o')
+  assert.equal(direct.outers, 2)
+  assert.equal(direct.contours.length, 2)
 })
 
 test('textGlyphs gives every glyph in its own coordinates, with the line metrics', () => {
@@ -486,13 +499,25 @@ test('the export takes built glyphs as they are and writes the same file as the 
 })
 
 test('a cancelled export drops its queued glyphs', async () => {
-  const { pool, sent } = poolOf(1)
+  const workers = []
+  const { pool } = poolOf(1, {
+    createWorker: () => {
+      const worker = fakeWorker()
+      workers.push(worker)
+      return worker
+    }
+  })
+  const sent = (op) => workers.flatMap((worker) => worker.log).filter((message) => message.op === op)
   await withFonts(pool, ['thin', 'bold'])
+  // The worker holds on to the first glyph (building glyphs can be faster
+  // than a timer tick), so the rest are still queued when the export is
+  // cancelled.
+  workers[0].stalls = (message) => message.op === 'glyph'
   const task = pool.exportFont({ keys: ['thin', 'bold'], characters: 'lo-' })
   await new Promise((resolve) => setTimeout(resolve, 0))
   task.cancel()
   await assert.rejects(task.promise, (error) => error.cancelled === true)
-  assert.ok(sent('glyph').length < 3)
+  assert.ok(sent('glyph').length >= 1 && sent('glyph').length < 3)
   assert.equal(sent('assemble').length, 0)
   pool.dispose()
 })

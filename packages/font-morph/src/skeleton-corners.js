@@ -1941,11 +1941,15 @@ function cutContour(contour, at, gap) {
 // closed loop into one open outline that draws the same shape. The returned
 // vertices are placed with the cut held `gap` wide for analysis and carry
 // their drawn position (on the cut) in dx / dy.
-export function openLoop(outer, hole, a, b, gap) {
+// join: true bridges two outer contours that touch or nearly touch instead
+// (the mirror image: the second one must run the same way round as the first,
+// so the bridged outline fills both; see contour-join.js).
+export function openLoop(outer, hole, a, b, gap, { join = false } = {}) {
   let inner = hole
   const outerArea = signedArea(dedupePoints(outer.points))
-  if (Math.sign(outerArea) === Math.sign(signedArea(dedupePoints(hole.points)))) {
-    // The counter must run against the outer contour for the join to work.
+  if ((Math.sign(outerArea) === Math.sign(signedArea(dedupePoints(hole.points)))) !== join) {
+    // The counter must run against the outer contour for the join to work
+    // (a second outer contour with it).
     inner = { points: [...hole.points].reverse().map((point) => ({ x: point.dx ?? point.x, y: point.dy ?? point.y })), curves: null }
   }
   const outerCut = cutContour(outer, a, gap)

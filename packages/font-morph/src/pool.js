@@ -25,7 +25,9 @@ export class CancelledError extends Error {
 }
 
 // One string per (fonts, options that change the outlines, character): the
-// alignment options and the matcher ('deep' or the default).
+// alignment options, the matcher ('deep' or the default), and the opt-outs
+// of direct correspondence and contour joining (keys of the defaults are
+// unchanged).
 export function glyphKey(keys, char, options = {}) {
   return `${keys.join('|')}\n${optionsKey(options)}\n${char}`
 }
@@ -34,7 +36,7 @@ function optionsKey(options) {
   const align = options.align ?? {}
   const on = ['xOffset', 'yOffset', 'xScale', 'yScale'].filter((name) => align[name])
   // The method only matters when something is fitted.
-  return `${on.join(',')}${on.length ? `:${align.method ?? 'closest'}` : ''}${options.matcher === 'deep' ? '+deep' : ''}${options.debug ? '+debug' : ''}`
+  return `${on.join(',')}${on.length ? `:${align.method ?? 'closest'}` : ''}${options.matcher === 'deep' ? '+deep' : ''}${options.debug ? '+debug' : ''}${options.direct === false ? '-direct' : ''}${options.joins === false ? '-joins' : ''}`
 }
 
 // A worker that runs the host on the calling thread, for when real workers
