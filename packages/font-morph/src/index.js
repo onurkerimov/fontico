@@ -1705,7 +1705,7 @@ export const defaultExportCharacters = Array.from({ length: 95 }, (_, index) => 
 // Compatible outlines of one character in two fonts, in a 1000-unit em with
 // y pointing down: { advances: [a, b], contours: [{ masters: [piecesA, piecesB] }] }
 // or null when either font lacks the character.
-export function buildGlyphMasters(fontA, fontB, char, options = {}) {
+function buildGlyphMastersOnce(fontA, fontB, char, options = {}) {
   const unitsPerEm = options.unitsPerEm ?? 1000
   const sides = [fontA, fontB].map((font) => {
     const glyph = font.charToGlyph(char)
@@ -1740,6 +1740,138 @@ export function buildGlyphMasters(fontA, fontB, char, options = {}) {
   } catch {
     return null
   }
+}
+
+export function buildGlyphMasters(fontA, fontB, char, options = {}) {
+  const result = buildGlyphMastersOnce(fontA, fontB, char, options)
+  if (!result?.contours.length) return result
+  const paths = ownOutlines([fontA, fontB], char, options.unitsPerEm ?? 1000)
+  if (faithfulCorners(result, paths)) return result
+  // Paired the other way round (the second glyph as the reference).
+  const flipped = buildGlyphMastersGridOnce([fontA, fontB], char, { ...options, gridReference: 1 })
+  return flipped && faithfulCorners(flipped, paths) ? flipped : result
+}
+
+export function buildGlyphMastersGrid(fonts, char, options = {}) {
+  const result = buildGlyphMastersGridOnce(fonts, char, options)
+  if (!result?.contours.length || Number.isInteger(options.gridReference)) return result
+  const paths = ownOutlines(fonts, char, options.unitsPerEm ?? 1000)
+  if (faithfulCorners(result, paths)) return result
+  for (let reference = 0; reference < fonts.length; reference += 1) {
+    const other = buildGlyphMastersGridOnce(fonts, char, { ...options, gridReference: reference })
+    if (other && faithfulCorners(other, paths)) return other
+  }
+  return result
+}
+
+// Every font's own outline of the character as polygons (1000-unit em, y
+// down, as the masters are), for faithfulCorners.
+function ownOutlines(fonts, char, unitsPerEm) {
+  return fonts.map((font) => {
+    const scale = unitsPerEm / font.unitsPerEm
+    const rings = []
+    let ring = null
+    let at = { x: 0, y: 0 }
+    const add = (x, y) => ring.push(x * scale, y * scale)
+    for (const command of font.charToGlyph(char).getPath(0, 0, font.unitsPerEm).commands) {
+      if (command.type === 'M') {
+        ring = []
+        rings.push(ring)
+        add(command.x, command.y)
+      } else if (command.type === 'L') add(command.x, command.y)
+      else if (command.type === 'Q' || command.type === 'C') {
+        const c1 = command.type === 'Q' ? { x: at.x + (2 / 3) * (command.x1 - at.x), y: at.y + (2 / 3) * (command.y1 - at.y) } : { x: command.x1, y: command.y1 }
+        const c2 = command.type === 'Q' ? { x: command.x + (2 / 3) * (command.x1 - command.x), y: command.y + (2 / 3) * (command.y1 - command.y) } : { x: command.x2, y: command.y2 }
+        for (const t of cornerSampleSteps) add(...cubicAt([at.x, at.y, c1.x, c1.y, c2.x, c2.y, command.x, command.y], t))
+      }
+      if (command.x !== undefined) at = { x: command.x, y: command.y }
+    }
+    return rings.filter((points) => points.length >= 6)
+  })
+}
+
+const cornerSampleSteps = [0.25, 0.5, 0.75, 1]
+
+function cubicAt(piece, t) {
+  const u = 1 - t
+  const a = u * u * u
+  const b = 3 * u * u * t
+  const c = 3 * u * t * t
+  const d = t * t * t
+  return [a * piece[0] + b * piece[2] + c * piece[4] + d * piece[6], a * piece[1] + b * piece[3] + c * piece[5] + d * piece[7]]
+}
+
+// Whether each corner master draws its own font's glyph. A pairing can come
+// out with a master that folds over itself even at its own corner (Basic's
+// "Y" against Tangerine's: Tangerine's corner filled the loop); such a glyph
+// is built again with another font as the reference. Compared as non-zero
+// fills of flattened outlines on a grid.
+function faithfulCorners(glyph, outlines) {
+  return outlines.every((rings, index) => {
+    if (!rings.length) return true
+    const drawn = glyph.contours.map((contour) => {
+      const pieces = contour.masters[index]
+      if (!pieces?.length) return []
+      const points = [pieces[0][0], pieces[0][1]]
+      for (const piece of pieces) for (const t of cornerSampleSteps) points.push(...cubicAt(piece, t))
+      return points
+    }).filter((points) => points.length >= 6)
+    let x1 = Infinity
+    let y1 = Infinity
+    let x2 = -Infinity
+    let y2 = -Infinity
+    for (const ring of rings) {
+      for (let k = 0; k < ring.length; k += 2) {
+        x1 = Math.min(x1, ring[k]); x2 = Math.max(x2, ring[k])
+        y1 = Math.min(y1, ring[k + 1]); y2 = Math.max(y2, ring[k + 1])
+      }
+    }
+    if (!(x2 > x1 && y2 > y1)) return true
+    const box = { x1, y1, x2, y2 }
+    const own = nonZeroMask(rings, box)
+    const built = nonZeroMask(drawn, box)
+    let differ = 0
+    let filled = 0
+    for (let k = 0; k < own.length; k += 1) {
+      if (own[k]) filled += 1
+      if (own[k] !== built[k]) differ += 1
+    }
+    return differ <= Math.max(4, filled * 0.08)
+  })
+}
+
+const cornerCells = 40
+
+// Cells of a grid over `box` whose centre the rings fill (non-zero rule).
+function nonZeroMask(rings, box) {
+  const mask = new Uint8Array(cornerCells * cornerCells)
+  const width = box.x2 - box.x1
+  const height = box.y2 - box.y1
+  for (let row = 0; row < cornerCells; row += 1) {
+    const y = box.y1 + ((row + 0.5 + 0.0071) / cornerCells) * height
+    const crossings = []
+    for (const ring of rings) {
+      const count = ring.length / 2
+      for (let k = 0; k < count; k += 1) {
+        const ax = ring[k * 2]
+        const ay = ring[k * 2 + 1]
+        const bx = ring[((k + 1) % count) * 2]
+        const by = ring[((k + 1) % count) * 2 + 1]
+        if ((ay <= y) === (by <= y)) continue
+        crossings.push([ax + ((y - ay) / (by - ay)) * (bx - ax), by > ay ? 1 : -1])
+      }
+    }
+    crossings.sort((p, q) => p[0] - q[0])
+    let winding = 0
+    for (let k = 0; k + 1 < crossings.length; k += 1) {
+      winding += crossings[k][1]
+      if (!winding) continue
+      const from = Math.max(0, Math.ceil(((crossings[k][0] - box.x1) / width) * cornerCells - 0.5))
+      const to = Math.min(cornerCells - 1, Math.floor(((crossings[k + 1][0] - box.x1) / width) * cornerCells - 0.5))
+      for (let column = from; column <= to; column += 1) mask[row * cornerCells + column] = 1
+    }
+  }
+  return mask
 }
 
 // What the overlays of a grid draw (options.debug), with the fonts in the
@@ -1858,7 +1990,7 @@ export function variableFontFromGlyphs(fonts, entries, {
 // null when a font lacks the character or no shared structure was found.
 // options.debug adds `debug`: each font's skeleton, how it was paired with
 // the reference, and compatible centre lines (see gridDebug).
-export function buildGlyphMastersGrid(fonts, char, options = {}) {
+function buildGlyphMastersGridOnce(fonts, char, options = {}) {
   const unitsPerEm = options.unitsPerEm ?? 1000
   const sides = fonts.map((font) => {
     const glyph = font.charToGlyph(char)
