@@ -397,11 +397,14 @@ function normalizeGlyph(pathData) {
         // edges exactly (Markazi Text's "k" loses its stem). Such a result
         // no longer covers what the glyph fills; then unite one by one.
         if (rawOuters.length > 1 && !sameCoverage(compound, resolved, scope)) throw new Error('lossy union')
-        const classified = classifyParts(childrenFromItem(resolved))
+        // paper.js can leave zero-area scraps (one- or two-segment paths)
+        // beside the real outline (Bellefair's "x"); they are not contours.
+        const pieces = childrenFromItem(resolved).filter((piece) => piece.segments.length >= 3 && Math.abs(piece.area) > 1e-6)
+        const classified = classifyParts(pieces)
         const inkArea = classified.outers.reduce((sum, outer) => sum + Math.abs(outer.area), 0)
         if (classified.outers.length) {
           united = {
-            outers: classified.outers,
+            outers: classified.outers.filter((outer, index, all) => Math.abs(outer.area) > inkArea * 0.0005 || all.length === 1),
             holes: classified.holes.filter((hole) => Math.abs(hole.area) > inkArea * 0.0005)
           }
         }
