@@ -2,6 +2,7 @@ import opentype from 'opentype.js'
 import paper from 'paper'
 import { buildVariableFont } from './variable-font.js'
 import { mergeGridStructure } from './grid-structure.js'
+import { blendSkeletonMasters, skeletonMasters } from './grid-skeleton.js'
 import {
   alignContours,
   alignGlyphs,
@@ -27,6 +28,7 @@ export const pointMappingOptions = [
 ]
 
 export { canInstanceFont, fontVariationAxes, instanceFont } from './instance-font.js'
+export { blendSkeletonMasters }
 
 export function parseFont(buffer) {
   const font = opentype.parse(buffer)
@@ -1465,10 +1467,46 @@ export function buildGlyphMasters(fontA, fontB, char, options = {}) {
   try {
     const built = buildCompoundGlyphInterpolator(normalizeGlyph(sides[0].d), normalizeGlyph(sides[1].d), options)
     if (built.masters.some((masters) => !masters)) return null
-    return { advances, contours: built.masters.map((masters) => ({ masters })) }
+    const result = { advances, contours: built.masters.map((masters) => ({ masters })) }
+    if (options.debug) result.debug = gridDebug([built], [0, 1])
+    return result
   } catch {
     return null
   }
+}
+
+// What the overlays of a grid draw (options.debug), with the fonts in the
+// caller's order: { reference, fonts, pairings, skeleton }.
+// reference: index of the font the others were paired with.
+// fonts[i]: the analysed glyph of font i (centre line, corners).
+// pairings[i]: null for the reference, else how font i was paired with it:
+//   { from, to, structure, alignment, parts }, `from` the reference as that
+//   pairing analysed it (a pairing that cuts a loop of the reference open
+//   sees it cut), as buildTextInterpolator(...).debug has it per glyph.
+// skeleton: the strokes matched in every pairing as compatible centre lines,
+//   [{ closed, masters: [points of font i] }] (see blendSkeletonMasters).
+// order[k] is the caller's index of the k-th font built, the reference first;
+// built[k] is the pairing of the reference with font order[k + 1].
+function gridDebug(built, order) {
+  const fonts = order.map(() => null)
+  const pairings = order.map(() => null)
+  built.forEach((pairing, k) => {
+    if (!pairing.debug) return
+    pairings[order[k + 1]] = pairing.debug
+    fonts[order[k + 1]] = pairing.debug.to
+  })
+  fonts[order[0]] = built.find((pairing) => pairing.debug)?.debug.from ?? null
+  let skeleton = []
+  try {
+    skeleton = skeletonMasters(built.map((pairing) => ({
+      from: pairing.debug?.from,
+      to: pairing.debug?.to,
+      branchPairs: pairing.debug?.structure?.branchPairs
+    }))).map((stroke) => ({ ...stroke, masters: order.map((_, slot) => stroke.masters[order.indexOf(slot)]) }))
+  } catch {
+    skeleton = []
+  }
+  return { reference: order[0], fonts, pairings, skeleton }
 }
 
 // A variable font that morphs fontA into fontB along one axis (0..100).
@@ -1514,6 +1552,8 @@ export function exportVariableFont(fontA, fontB, {
 // given to every master (see grid-structure.js).
 // Returns { advances: [...], contours: [{ masters: [pieces per font] }] }, or
 // null when a font lacks the character or no shared structure was found.
+// options.debug adds `debug`: each font's skeleton, how it was paired with
+// the reference, and compatible centre lines (see gridDebug).
 export function buildGlyphMastersGrid(fonts, char, options = {}) {
   const unitsPerEm = options.unitsPerEm ?? 1000
   const sides = fonts.map((font) => {
@@ -1539,16 +1579,22 @@ export function buildGlyphMastersGrid(fonts, char, options = {}) {
       const built = buildGlyphMastersGridFrom(order.map((index) => glyphs[index]), order.map((index) => advances[index]), options)
       if (!built) return null
       const back = order.map((_, slot) => order.indexOf(slot))
-      return {
+      return withGridDebug({
         advances,
         contours: built.contours.map((contour) => ({ ...contour, masters: back.map((at) => contour.masters[at]) }))
-      }
+      }, built.pairings, order, options)
     }
-    return buildGlyphMastersGridFrom(glyphs, advances, options)
+    const built = buildGlyphMastersGridFrom(glyphs, advances, options)
+    return built ? withGridDebug({ advances: built.advances, contours: built.contours }, built.pairings, order, options) : null
   } catch (error) {
     options.onError?.(error)
     return null
   }
+}
+
+function withGridDebug(result, pairings, order, options) {
+  if (options.debug) result.debug = gridDebug(pairings, order)
+  return result
 }
 
 // Which font of a grid the others are paired with. Every pairing runs through
@@ -1635,7 +1681,7 @@ function buildGlyphMastersGridFrom(glyphs, advances, options) {
         if (!masters) return mergeWalks(reference, others, built, options, advances)
         contours.push({ masters })
       }
-      return { advances, contours }
+      return { advances, contours, pairings: built }
     }
     return mergeWalks(reference, others, built, options, advances)
   } catch (error) {
@@ -1653,6 +1699,7 @@ function mergeWalks(reference, others, built, options, advances) {
   const shapes = context.analysis.contours
   if (built.some((pairing) => !pairing.grid.originals || pairing.grid.originals.length !== shapes.length)) return null
   let merged = mergeGridStructure(shapes, built)
+  let pairings = built
   if (merged.rerun) {
     // Pairings that cut the same loop at different places: all take the cut
     // of the first one.
@@ -1661,11 +1708,12 @@ function mergeWalks(reference, others, built, options, advances) {
       : pairing))
     merged = mergeGridStructure(shapes, again)
     if (merged.rerun) return null
+    pairings = again
   }
   if (merged.contours.some((contour) => contour.masters.some((pieces) => (
     pieces.length !== contour.masters[0].length || pieces.some((piece) => piece.some((value) => !Number.isFinite(value)))
   )))) return null
-  return { advances, contours: merged.contours }
+  return { advances, contours: merged.contours, pairings }
 }
 
 // Blend of the masters at a point of the design space. `location` is either
@@ -1773,17 +1821,27 @@ export function exportVariableFontGrid(fonts, {
 // first font when bit 0 of i is clear, the second when it is set.
 function firstAxisMasters(pair, count) {
   const pick = (values) => Array.from({ length: count }, (_, index) => values[index & 1])
-  return {
+  const flat = {
     flat: true,
     advances: pick(pair.advances),
     contours: pair.contours.map((contour) => ({ masters: pick(contour.masters) }))
   }
+  if (pair.debug) {
+    flat.debug = {
+      reference: 0,
+      fonts: pick(pair.debug.fonts),
+      // Only the second font was paired; the others repeat the two.
+      pairings: Array.from({ length: count }, (_, index) => (index === 1 ? pair.debug.pairings[1] : null)),
+      skeleton: pair.debug.skeleton.map((stroke) => ({ ...stroke, masters: pick(stroke.masters) }))
+    }
+  }
+  return flat
 }
 
 // Compatible outlines for every character of a text in three or four fonts
 // (see exportVariableFontGrid for the order; blend three with { weights }). A character whose outlines
 // cannot share one structure follows the first axis only; one a font lacks
-// is null.
+// is null. options.debug gives every glyph its `debug` (see gridDebug).
 export function buildTextMastersGrid(fonts, text, options = {}) {
   const cache = new Map()
   return [...text].map((char) => {
@@ -1800,17 +1858,18 @@ export function buildTextMastersGrid(fonts, text, options = {}) {
 }
 
 // The text at one point of the design space: outlines (y down, baseline at 0,
-// 1000 units per em) with their x positions, and the total width.
+// 1000 units per em) with their x positions, and the total width. `index` is
+// the glyph's place in the text.
 export function blendTextMasters(glyphs, location) {
   let cursor = 0
   const placed = []
-  for (const glyph of glyphs) {
+  for (const [index, glyph] of glyphs.entries()) {
     if (!glyph) {
       cursor += 300
       continue
     }
     const blended = blendGlyphMasters(glyph, location)
-    if (blended.d) placed.push({ d: blended.d, x: cursor })
+    if (blended.d) placed.push({ d: blended.d, x: cursor, index })
     cursor += blended.advance
   }
   return { glyphs: placed, width: cursor }
