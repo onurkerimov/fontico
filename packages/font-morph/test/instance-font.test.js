@@ -3,12 +3,14 @@ import { test } from 'node:test'
 import {
   blendGlyphMasters,
   buildGlyphMasters,
+  buildGlyphMastersGrid,
   canInstanceFont,
   exportVariableFont,
   exportVariableFontGrid,
   fontVariationAxes,
   instanceFont,
-  parseFont
+  parseFont,
+  triangleWeights
 } from '../src/index.js'
 
 const KAPPA = 0.5522847498
@@ -98,6 +100,27 @@ test('two axes: a corner needs the deltas of both axes and of the corner tuple',
   })
   const middle = instanceFont(font, { MRPH: 50, MRP2: 50 }).charToGlyph('D')
   assert.ok(Math.abs(middle.advanceWidth - (420 + 560 + 450 + 640) / 4) <= 1)
+})
+
+test('three fonts: the variable font draws the barycentric blend of its masters', () => {
+  const fonts = [
+    fontFor({ D: bowl(100, -700, 0, 260, 420) }),
+    fontFor({ D: bowl(80, -750, 0, 400, 560) }),
+    fontFor({ D: bowl(120, -600, 0, 300, 450) })
+  ]
+  const result = exportVariableFontGrid(fonts, { characters: 'D' })
+  assert.equal(result.glyphCount, 2)
+  assert.deepEqual(result.skipped, [])
+  const font = parse(result.bytes)
+  assert.deepEqual(fontVariationAxes(font).map((axis) => axis.tag), ['MRPH', 'MRP2'])
+  const masters = buildGlyphMastersGrid(fonts, 'D')
+  for (const [x, y] of [[0, 0], [100, 0], [0, 100], [50, 50], [20, 30], [33, 33]]) {
+    const glyph = instanceFont(font, { MRPH: x, MRP2: y }).charToGlyph('D')
+    const expected = blendGlyphMasters(masters, { weights: triangleWeights(x / 100, y / 100) })
+    assert.ok(Math.abs(glyph.advanceWidth - expected.advance) <= 1, `advance at ${x},${y}: ${glyph.advanceWidth} vs ${expected.advance}`)
+    const actual = box(glyph.getPath(0, 0, font.unitsPerEm).commands)
+    pathBox(expected.d).forEach((value, k) => assert.ok(Math.abs(value - actual[k]) < 1.6, `outline at ${x},${y}: ${actual}`))
+  }
 })
 
 test('a static font, or one not read by parseFont, is returned unchanged', () => {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { blendGlyphMasters, buildGlyphMasters, buildGlyphMastersGrid, exportVariableFont, exportVariableFontGrid } from '../src/index.js'
+import { blendGlyphMasters, buildGlyphMasters, buildGlyphMastersGrid, buildTextMastersGrid, blendTextMasters, exportVariableFont, exportVariableFontGrid, triangleWeights } from '../src/index.js'
 import { buildVariableFont, compatibleQuadratics } from '../src/variable-font.js'
 
 const KAPPA = 0.5522847498
@@ -222,7 +222,88 @@ test('exportVariableFontGrid writes two axes and falls back per character', () =
   let sum = 0
   for (let offset = 0; offset < bytes.length; offset += 4) sum = (sum + view.getUint32(offset)) >>> 0
   assert.equal(sum, 0xb1b0afba)
-  assert.throws(() => exportVariableFontGrid(fonts.slice(0, 3)))
+  assert.throws(() => exportVariableFontGrid(fonts.slice(0, 2)))
+})
+
+test('explicit weights blend any number of masters', () => {
+  const fonts = [
+    fontFor({ D: bowl(100, -700, 0, 260, 420) }),
+    fontFor({ D: bowl(80, -750, 0, 400, 560) }),
+    fontFor({ D: bowl(120, -600, 0, 300, 450) })
+  ]
+  const grid = buildGlyphMastersGrid(fonts, 'D')
+  assert.ok(grid)
+  assert.equal(grid.advances.length, 3)
+  // Each vertex is its own font.
+  for (let index = 0; index < 3; index += 1) {
+    const weights = [0, 0, 0]
+    weights[index] = 1
+    const own = buildGlyphMasters(fonts[index], fonts[index], 'D')
+    const expected = pathBox(blendGlyphMasters(own, [0]).d)
+    pathBox(blendGlyphMasters(grid, { weights }).d).forEach((value, k) => assert.ok(Math.abs(value - expected[k]) < 0.6))
+  }
+  // Weights summing to 1 blend linearly.
+  const mixed = blendGlyphMasters(grid, { weights: [0.2, 0.3, 0.5] })
+  assert.ok(Math.abs(mixed.advance - (0.2 * 420 + 0.3 * 560 + 0.5 * 450)) < 1e-9)
+  // With two masters { weights } matches the axis location.
+  const two = buildGlyphMasters(fonts[0], fonts[1], 'D')
+  assert.equal(blendGlyphMasters(two, { weights: [0.6, 0.4] }).d, blendGlyphMasters(two, [0.4]).d)
+  // And the multilinear array still works on four masters.
+  assert.throws(() => blendGlyphMasters(grid, { weights: [0.5, 0.5] }))
+
+  // Barycentric weights of the triangle A (0,0), B (1,0), C (0,1).
+  assert.deepEqual(triangleWeights(0, 0), [1, 0, 0])
+  assert.deepEqual(triangleWeights(1, 0), [0, 1, 0])
+  assert.deepEqual(triangleWeights(0, 1), [0, 0, 1])
+  triangleWeights(0.25, 0.5).forEach((value, k) => assert.ok(Math.abs(value - [0.25, 0.25, 0.5][k]) < 1e-12))
+  // Points outside are clamped onto it.
+  triangleWeights(1, 1).forEach((value, k) => assert.ok(Math.abs(value - [0, 0.5, 0.5][k]) < 1e-12))
+  assert.deepEqual(triangleWeights(-1, 0), [1, 0, 0])
+
+  // Text of three fonts, with a character one font lacks following A -> B.
+  const withO = [
+    fontFor({ D: bowl(100, -700, 0, 260, 420), o: bowl(100, -500, 0, 200, 400) }),
+    fontFor({ D: bowl(80, -750, 0, 400, 560), o: bowl(100, -520, 0, 260, 460) }),
+    fontFor({ D: bowl(120, -600, 0, 300, 450) })
+  ]
+  const text = buildTextMastersGrid(withO, 'Do')
+  assert.equal(text[0].advances.length, 3)
+  assert.ok(text[1].flat)
+  assert.deepEqual(text[1].advances, [400, 460, 400])
+  const blended = blendTextMasters(text, { weights: [0, 0, 1] })
+  assert.ok(Math.abs(blended.width - (450 + 400)) < 1e-9)
+})
+
+test('exportVariableFontGrid with three fonts stores no delta for the far corner', () => {
+  const fonts = [
+    fontFor({ D: bowl(100, -700, 0, 260, 420), o: bowl(100, -500, 0, 200, 400) }),
+    fontFor({ D: bowl(80, -750, 0, 400, 560), o: bowl(100, -520, 0, 260, 460) }),
+    fontFor({ D: bowl(120, -600, 0, 300, 450) })
+  ]
+  const { bytes, glyphCount, skipped, flat } = exportVariableFontGrid(fonts, { characters: 'Dox' })
+  assert.equal(glyphCount, 3)
+  assert.deepEqual(skipped, ['x'])
+  assert.deepEqual(flat, ['o'])
+  const { view, tables } = readTables(bytes)
+  assert.equal(view.getUint16(tables.fvar.offset + 8), 2, 'two axes')
+  assert.equal(view.getUint16(tables.fvar.offset + 12), 4, 'three vertices and the middle as named instances')
+  // gvar: no tuple of any glyph peaks at (1, 1).
+  const gvar = tables.gvar.offset
+  const glyphs = view.getUint16(gvar + 12)
+  const dataStart = gvar + view.getUint32(gvar + 16)
+  for (let index = 0; index < glyphs; index += 1) {
+    const start = view.getUint32(gvar + 20 + index * 4)
+    if (view.getUint32(gvar + 20 + (index + 1) * 4) === start) continue
+    const tupleCount = view.getUint16(dataStart + start) & 0x0fff
+    for (let tuple = 0; tuple < tupleCount; tuple += 1) {
+      const header = dataStart + start + 4 + tuple * 8
+      const peak = [view.getInt16(header + 4), view.getInt16(header + 6)]
+      assert.notDeepEqual(peak, [16384, 16384], `glyph ${index} has a (1, 1) tuple`)
+    }
+  }
+  let sum = 0
+  for (let offset = 0; offset < bytes.length; offset += 4) sum = (sum + view.getUint32(offset)) >>> 0
+  assert.equal(sum, 0xb1b0afba)
 })
 
 test('fvar carries named instances and the name table their names', () => {

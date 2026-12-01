@@ -1668,14 +1668,14 @@ function mergeWalks(reference, others, built, options, advances) {
   return { advances, contours: merged.contours }
 }
 
-// Multilinear blend of corner masters at a point of the design space:
-// location[i] in 0..1 per axis, master index = bit mask of the axes at 1.
+// Blend of the masters at a point of the design space. `location` is either
+// an array, location[i] in 0..1 per axis, for the multilinear blend of corner
+// masters (master index = bit mask of the axes at 1), or { weights } with one
+// weight per master (summing to 1), e.g. barycentric weights of three masters
+// at the vertices of a triangle (see triangleWeights).
 // Returns { advance, d } with the outline as path data (y down).
 export function blendGlyphMasters(glyph, location) {
-  const count = glyph.advances.length
-  const weights = Array.from({ length: count }, (_, mask) => location.reduce(
-    (weight, value, axis) => weight * (mask & (1 << axis) ? value : 1 - value), 1
-  ))
+  const weights = masterWeights(location, glyph.advances.length)
   const blend = (values) => values.reduce((sum, value, index) => sum + value * weights[index], 0)
   const d = glyph.contours.map((contour) => curvesToPath(contour.masters[0].map((piece, index) => (
     piece.map((_, k) => blend(contour.masters.map((pieces) => pieces[index][k])))
@@ -1683,17 +1683,47 @@ export function blendGlyphMasters(glyph, location) {
   return { advance: blend(glyph.advances), d }
 }
 
+function masterWeights(location, count) {
+  if (location && !Array.isArray(location) && Array.isArray(location.weights)) {
+    if (location.weights.length !== count) throw new Error(`blendGlyphMasters: ${location.weights.length} weights for ${count} masters`)
+    return location.weights
+  }
+  return Array.from({ length: count }, (_, mask) => location.reduce(
+    (weight, value, axis) => weight * (mask & (1 << axis) ? value : 1 - value), 1
+  ))
+}
+
+// Barycentric weights of three masters for the point (x, y) of the triangle
+// A = (0, 0), B = (1, 0), C = (0, 1): the blend A + x(B - A) + y(C - A),
+// which is also what a three-font variable font (axis 1 = x, axis 2 = y)
+// draws. The point is clamped into the triangle.
+export function triangleWeights(x, y) {
+  let u = Math.max(0, Number(x) || 0)
+  let v = Math.max(0, Number(y) || 0)
+  if (u + v > 1) {
+    const sum = u + v
+    u /= sum
+    v /= sum
+  }
+  return [1 - u - v, u, v]
+}
+
 // A two-axis variable font from four fonts at the corners of the design
 // space: fonts = [A, B, A2, B2]; axis 0 runs A -> B, axis 1 runs A -> A2.
-// A character whose four outlines cannot share one structure still gets a
-// glyph that follows axis 0 only (listed in `flat`).
+// With three fonts [A, B, C] axis 0 runs A -> B and axis 1 runs A -> C, and
+// the (1, 1) corner gets no delta of its own: the font draws
+// A + x(B - A) + y(C - A), the barycentric blend on the triangle x + y <= 100
+// (beyond it the outlines extrapolate).
+// A character whose outlines cannot share one structure still gets a glyph
+// that follows axis 0 only (listed in `flat`).
 export function exportVariableFontGrid(fonts, {
   characters = defaultExportCharacters,
   familyName = 'Fontico Morph',
   axes = [{ tag: 'MRPH', name: 'Morph' }, { tag: 'MRP2', name: 'Morph 2' }],
   ...options
 } = {}) {
-  if (fonts.length !== 4) throw new Error('exportVariableFontGrid needs four fonts')
+  if (fonts.length !== 3 && fonts.length !== 4) throw new Error('exportVariableFontGrid needs three or four fonts')
+  const triangle = fonts.length === 3
   const unitsPerEm = 1000
   const glyphs = []
   const skipped = []
@@ -1711,10 +1741,7 @@ export function exportVariableFontGrid(fonts, {
         continue
       }
       flat.push(char)
-      masters = {
-        advances: [...pair.advances, ...pair.advances],
-        contours: pair.contours.map((contour) => ({ masters: [...contour.masters, ...contour.masters] }))
-      }
+      masters = firstAxisMasters(pair, fonts.length)
     }
     glyphs.push({ unicode: char.codePointAt(0), advances: masters.advances, contours: masters.contours })
   }
@@ -1725,7 +1752,15 @@ export function exportVariableFontGrid(fonts, {
   const bytes = buildVariableFont({
     glyphs,
     axes,
-    instances: options.instances ?? null,
+    instances: options.instances ?? (triangle
+      ? [
+          { name: `${axes[0].name} 0 ${axes[1].name} 0`, location: [0, 0] },
+          { name: `${axes[0].name} 100 ${axes[1].name} 0`, location: [100, 0] },
+          { name: `${axes[0].name} 0 ${axes[1].name} 100`, location: [0, 100] },
+          { name: 'Middle', location: [33.33, 33.33] }
+        ]
+      : null),
+    triangle,
     familyName,
     unitsPerEm,
     ascender: metric('ascender', 800),
@@ -1734,8 +1769,19 @@ export function exportVariableFontGrid(fonts, {
   return { bytes, glyphCount: glyphs.length + 1, skipped, flat }
 }
 
-// Compatible outlines for every character of a text in four fonts (see
-// exportVariableFontGrid for the corner order). A character whose outlines
+// The masters of a glyph that follows the first axis only: master i is the
+// first font when bit 0 of i is clear, the second when it is set.
+function firstAxisMasters(pair, count) {
+  const pick = (values) => Array.from({ length: count }, (_, index) => values[index & 1])
+  return {
+    flat: true,
+    advances: pick(pair.advances),
+    contours: pair.contours.map((contour) => ({ masters: pick(contour.masters) }))
+  }
+}
+
+// Compatible outlines for every character of a text in three or four fonts
+// (see exportVariableFontGrid for the order; blend three with { weights }). A character whose outlines
 // cannot share one structure follows the first axis only; one a font lacks
 // is null.
 export function buildTextMastersGrid(fonts, text, options = {}) {
@@ -1745,13 +1791,7 @@ export function buildTextMastersGrid(fonts, text, options = {}) {
       let masters = buildGlyphMastersGrid(fonts, char, options)
       if (!masters) {
         const pair = buildGlyphMasters(fonts[0], fonts[1], char, options)
-        masters = pair
-          ? {
-              flat: true,
-              advances: [...pair.advances, ...pair.advances],
-              contours: pair.contours.map((contour) => ({ masters: [...contour.masters, ...contour.masters] }))
-            }
-          : null
+        masters = pair ? firstAxisMasters(pair, fonts.length) : null
       }
       cache.set(char, masters)
     }
