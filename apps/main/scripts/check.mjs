@@ -264,6 +264,116 @@ for (const [name, query] of [
   await context.close()
 }
 
+// ---- Lines of text, the text presets and the looks
+{
+  const lines = async (page) => Number(await page.locator('svg.morph-preview').getAttribute('data-lines'))
+  const { page, context, errors } = await open('a=inter&b=playfair-display&mix=50&text=One%0ATwo+three')
+  await waitFor(page, 'ready')
+  check('a newline in the link makes two lines', await lines(page) === 2, `${await lines(page)} lines`)
+  check('and stays in the URL as %0A', page.url().includes('text=One%0ATwo+three'), page.url())
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  check('the text field is a textarea with the two lines', await page.locator('textarea#preview-text').inputValue() === 'One\nTwo three')
+  await page.locator('.text-presets .chip', { hasText: 'Quick brown fox' }).click()
+  await waitFor(page, 'ready')
+  check('a long text wraps onto several lines', await lines(page) > 1, `${await lines(page)} lines`)
+  const top = await page.locator('svg.morph-preview').evaluate((svg) => {
+    const boxes = [...svg.querySelectorAll('path[mask], path:not([mask])')].filter((path) => !path.closest('mask')).map((path) => path.getBoundingClientRect())
+    return new Set(boxes.map((box) => Math.round(box.bottom / 40))).size
+  })
+  check('and its glyphs sit on more than one baseline', top > 1)
+  await page.locator('.text-presets .chip').nth(1).click()
+  await waitFor(page, 'ready')
+  check('the character set is on four lines or more', await lines(page) >= 4, `${await lines(page)} lines`)
+  check('with every character in the URL', (new URL(page.url()).searchParams.get('text') ?? '').replace(/\n/g, '').length === 94)
+  const [svgFile] = await Promise.all([
+    page.waitForEvent('download', { timeout: 30000 }),
+    page.getByRole('button', { name: 'SVG' }).click()
+  ])
+  const svgText = fs.readFileSync(await svgFile.path(), 'utf8')
+  const parsed = await page.evaluate((text) => {
+    const doc = new DOMParser().parseFromString(text, 'image/svg+xml')
+    return { broken: Boolean(doc.querySelector('parsererror')), paths: doc.querySelectorAll('path').length }
+  }, svgText)
+  check('its SVG export is well-formed and has the glyphs', !parsed.broken && parsed.paths > 80, `${parsed.paths} paths`)
+  const [pngFile] = await Promise.all([
+    page.waitForEvent('download', { timeout: 30000 }),
+    page.getByRole('button', { name: 'PNG' }).click()
+  ])
+  check('its PNG export downloads', fs.statSync(await pngFile.path()).size > 5000)
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: '4 fonts' }).click()
+  await waitFor(page, 'ready')
+  check('four fonts draw the same lines', await lines(page) >= 4 && await page.locator('svg.morph-preview path[d]').count() > 80, `${await lines(page)} lines`)
+  const three = new URL(page.url())
+  three.searchParams.set('fonts', '3')
+  three.searchParams.set('c', 'roboto')
+  await page.goto(three.href)
+  await waitFor(page, 'ready')
+  check('three fonts too', await lines(page) >= 4 && await page.locator('svg.morph-preview path[d]').count() > 80, `${await lines(page)} lines`)
+  await shot(page, 'lines-three')
+  // A look: opens as one history entry, Back returns.
+  await page.goto(`${origin}/?a=inter&b=lora&mix=20&text=Before`)
+  await waitFor(page, 'ready')
+  await page.waitForTimeout(800)
+  await page.locator('.look-button').click()
+  await page.waitForFunction(() => [...document.querySelectorAll('.look-card img')].every((image) => image.complete))
+  const thumbs = await page.locator('.look-card img').evaluateAll((images) => images.map((image) => image.naturalWidth > 0))
+  check('every look has a thumbnail', thumbs.length >= 6 && thumbs.every(Boolean), `${thumbs.filter(Boolean).length} of ${thumbs.length}`)
+  check('one of them is Negative Space', await page.locator('.look-card', { hasText: 'Negative Space' }).count() === 1)
+  await shot(page, 'looks')
+  await page.locator('.look-card', { hasText: 'Sans to serif' }).click()
+  await waitFor(page, 'ready')
+  const look = new URL(page.url()).searchParams
+  check('a look sets fonts, colours and text', look.get('b') === 'playfair-display' && look.get('bg') === 'f3efe6' && look.get('text') === 'Typography', page.url())
+  await page.locator('.look-button').click()
+  check('and is marked in the gallery', await page.locator('.look-card.active', { hasText: 'Sans to serif' }).count() === 1)
+  await page.keyboard.press('Escape')
+  await page.goBack()
+  await page.waitForTimeout(400)
+  check('Back returns to what was there', new URL(page.url()).searchParams.get('text') === 'Before' && new URL(page.url()).searchParams.get('b') === 'lora', page.url())
+  check('no page errors', errors.length === 0, errors.join('; '))
+  await context.close()
+}
+
+// ---- A phone (iPhone 14 Pro, 393 x 852): nothing wider than the screen
+for (const [name, query] of [
+  ['phone-two', 'a=inter&b=playfair-display&mix=50'],
+  ['phone-four', 'a=inter&b=playfair-display&fonts=4&a2=roboto&b2=merriweather&mix=50&mix2=50&overlay=skeleton'],
+  ['phone-eight', 'a=inter&b=inter:o&fonts=8&a2=inter:700&b2=inter:700o&az=roboto&bz=roboto:o&a2z=roboto:700&b2z=roboto:700o&mix=50&mix2=50&mix3=50']
+]) {
+  if (name === 'phone-eight' && args.cube === 'no') continue
+  const context = await browser.newContext({ viewport: { width: 393, height: 852 }, deviceScaleFactor: 3, hasTouch: true, isMobile: true })
+  const page = await context.newPage()
+  await routeFonts(page, { fontsDir, delay: 60 })
+  await page.goto(`${origin}/?${query}`)
+  await waitFor(page, 'ready')
+  const wide = () => page.evaluate(() => {
+    const width = document.documentElement.clientWidth
+    const outside = [...document.querySelectorAll('body *')].filter((element) => {
+      const box = element.getBoundingClientRect()
+      return box.width > 0 && !element.closest('svg') && (box.right > width + 0.5 || box.left < -0.5)
+    })
+    return { scroll: document.documentElement.scrollWidth - width, outside: outside.map((element) => element.className || element.tagName).slice(0, 4) }
+  })
+  let found = await wide()
+  check(`${name}: fits the width of the screen`, found.scroll <= 0 && !found.outside.length, found.outside.join(', '))
+  const names = await page.locator('.slot-name:visible').evaluateAll((buttons) => buttons.map((button) => button.getBoundingClientRect().height))
+  check(`${name}: names and dice are large enough to tap`, names.every((height) => height >= 30) && await page.locator('.slot-dice:visible').count() === names.length)
+  for (const button of ['.look-button', '.preset-button', 'button[aria-label="Options, export and share"]']) {
+    await page.locator(button).tap()
+    await page.waitForTimeout(150)
+    found = await wide()
+    check(`${name}: ${button} opens within the screen`, await page.locator('.menu').count() === 1 && found.scroll <= 0 && !found.outside.length, found.outside.join(', '))
+    await page.locator(button).tap()
+  }
+  await page.locator('.slot-name:visible').last().tap()
+  await page.waitForTimeout(150)
+  found = await wide()
+  check(`${name}: a font picker opens within the screen`, await page.locator('.picker').count() === 1 && found.scroll <= 0 && !found.outside.length, found.outside.join(', '))
+  await shot(page, name)
+  await context.close()
+}
+
 await browser.close()
 close()
 console.log(failures ? `${failures} check(s) failed` : 'all checks passed')

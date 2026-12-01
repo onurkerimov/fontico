@@ -39,7 +39,7 @@ export function viewBoxForBounds(bounds) {
   ].map((value) => Number(value.toFixed(2))).join(' ')
 }
 
-const shifted = (bounds, x) => (bounds ? { x1: bounds.x1 + x, y1: bounds.y1, x2: bounds.x2 + x, y2: bounds.y2 } : null)
+const shifted = (bounds, x, y = 0) => (bounds ? { x1: bounds.x1 + x, y1: bounds.y1 + y, x2: bounds.x2 + x, y2: bounds.y2 + y } : null)
 const placedBox = (bounds, place) => (bounds ? {
   x1: bounds.x1 * place.s + place.ox,
   y1: bounds.y1 * place.s + place.oy,
@@ -87,6 +87,107 @@ export function fitLine(line) {
   const tx = (canvasSize - width * scale) / 2 - bounds.x1 * scale
   const ty = (canvasSize - height * scale) / 2 - bounds.y1 * scale
   return line.glyphs.map((glyph) => ({ s: scale, ox: glyph.x * scale + tx, oy: ty }))
+}
+
+// ---- Lines of text
+//
+// The text is one string of characters (a newline counts as one, drawn as
+// nothing); `rows` says which characters sit on which line: per line the
+// indices of its characters, in order. Every font and every mode breaks the
+// text at the same places, so a character morphs within its own line.
+
+// Distance between two baselines, in the units of the glyphs (1000 per em).
+export const lineHeight = 1250
+// A line is never asked to be shorter than this many characters (a short
+// phrase stays on one line), nor longer than `longestLine`.
+export const shortestLine = { wide: 16, narrow: 10 }
+export const longestLine = 44
+const averageAdvance = 0.56
+const lineSpacing = lineHeight / 1000
+
+// The rows of `chars` when no line may be longer than `max` characters: breaks
+// at the newlines, then between words; a word longer than a line is cut.
+function rowsWithin(chars, max) {
+  const rows = []
+  let row = []
+  let word = []
+  const endRow = () => {
+    if (row.length) rows.push(row)
+    row = []
+  }
+  const endWord = () => {
+    if (!word.length) return
+    // The word and the spaces before it, when both still fit on the line.
+    if (row.length && word[word.length - 1] - row[0] + 1 > max) endRow()
+    if (row.length) for (let index = row[row.length - 1] + 1; index < word[0]; index += 1) row.push(index)
+    for (const index of word) {
+      if (row.length >= max) endRow()
+      row.push(index)
+    }
+    word = []
+  }
+  chars.forEach((char, index) => {
+    if (char === '\n') {
+      endWord()
+      endRow()
+    } else if (!char.trim()) endWord()
+    else word.push(index)
+  })
+  endWord()
+  endRow()
+  return rows
+}
+
+// Where the text breaks: at its newlines, and between words so that the block
+// of lines is as large as it can be in a box of the given shape (`aspect`:
+// width / height of the room the preview has). Returns the rows.
+export function wrapText(chars, aspect = 1.6) {
+  const shape = Number.isFinite(aspect) && aspect > 0 ? Math.min(Math.max(aspect, 0.25), 6) : 1.6
+  const from = shape < 1 ? shortestLine.narrow : shortestLine.wide
+  let best = null
+  let bestSize = 0
+  // From the longest line down: of two that draw the text as large, the one
+  // with fewer lines stays.
+  for (let max = longestLine; max >= from; max -= 1) {
+    const rows = rowsWithin(chars, max)
+    if (!rows.length) return rows
+    const longest = Math.max(...rows.map((row) => row.length))
+    const size = Math.min(shape / (longest * averageAdvance), 1 / (rows.length * lineSpacing))
+    if (size > bestSize * 1.02) {
+      best = rows
+      bestSize = size
+    }
+    // Nothing shorter can change the rows any more.
+    if (longest < from) break
+  }
+  return best ?? []
+}
+
+// One font's lines as the font sets them (kerning, its own advances), each
+// line centred on x = 0 and one line height under the one before, fitted to
+// the square canvas the way fitLine fits one line. glyphs: the font's glyphs
+// of the whole text. Returns per character { s, ox, oy } (null for a
+// character that is on no line: a break), or null when nothing is drawn.
+export function fitRows(glyphs, rows) {
+  if (!glyphs) return null
+  const at = new Array(glyphs.length).fill(null)
+  const boxes = []
+  rows.forEach((row, line) => {
+    const laid = layoutLine(row.map((index, order) => (order ? glyphs[index] : { ...glyphs[index], kerning: 0 })))
+    const y = line * lineHeight
+    laid.glyphs.forEach((glyph, order) => {
+      at[row[order]] = { x: glyph.x - laid.width / 2, y }
+    })
+    boxes.push(shifted(laid.bounds, -laid.width / 2, y))
+  })
+  const bounds = mergeBounds(boxes)
+  if (!bounds) return null
+  const width = Math.max(bounds.x2 - bounds.x1, 1)
+  const height = Math.max(bounds.y2 - bounds.y1, 1)
+  const scale = Math.min(glyphBox / width, glyphBox / height)
+  const tx = (canvasSize - width * scale) / 2 - bounds.x1 * scale
+  const ty = (canvasSize - height * scale) / 2 - bounds.y1 * scale
+  return at.map((spot) => (spot ? { s: scale, ox: spot.x * scale + tx, oy: spot.y * scale + ty } : null))
 }
 
 const movePieces = (pieces, place) => pieces.map((piece) => [
@@ -184,53 +285,70 @@ export function pairFrameForSvg(frame) {
 // Three or four fonts (or any set drawn plain) at the given master weights.
 // lines: per font the glyphs of the text (pool.text); masters: per character
 // the built glyph, null or undefined. Glyphs sit side by side, each advancing
-// by the blend of the fonts' advances, 1000 units per em with the baseline at 0.
-// Returns { glyphs: [{ index, x, d } | { index, x, layers: [{ d, opacity }] }],
-// width, bounds, morphed, plain }.
-export function gridFrame(lines, masters, weights) {
+// by the blend of the fonts' advances, 1000 units per em with the baseline at
+// 0. rows: the lines of the text (see wrapText; none: all of it on one line);
+// several are centred under each other, a line height apart.
+// Returns { glyphs: [{ index, x, y, floor, d } | { index, x, y, floor,
+// layers: [{ d, opacity }] }], width, bounds, morphed, plain }; `floor` is
+// just under the ink of the glyph's line, in the glyph's own coordinates.
+export function gridFrame(lines, masters, weights, rows = null) {
   const glyphs = []
   const boxes = []
-  let cursor = 0
   let morphed = 0
   let plain = 0
+  let widest = 0
   const count = lines[0]?.length ?? 0
-  for (let index = 0; index < count; index += 1) {
-    const built = masters?.[index]
-    if (built) {
-      const box = emptyBox()
-      const paths = built.contours.map((contour) => {
-        const pieces = contour.masters[0].map((piece, at) => piece.map((_, k) => (
-          contour.masters.reduce((sum, master, which) => sum + master[at][k] * weights[which], 0)
-        )))
-        piecesBox(pieces, box)
-        return curvesToPath(pieces)
-      })
-      const d = paths.join(' ')
-      if (d) {
-        glyphs.push({ index, x: cursor, d })
-        boxes.push(shifted(boxOrNull(box), cursor))
-        morphed += 1
+  const allRows = rows ?? [Array.from({ length: count }, (_, index) => index)]
+  allRows.forEach((row, line) => {
+    const placed = []
+    const rowBoxes = []
+    let cursor = 0
+    for (const index of row) {
+      if (index >= count) continue
+      const built = masters?.[index]
+      if (built) {
+        const box = emptyBox()
+        const paths = built.contours.map((contour) => {
+          const pieces = contour.masters[0].map((piece, at) => piece.map((_, k) => (
+            contour.masters.reduce((sum, master, which) => sum + master[at][k] * weights[which], 0)
+          )))
+          piecesBox(pieces, box)
+          return curvesToPath(pieces)
+        })
+        const d = paths.join(' ')
+        if (d) {
+          placed.push({ index, x: cursor, d })
+          rowBoxes.push(shifted(boxOrNull(box), cursor))
+          morphed += 1
+        }
+        cursor += built.advances.reduce((sum, value, which) => sum + value * weights[which], 0)
+        continue
       }
-      cursor += built.advances.reduce((sum, value, which) => sum + value * weights[which], 0)
-      continue
+      const own = lines.map((fontLine) => fontLine[index])
+      // A character one of the fonts lacks leaves a gap, as it does once built.
+      if (own.some((glyph) => !glyph || glyph.missing)) {
+        cursor += 300
+        continue
+      }
+      const layers = own
+        .map((glyph, which) => ({ d: glyph.d, opacity: weights[which], bounds: glyph.bounds }))
+        .filter((layer) => layer.d && layer.opacity > 0.004)
+      if (layers.length) {
+        placed.push({ index, x: cursor, layers })
+        rowBoxes.push(...layers.map((layer) => shifted(layer.bounds, cursor)))
+        plain += 1
+      }
+      cursor += own.reduce((sum, glyph, which) => sum + glyph.advance * weights[which], 0)
     }
-    const own = lines.map((line) => line[index])
-    // A character one of the fonts lacks leaves a gap, as it does once built.
-    if (own.some((glyph) => !glyph || glyph.missing)) {
-      cursor += 300
-      continue
-    }
-    const layers = own
-      .map((glyph, which) => ({ d: glyph.d, opacity: weights[which], bounds: glyph.bounds }))
-      .filter((layer) => layer.d && layer.opacity > 0.004)
-    if (layers.length) {
-      glyphs.push({ index, x: cursor, layers })
-      boxes.push(...layers.map((layer) => shifted(layer.bounds, cursor)))
-      plain += 1
-    }
-    cursor += own.reduce((sum, glyph, which) => sum + glyph.advance * weights[which], 0)
-  }
-  return { glyphs, width: cursor, bounds: mergeBounds(boxes), morphed, plain }
+    // One line starts at 0, as it always did; several are centred.
+    const dx = allRows.length > 1 ? -cursor / 2 : 0
+    const y = line * lineHeight
+    const floor = (mergeBounds(rowBoxes)?.y2 ?? 250) + 26
+    for (const glyph of placed) glyphs.push({ ...glyph, x: glyph.x + dx, y, floor })
+    for (const box of rowBoxes) boxes.push(shifted(box, dx, y))
+    widest = Math.max(widest, cursor)
+  })
+  return { glyphs, width: widest, bounds: mergeBounds(boxes), morphed, plain }
 }
 
 // The overlay data of a two-font glyph (the pairing of overlayDebug) moved to
