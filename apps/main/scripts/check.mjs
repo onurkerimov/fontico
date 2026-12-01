@@ -455,6 +455,57 @@ for (const [name, query] of [
   await context.close()
 }
 
+// ---- Two texts: one at each end of the slider
+{
+  const label = (page) => page.locator('svg.morph-preview').getAttribute('aria-label')
+  const drawn = (page) => page.locator('svg.morph-preview').evaluate((svg) => ({
+    morphed: [...svg.querySelectorAll(':scope > path:not(.plain-glyph)')].length,
+    plain: [...svg.querySelectorAll(':scope > path.plain-glyph')].length,
+    smallest: Math.min(...[...svg.querySelectorAll(':scope > path')].map((path) => path.getBoundingClientRect().height))
+  }))
+  const { page, context, errors } = await open('a=inter&b=playfair-display&mix=50&text=Hello&text2=Goodbye+now')
+  await waitFor(page, 'ready')
+  check('a link with text2 morphs one text into the other', (await label(page)).startsWith('Hello → Goodbye now:'), await label(page))
+  let found = await drawn(page)
+  check('five pairs of different characters morph, five more grow in', found.morphed === 5 && found.plain === 5, JSON.stringify(found))
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=0&text=Hello&text2=Goodbye+now`)
+  await waitFor(page, 'ready')
+  found = await drawn(page)
+  check('the A end is the first text alone', found.morphed === 0 && found.plain === 5, JSON.stringify(found))
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=100&text=Hello&text2=Goodbye+now`)
+  await waitFor(page, 'ready')
+  found = await drawn(page)
+  check('the B end is the second text alone', found.morphed === 0 && found.plain === 10, JSON.stringify(found))
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=3&text=Hello&text2=Goodbye+now`)
+  await waitFor(page, 'ready')
+  found = await drawn(page)
+  check('near the A end the extra characters are specks', found.plain === 5 && found.smallest < 8, JSON.stringify(found))
+  check('each font shows its own text as its sample', await page.locator('.slot-sample svg path').count() === 5 + 10)
+  // The fields: a second one while the option is on.
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  check('both texts are in their fields', await page.locator('#preview-text').inputValue() === 'Hello' && await page.locator('#preview-text-2').inputValue() === 'Goodbye now')
+  await page.locator('#preview-text-2').click()
+  await page.locator('.text-presets .chip', { hasText: 'Sphinx' }).click()
+  await waitFor(page, 'ready')
+  check('a text preset fills the field used last', new URL(page.url()).searchParams.get('text2') === 'Sphinx of black quartz, judge my vow' && new URL(page.url()).searchParams.get('text') === 'Hello', page.url())
+  check('and the second text wraps on its own', Number(await page.locator('svg.morph-preview').getAttribute('data-lines')) === 1 && Number(await page.locator('svg.morph-preview').getAttribute('data-lines-2')) > 1)
+  await page.waitForTimeout(800)
+  await page.getByRole('button', { name: 'Different text at each end' }).click()
+  await waitFor(page, 'ready')
+  check('turned off, there is one text again', new URL(page.url()).searchParams.get('text2') === null && await page.locator('#preview-text-2').count() === 0 && (await label(page)).startsWith('Hello:'), page.url())
+  await page.goBack()
+  await page.waitForTimeout(400)
+  check('Back brings the second text back', new URL(page.url()).searchParams.get('text2') === 'Sphinx of black quartz, judge my vow' && (await label(page)).includes('→'))
+  // Four fonts have one text.
+  await page.getByRole('button', { name: '4 fonts' }).click()
+  await page.waitForTimeout(500)
+  await page.getByRole('button', { name: 'Options, export and share' }).click().catch(() => {})
+  if (await page.locator('#app-menu').count() === 0) await page.getByRole('button', { name: 'Options, export and share' }).click()
+  check('four fonts have one text and say why', await page.getByRole('button', { name: 'Different text at each end' }).count() === 0 && /two fonts/.test(await page.locator('#app-menu').textContent()) && new URL(page.url()).searchParams.get('text2') === null)
+  check('no page errors', errors.length === 0, errors.join('; '))
+  await context.close()
+}
+
 // ---- A phone (iPhone 14 Pro, 393 x 852): nothing wider than the screen
 for (const [name, query] of [
   ['phone-two', 'a=inter&b=playfair-display&mix=50'],

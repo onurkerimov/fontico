@@ -54,6 +54,16 @@ The **Axes** button next to the font count holds presets that fill the slots fro
 
 URLs write a slot as `inter`, `inter:700`, `inter:700i` or `oswald:400o` (synthetic slant). Old links (`a2=@700`, meaning font A at 700) still open.
 
+## Text, Looks and Play
+
+The preview text is a multiline field (Options menu): newlines are kept in the `text=` parameter (as `%0A`), and a long text is broken between words so the block fits the room the preview has, in every mode and in the PNG / SVG export. Text presets fill the field: the character set (A–Z, a–z, 0–9 and the ASCII symbols), pangrams, lorem ipsum, a kerning sample, numerals and punctuation.
+
+With two fonts, "Different text at each end" adds a second text for the B end (`text2=`): font A sets the first text, font B the second, and the slider morphs one into the other, drawable character by drawable character. A character only one text has grows from (shrinks to) a speck where it stands. The engine builds these with masters from one character to another (`buildGlyphMasters(fontA, fontB, charA, options, charB)`, or a `[from, to]` pair for `buildGlyph` and the pool), cached per pair like any glyph.
+
+Looks (toolbar) are ready-made states: fonts, colours, text, mode and position, listed in `apps/main/src/looks.js` as links. Their thumbnails are the app's own drawing of each look, saved to `apps/main/public/looks/` by `node apps/main/scripts/look-thumbs.mjs` (run it after changing a look, on a fresh build).
+
+The play button beside the slider / under the pad animates the blend: "loop" starts over at the end, "alternate" turns back; on the triangle and the pad the puck travels round the corners. The address bar and the history are only updated when it stops.
+
 ## Eight Fonts (three axes)
 
 With eight fonts the pad gets a third axis: the four corners of the pad at the start of the third axis and four more at its end, with a slider under the pad for the third axis. Building it pairs each font with one reference font, so it costs about 7/3 of four fonts (measured with `packages/font-morph/scripts/grid-timing.mjs`: "Kerimov" 1.6 s for four corners, 4.0 s for eight).

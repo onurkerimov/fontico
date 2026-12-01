@@ -367,7 +367,7 @@ function slotShares(mode, x, y, z = 0) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: bg fg a b mix [text overlay focus align alignby], then with three fonts
+// URL: bg fg a b mix [text text2 overlay focus align alignby], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
 // fonts=4 a2 b2 mix2, with eight fonts=8 a2 b2 az bz a2z b2z mix2 mix3.
 // A slot is a family id with an optional style: a=inter, a2=inter:700,
@@ -375,13 +375,16 @@ function slotShares(mode, x, y, z = 0) {
 // A slot's constraint is written only when it is not the
 // default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
 // focus: the font kept singled out in the overlay (a b c a2 b2).
-function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
+// text2: with two fonts, another text for the B end (the slider then morphs
+// text into text2, character by character).
+function encodeState({ palette, mode, picks, customText, customText2 = '', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
   params.set('a', picks.A)
   params.set('b', picks.B)
   if (decodeCustomText(customText)) params.set('text', decodeCustomText(customText))
+  if (mode === 2 && decodeCustomText(customText2)) params.set('text2', decodeCustomText(customText2))
   params.set('mix', String(position.x))
   if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
@@ -487,6 +490,7 @@ function decodeState(previous = null, search = window.location.search) {
     mode,
     picks,
     customText: decodeCustomText(params.get('text')),
+    customText2: mode === 2 ? decodeCustomText(params.get('text2')) : '',
     position: normalizePosition(
       mode,
       decodeComposition(params.get('mix'), defaultState.composition),
@@ -1705,6 +1709,11 @@ function App() {
   const [mode, setMode] = useState(initial.mode)
   const [picks, setPicks] = useState(initial.picks)
   const [customText, setCustomText] = useState(initial.customText)
+  // Two fonts can have a text of their own at the B end: off unless the link
+  // has one. `textTarget`: the field the text presets fill (1 or 2).
+  const [customText2, setCustomText2] = useState(initial.customText2)
+  const [textTwoOn, setTextTwoOn] = useState(Boolean(initial.customText2))
+  const [textTarget, setTextTarget] = useState(1)
   // Where the blend is: x is the slider / axis 1 / share of B, y is axis 2 /
   // share of C. `live` follows the pointer; `position` is what the URL holds.
   const [position, setPosition] = useState(initial.position)
@@ -1778,6 +1787,11 @@ function App() {
   }, [previewElement])
   // The lines of the text: per line the indices of its characters.
   const textRows = useMemo(() => wrapText([...compositionText], previewAspect), [compositionText, previewAspect])
+  // The text of the B end, when it has its own (two fonts only; left empty,
+  // or the same as the first, there is one text as ever).
+  const secondText = mode === 2 && textTwoOn ? decodeCustomText(customText2) : ''
+  const dual = Boolean(secondText) && secondText !== compositionText
+  const textRows2 = useMemo(() => (dual ? wrapText([...secondText], previewAspect) : textRows), [dual, secondText, textRows, previewAspect])
   const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
   // Everything the engine is given besides the fonts and the text.
   const morphOptions = useMemo(() => ({ align: alignOptions }), [alignOptions])
@@ -1800,7 +1814,7 @@ function App() {
   const activeFocus = overlayOn
     ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
     : null
-  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
+  const stateForUrl = { palette, mode, picks, customText, customText2: textTwoOn ? customText2 : '', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
   const query = encodeState(stateForUrl)
   const currentLook = looks.find((look) => lookQueries[look.id] === query)?.id ?? null
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
@@ -1924,6 +1938,9 @@ function App() {
     setMode(next.mode)
     setPicks(next.picks)
     setCustomText(next.customText)
+    setCustomText2((current) => next.customText2 || (next.mode === 2 ? '' : current))
+    setTextTwoOn(Boolean(next.customText2))
+    setTextTarget(1)
     setPosition(next.position)
     setLive(next.position)
     setSkeletonOverlay(next.skeletonOverlay)
@@ -1959,10 +1976,36 @@ function App() {
   const memberKeys = members.map((member) => member?.key ?? '').join(' ')
   const allLoaded = members.every(Boolean)
   const drawText = compositionText.replace(/\n/g, ' ')
-  // Each font's own sample: the preview text when it is short, else "Ag".
-  const sampleText = drawText.length <= 14 ? drawText : 'Ag'
+  const drawText2 = dual ? secondText.replace(/\n/g, ' ') : drawText
+  // The text a font sets: with two texts the second font sets the second.
+  const textOf = (index) => (dual && index === 1 ? drawText2 : drawText)
+  const bothTexts = `${drawText}\n${drawText2}`
+  // Each font's own sample: its text when that is short, else "Ag".
+  const sampleTextOf = (index) => (textOf(index).length <= 14 ? textOf(index) : 'Ag')
   // The eight corners of the cube show their names only.
-  const sampleLines = mode === 8 ? [drawText] : [drawText, sampleText]
+  const sampleLinesOf = (index) => (mode === 8 ? [textOf(index)] : [textOf(index), sampleTextOf(index)])
+  // What is morphed, cell by cell: `a` / `b` the place of the character in
+  // either text, `char` what to build masters of (a character, a pair of
+  // different ones, or null). One text: its characters. Two texts: their
+  // drawable characters in order, the first with the first; one a text has
+  // more of grows from (shrinks to) a `ghost` of itself.
+  const cells = useMemo(() => {
+    if (!dual) return [...drawText].map((char, index) => ({ a: index, b: index, char: char.trim() ? char : null, ghost: null }))
+    const drawable = (text) => [...text].map((char, index) => ({ char, index })).filter((entry) => entry.char.trim())
+    const from = drawable(drawText)
+    const to = drawable(drawText2)
+    return Array.from({ length: Math.max(from.length, to.length) }, (_, order) => {
+      const a = from[order] ?? null
+      const b = to[order] ?? null
+      return {
+        a: a ? a.index : null,
+        b: b ? b.index : null,
+        char: a && b ? (a.char === b.char ? a.char : [a.char, b.char]) : null,
+        ghost: a && b ? null : a ? 'a' : 'b'
+      }
+    })
+  }, [dual, drawText, drawText2])
+  const cellName = (char) => (Array.isArray(char) ? char.join('\n') : char)
   // What changes the outlines: the alignment options.
   const plainOptions = morphOptions
   // The overlay data is a by-product of the pairing; it is only asked for
@@ -1970,12 +2013,12 @@ function App() {
   const glyphOptions = useMemo(() => ({ ...morphOptions, debug: overlayOn }), [morphOptions, overlayOn])
 
   useEffect(() => {
-    for (const member of members) {
-      if (!member) continue
+    members.forEach((member, index) => {
+      if (!member) return
       ensureInPool(member)
-      for (const line of new Set(sampleLines)) pool.text(member.key, line).then(bumpPool, bumpPool)
-    }
-  }, [memberKeys, drawText, sampleLines.join('\n')])
+      for (const line of new Set(sampleLinesOf(index))) pool.text(member.key, line).then(bumpPool, bumpPool)
+    })
+  }, [memberKeys, bothTexts, mode])
 
   // One build per character, in the workers. Characters that were built before
   // (for these fonts and alignment options) are there at once, so typing only
@@ -1990,9 +2033,12 @@ function App() {
     const request = () => {
       members.forEach(ensureInPool)
       const names = []
-      for (const char of new Set([...drawText])) {
-        if (!char.trim()) continue
+      const asked = new Set()
+      for (const { char } of cells) {
+        if (!char) continue
         const name = glyphKey(keys, char, glyphOptions)
+        if (asked.has(name)) continue
+        asked.add(name)
         names.push(name)
         if (pool.peek(keys, char, glyphOptions) !== undefined) continue
         pool.glyph(keys, char, glyphOptions).then(bumpPool, (error) => {
@@ -2003,52 +2049,54 @@ function App() {
       }
       pool.keep('preview', names)
     }
-    const typing = lastBuildRef.current.fonts === memberKeys && lastBuildRef.current.text !== drawText
-    lastBuildRef.current = { fonts: memberKeys, text: drawText }
+    const typing = lastBuildRef.current.fonts === memberKeys && lastBuildRef.current.text !== bothTexts
+    lastBuildRef.current = { fonts: memberKeys, text: bothTexts }
     if (!typing) {
       request()
       return undefined
     }
     const timer = window.setTimeout(request, 90)
     return () => window.clearTimeout(timer)
-  }, [memberKeys, allLoaded, drawText, glyphOptions])
+  }, [memberKeys, allLoaded, cells, glyphOptions])
 
-  // What is there of the build: per font the glyphs of the text, per
-  // character the masters (null: cannot be built; undefined: not yet).
+  // What is there of the build: per font the glyphs of its text, per cell
+  // the masters (null: cannot be built; undefined: not yet).
   const built = useMemo(() => {
-    const lines = members.map((member) => (member ? pool.peekText(member.key, drawText) ?? null : null))
-    const chars = [...drawText]
+    const lines = members.map((member, index) => (member ? pool.peekText(member.key, textOf(index)) ?? null : null))
     const keys = allLoaded ? members.map((member) => member.key) : null
     let wantedCount = 0
     let readyCount = 0
     const known = new Map()
-    const masters = chars.map((char) => {
-      if (!keys || !char.trim()) return undefined
-      if (!known.has(char)) {
+    const masters = cells.map((cell) => {
+      if (!keys || !cell.char) return undefined
+      const char = cell.char
+      const name = cellName(char)
+      if (!known.has(name)) {
         let glyph = pool.peek(keys, char, glyphOptions)
         // Until the build with the overlay data is in, the plain one draws.
         if (glyph === undefined) glyph = pool.peek(keys, char, plainOptions)
         if (glyph === undefined && failedGlyphsRef.current.has(glyphKey(keys, char, glyphOptions))) glyph = null
-        known.set(char, glyph)
+        known.set(name, glyph)
         wantedCount += 1
         if (glyph !== undefined) readyCount += 1
       }
-      return known.get(char)
+      return known.get(name)
     })
     return { lines, masters, wanted: wantedCount, ready: readyCount, complete: Boolean(keys) && lines.every(Boolean) && readyCount === wantedCount }
-  }, [poolTick, memberKeys, allLoaded, drawText, glyphOptions, plainOptions])
+  }, [poolTick, memberKeys, allLoaded, cells, bothTexts, glyphOptions, plainOptions])
 
   // Two fonts: each font's line set the way the font sets it and fitted to
   // the canvas; a character morphs between its two places.
   const pairItems = useMemo(() => {
     if (mode !== 2 || !built.lines[0] || !built.lines[1]) return null
     const fitA = fitRows(built.lines[0], textRows)
-    const fitB = fitRows(built.lines[1], textRows)
+    const fitB = fitRows(built.lines[1], textRows2)
     if (!fitA && !fitB) return null
-    return built.lines[0].map((a, index) => {
-      const b = built.lines[1][index]
-      const placeA = fitA?.[index] ?? null
-      const placeB = fitB?.[index] ?? null
+    return cells.map((cell, index) => {
+      const a = cell.a === null ? null : built.lines[0][cell.a] ?? null
+      const b = cell.b === null ? null : built.lines[1][cell.b] ?? null
+      const placeA = cell.a === null ? null : fitA?.[cell.a] ?? null
+      const placeB = cell.b === null ? null : fitB?.[cell.b] ?? null
       const glyph = built.masters[index]
       const usable = glyph && glyph.contours.length && placeA && placeB
       return {
@@ -2056,11 +2104,12 @@ function App() {
         b,
         placeA,
         placeB,
+        ghost: cell.ghost,
         placed: usable ? placePairMasters(glyph, placeA, placeB) : null,
         debug: usable && glyph.debug ? placePairing(glyph.debug.pairings[1], placeA, placeB) : null
       }
     })
-  }, [mode, built, textRows])
+  }, [mode, built, cells, textRows, textRows2])
   const pairView = useMemo(() => {
     if (!pairItems) return null
     try {
@@ -2080,8 +2129,10 @@ function App() {
     const present = built.lines.map((line, index) => (line ? index : -1)).filter((index) => index >= 0)
     if (!present.length) return null
     const whole = present.length === built.lines.length && mode !== 2
-    return { present, lines: present.map((index) => built.lines[index]), masters: whole ? built.masters : null, whole }
-  }, [mode, pairItems, built])
+    // Of two texts, the font that is there draws its own.
+    const rows = dual && present[0] === 1 ? textRows2 : textRows
+    return { present, lines: present.map((index) => built.lines[index]), masters: whole ? built.masters : null, whole, rows }
+  }, [mode, pairItems, built, dual, textRows, textRows2])
   const multiView = useMemo(() => {
     if (!gridSource) return null
     try {
@@ -2091,7 +2142,7 @@ function App() {
         const sum = own.reduce((total, value) => total + value, 0)
         weights = own.map((value) => (sum > 0.001 ? value / sum : 1 / own.length))
       }
-      const frame = gridFrame(gridSource.lines, gridSource.masters, weights, textRows)
+      const frame = gridFrame(gridSource.lines, gridSource.masters, weights, gridSource.rows)
       if (!frame.glyphs.length) return null
       // The view box hugs the ink, as it does for the two-font morph, so the
       // text is drawn at the same size in every mode.
@@ -2103,7 +2154,7 @@ function App() {
     } catch {
       return null
     }
-  }, [gridSource, textRows, mode, live.x, live.y, live.z])
+  }, [gridSource, mode, live.x, live.y, live.z])
   const morphedGlyphs = useMemo(() => (multiView?.glyphs ?? []).filter((glyph) => !glyph.layers), [multiView])
   useEffect(() => {
     if (activeFocus) setShownFocus(activeFocus)
@@ -2119,7 +2170,7 @@ function App() {
     [mode, overlayOn, pairItems]
   )
   const overlayUnit = pairView?.bounds
-    ? Math.max(pairView.bounds.y2 - pairView.bounds.y1, 1) / Math.max(textRows.length, 1) / 260
+    ? Math.max(pairView.bounds.y2 - pairView.bounds.y1, 1) / Math.max(textRows.length, textRows2.length, 1) / 260
     : 1
   const hasPreview = Boolean(pairView ?? multiView)
   // 'ready': every character is the real morph (or known not to have one);
@@ -2129,8 +2180,8 @@ function App() {
   const buildProgress = allLoaded && built.wanted ? built.ready / built.wanted : 0
   const samples = useMemo(() => Object.fromEntries(activeSlots.map((slot, index) => {
     const member = members[index]
-    return [slot, member && mode !== 8 ? sampleOf(pool.peekText(member.key, sampleText)) : null]
-  })), [poolTick, memberKeys, sampleText, mode])
+    return [slot, member && mode !== 8 ? sampleOf(pool.peekText(member.key, sampleTextOf(index))) : null]
+  })), [poolTick, memberKeys, bothTexts, mode])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
     if (failedSlots.length) {
@@ -2375,7 +2426,7 @@ function App() {
     const options = {
       fill: toHex(previewPalette.foreground),
       background: toHex(previewPalette.background),
-      title: mode === 2 ? compositionText.replace(/\n/g, ' / ') : shareLines.join(' / ')
+      title: mode === 2 ? `${drawText}${dual ? ` → ${drawText2}` : ''}` : shareLines.join(' / ')
     }
     // blendToSvg escapes the title itself.
     if (pairView) return morphFrameToSvg(pairFrameForSvg(pairView), { ...options, title: escapeXml(options.title) })
@@ -2530,7 +2581,8 @@ function App() {
         data-morph={morphState}
         aria-busy={morphState === 'building'}
         data-lines={textRows.length}
-        aria-label={`${drawText}: ${shareLines.join(', ')}`}
+        data-lines-2={dual ? textRows2.length : undefined}
+        aria-label={`${drawText}${dual ? ` → ${drawText2}` : ''}: ${shareLines.join(', ')}`}
       >
         {pairView ? <PairGlyphs glyphs={pairView.glyphs} /> : multiView ? <GridGlyphs glyphs={multiView.glyphs} /> : null}
         {pairView ? (
@@ -2671,20 +2723,45 @@ function App() {
               <div className="menu" id="app-menu" role="dialog" aria-label="Options, export and share">
                 <section>
                   <h2><label htmlFor="preview-text">Preview text</label></h2>
+                  {mode === 2 && textTwoOn ? <label className="text-end" htmlFor="preview-text">A end · {families.A}</label> : null}
                   <textarea
                     id="preview-text"
                     rows="3"
+                    className={mode === 2 && textTwoOn && textTarget === 1 ? 'text-target' : ''}
                     value={customText}
                     maxLength={maxTextLength}
                     placeholder={defaultPreviewText}
                     spellCheck="false"
                     autoCapitalize="off"
                     autoCorrect="off"
+                    onFocus={() => setTextTarget(1)}
                     onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
                   />
-                  <div className="text-presets" role="group" aria-label="Preview text presets">
+                  {mode === 2 && textTwoOn ? (
+                    <>
+                      <label className="text-end" htmlFor="preview-text-2">B end · {families.B}</label>
+                      <textarea
+                        id="preview-text-2"
+                        rows="3"
+                        className={textTarget === 2 ? 'text-target' : ''}
+                        value={customText2}
+                        maxLength={maxTextLength}
+                        placeholder={`${drawText} (the same as A)`}
+                        spellCheck="false"
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                        onFocus={() => setTextTarget(2)}
+                        onChange={(event) => setCustomText2(normalizeCustomTextInput(event.target.value))}
+                      />
+                    </>
+                  ) : null}
+                  <div className="text-presets" role="group" aria-label={`Preview text presets${mode === 2 && textTwoOn ? ` for the ${textTarget === 2 ? 'B' : 'A'} end` : ''}`}>
+                    {mode === 2 && textTwoOn ? <span className="text-presets-for">Fill {textTarget === 2 ? 'B' : 'A'}:</span> : null}
                     {textPresets.map((preset) => {
-                      const active = decodeCustomText(customText) === preset.text
+                      const second = mode === 2 && textTwoOn && textTarget === 2
+                      // The B end has no default of its own: empty, it is A's text.
+                      if (second && !preset.text) return null
+                      const active = decodeCustomText(second ? customText2 : customText) === preset.text
                       return (
                         <button
                           key={preset.id}
@@ -2692,13 +2769,30 @@ function App() {
                           className={`chip${active ? ' active' : ''}`}
                           aria-pressed={active}
                           title={preset.title ?? (preset.text || 'The default text')}
-                          onClick={() => setCustomText(preset.text)}
+                          onClick={() => (second ? setCustomText2(preset.text) : setCustomText(preset.text))}
                         >
                           {preset.label}
                         </button>
                       )
                     })}
                   </div>
+                  {mode === 2 ? (
+                    <button
+                      type="button"
+                      className={`chip text-two${textTwoOn ? ' active' : ''}`}
+                      aria-pressed={textTwoOn}
+                      title="Font A sets one text, font B another; the slider morphs one into the other, character by character"
+                      onClick={() => {
+                        setTextTarget(textTwoOn ? 1 : 2)
+                        setTextTwoOn(!textTwoOn)
+                      }}
+                    >
+                      <ArrowLeftRight size={14} aria-hidden="true" />
+                      Different text at each end
+                    </button>
+                  ) : (
+                    <p className="menu-hint">A different text at each end is for two fonts (the slider).</p>
+                  )}
                 </section>
                 <section>
                   <h2>Randomize</h2>

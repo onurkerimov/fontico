@@ -46,7 +46,7 @@ const placedBox = (bounds, place) => (bounds ? {
   x2: bounds.x2 * place.s + place.ox,
   y2: bounds.y2 * place.s + place.oy
 } : null)
-const round = (value) => Number(value.toFixed(4))
+const round = (value) => Number(value.toFixed(5))
 
 export function placeTransform(place) {
   return `matrix(${round(place.s)} 0 0 ${round(place.s)} ${round(place.ox)} ${round(place.oy)})`
@@ -225,9 +225,15 @@ function piecesBox(pieces, box) {
 const emptyBox = () => ({ x1: Infinity, y1: Infinity, x2: -Infinity, y2: -Infinity })
 const boxOrNull = (box) => (box.x1 <= box.x2 && box.y1 <= box.y2 ? box : null)
 
+// The size (of its own) a character without a partner has shrunk to just
+// before it is gone.
+export const ghostSize = 0.02
+
 // The two-font preview at t (0..1). items: per character
-// { a, b, placeA, placeB, placed } with a / b the glyph of either font (text
-// outlines), their places, and `placed` the masters (placePairMasters) or null.
+// { a, b, placeA, placeB, placed, ghost } with a / b the glyph of either font
+// (text outlines), their places, and `placed` the masters (placePairMasters)
+// or null. `ghost`: the item is a character only one side has (two texts of
+// different lengths), which grows from / shrinks to a speck where it stands.
 // Returns { glyphs, bounds, morphed, plain } where a glyph is either
 //   { id, fillPath, holePath, bounds }                       the morph, or
 //   { id, layers: [{ d, transform, opacity, place }], bounds } font outlines.
@@ -239,6 +245,21 @@ export function pairFrame(items, t) {
     const hasA = Boolean(item.a?.d && item.placeA)
     const hasB = Boolean(item.b?.d && item.placeB)
     if (!hasA && !hasB) return
+    if (item.ghost && hasA !== hasB) {
+      // A character only one of two texts has: whole at its own end, and
+      // shrinking about its middle to a speck (then nothing) at the other.
+      const own = hasA ? item.a : item.b
+      const place = hasA ? item.placeA : item.placeB
+      const share = hasA ? 1 - t : t
+      if (share <= 0) return
+      const size = Math.max(share, ghostSize)
+      const cx = own.bounds ? (own.bounds.x1 + own.bounds.x2) / 2 : 0
+      const cy = own.bounds ? (own.bounds.y1 + own.bounds.y2) / 2 : 0
+      const shrunk = { s: place.s * size, ox: place.ox + place.s * cx * (1 - size), oy: place.oy + place.s * cy * (1 - size) }
+      const box = placedBox(own.bounds, shrunk)
+      glyphs.push({ id, layers: [{ d: own.d, place: shrunk, transform: placeTransform(shrunk), opacity: 1, box }], bounds: box })
+      return
+    }
     if (item.placed && t > 0 && t < 1) {
       const box = emptyBox()
       const paths = item.placed.contours.map((contour) => {
