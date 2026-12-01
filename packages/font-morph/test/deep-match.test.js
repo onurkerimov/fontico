@@ -115,7 +115,7 @@ test('deepMatchGlyphs aligns every contour pair it is given', () => {
 })
 
 test('matcher deep builds compatible masters whose ends are the two glyphs', () => {
-  const masters = buildGlyphMasters(fontFor([plus]), fontFor([offPlus]), 'x', { matcher: 'deep' })
+  const masters = buildGlyphMasters(fontFor([plus]), fontFor([offPlus]), 'x', { matcher: 'deep', direct: false })
   assert.ok(masters)
   for (const contour of masters.contours) assert.equal(contour.masters[0].length, contour.masters[1].length)
   const start = blendGlyphMasters(masters, [0]).d
@@ -137,11 +137,13 @@ test('without the option the output is the default matching', () => {
 
 test('buildTextInterpolator exposes the pen strokes of the deep matching', () => {
   const text = (points) => ({ glyphs: [{ d: points.map((point, index) => `${index ? 'L' : 'M'}${point.x} ${point.y}`).join(' ') + 'Z' }] })
-  const morph = buildTextInterpolator(text(plus), text(offPlus), { matcher: 'deep' })
+  // Two plus signs drawn with the same twelve points would be blended point
+  // for point (direct-match.js); this is about the deep matching.
+  const morph = buildTextInterpolator(text(plus), text(offPlus), { matcher: 'deep', direct: false })
   const deep = morph.debug[0].structure.deep
   assert.ok(deep)
   assert.equal(deep.strokes.from.length, 2)
   assert.ok(deep.pairs.length >= 2)
-  const plain = buildTextInterpolator(text(plus), text(offPlus))
+  const plain = buildTextInterpolator(text(plus), text(offPlus), { direct: false })
   assert.equal(plain.debug[0].structure.deep, undefined)
 })
