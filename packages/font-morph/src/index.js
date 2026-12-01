@@ -311,19 +311,25 @@ function classifyParts(paths) {
   }))
   const outers = []
   const holes = []
+  const isHole = new Map()
 
-  for (const contour of contours) {
+  // Largest first, so a contour's container is classified before it. Winding
+  // against the container's: opposite to an outer's is a hole, opposite to a
+  // hole's is an island (an outer inside a counter, as in the letters of
+  // negative-space fonts such as Zilla Slab Highlight); the same winding as
+  // its container is a piece of the same kind (overlapping contours).
+  for (const contour of [...contours].sort((a, b) => b.absArea - a.absArea)) {
     const containers = contours.filter((other) => (
       other.index !== contour.index &&
       other.absArea > contour.absArea &&
       other.path.contains(contour.center)
     ))
     const parent = containers.sort((a, b) => a.absArea - b.absArea)[0]
-    const hasOppositeWinding = parent && contour.clockwise !== parent.clockwise
-
-    if (hasOppositeWinding) holes.push(contour.path)
-    else outers.push(contour.path)
+    const parentHole = parent ? isHole.get(parent.index) : false
+    const hole = parent && contour.clockwise !== parent.clockwise ? !parentHole : Boolean(parentHole)
+    isHole.set(contour.index, hole)
   }
+  for (const contour of contours) (isHole.get(contour.index) ? holes : outers).push(contour.path)
 
   return { outers, holes }
 }
@@ -1734,6 +1740,7 @@ function buildGlyphMastersOnce(fontA, fontB, char, options = {}) {
       built.smooth.forEach((smooth, index) => {
         if (smooth) result.contours[index].smooth = smooth
       })
+      markIslands(result)
     }
     if (options.debug) result.debug = gridDebug([built], [0, 1])
     return result
@@ -1872,6 +1879,66 @@ function nonZeroMask(rings, box) {
     }
   }
   return mask
+}
+
+// Filled contours that sit inside a counter at either end of a pair (the
+// letters' own counters in a negative-space font such as Zilla Slab
+// Highlight, a glyph cut out of a box): drawn after the counters, which would
+// otherwise cover them. Reorders the contours as [outers, holes, islands] and
+// sets result.islands to the index of the first island.
+function markIslands(result) {
+  const count = result.contours.length
+  const outers = result.outers
+  if (!(outers > 0 && outers < count)) return
+  const ring = (pieces) => {
+    const points = []
+    for (const piece of pieces ?? []) points.push(piece[0], piece[1], ...cubicAt(piece, 0.5))
+    return points
+  }
+  const inside = (ring, x, y) => {
+    let winding = 0
+    const n = ring.length / 2
+    for (let k = 0; k < n; k += 1) {
+      const ax = ring[k * 2]
+      const ay = ring[k * 2 + 1]
+      const bx = ring[((k + 1) % n) * 2]
+      const by = ring[((k + 1) % n) * 2 + 1]
+      if ((ay <= y) === (by <= y)) continue
+      if (ax + ((y - ay) / (by - ay)) * (bx - ax) > x) winding += by > ay ? 1 : -1
+    }
+    return winding !== 0
+  }
+  const area = (ring) => {
+    let sum = 0
+    const n = ring.length / 2
+    for (let k = 0; k < n; k += 1) sum += ring[k * 2] * ring[((k + 1) % n) * 2 + 1] - ring[((k + 1) % n) * 2] * ring[k * 2 + 1]
+    return Math.abs(sum) / 2
+  }
+  const islands = new Set()
+  for (const side of [0, 1]) {
+    const rings = result.contours.map((contour) => ring(contour.masters[side]))
+    for (let index = 0; index < outers; index += 1) {
+      const own = rings[index]
+      if (own.length < 6 || area(own) < 1) continue
+      let sx = 0
+      let sy = 0
+      for (let k = 0; k < own.length; k += 2) { sx += own[k]; sy += own[k + 1] }
+      const x = sx / (own.length / 2)
+      const y = sy / (own.length / 2)
+      for (let hole = outers; hole < count; hole += 1) {
+        if (rings[hole].length >= 6 && area(rings[hole]) > area(own) && inside(rings[hole], x, y) && inside(own, x, y)) islands.add(index)
+      }
+    }
+  }
+  if (!islands.size) return
+  const order = [
+    ...result.contours.slice(0, outers).filter((_, index) => !islands.has(index)),
+    ...result.contours.slice(outers),
+    ...result.contours.slice(0, outers).filter((_, index) => islands.has(index))
+  ]
+  result.contours = order
+  result.outers = outers - islands.size
+  result.islands = count - islands.size
 }
 
 // What the overlays of a grid draw (options.debug), with the fonts in the

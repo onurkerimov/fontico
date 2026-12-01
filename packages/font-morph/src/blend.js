@@ -16,6 +16,7 @@ export function morphFramePaths(frame) {
     id: index,
     fillPath: glyph.fills.join(' '),
     holePath: glyph.holes.join(' '),
+    islandPath: (glyph.islands ?? []).join(' '),
     hasHoles: Boolean(glyph.holes.length)
   })).filter((glyph) => glyph.fillPath)
 }
@@ -37,6 +38,7 @@ export function morphFrameToSvg(frame, {
       `<rect x="0" y="0" width="${canvasSize}" height="${canvasSize}" fill="black"/>`,
       `<path d="${glyph.fillPath}" fill="white" fill-rule="nonzero" clip-rule="nonzero"/>`,
       `<path d="${glyph.holePath}" fill="black" fill-rule="nonzero" clip-rule="nonzero"/>`,
+      glyph.islandPath ? `<path d="${glyph.islandPath}" fill="white" fill-rule="nonzero" clip-rule="nonzero"/>` : '',
       `</mask></defs>`,
       `<path d="${glyph.fillPath}" fill="${fill}" fill-rule="nonzero" clip-rule="nonzero" mask="url(#${maskId})"/>`
     ].join('')

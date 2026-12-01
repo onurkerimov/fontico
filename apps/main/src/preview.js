@@ -101,6 +101,7 @@ const movePieces = (pieces, place) => pieces.map((piece) => [
 export function placePairMasters(glyph, placeA, placeB) {
   return {
     outers: glyph.outers ?? glyph.contours.length,
+    islands: glyph.islands ?? glyph.contours.length,
     contours: glyph.contours.map((contour) => ({
       from: movePieces(contour.masters[0], placeA),
       to: movePieces(contour.masters[1], placeB),
@@ -149,7 +150,8 @@ export function pairFrame(items, t) {
       glyphs.push({
         id,
         fillPath: paths.slice(0, item.placed.outers).join(' '),
-        holePath: paths.slice(item.placed.outers).join(' '),
+        holePath: paths.slice(item.placed.outers, item.placed.islands ?? paths.length).join(' '),
+        islandPath: paths.slice(item.placed.islands ?? paths.length).join(' '),
         bounds: boxOrNull(box)
       })
       morphed += 1
@@ -172,7 +174,7 @@ export function pairFrame(items, t) {
 export function pairFrameForSvg(frame) {
   return {
     glyphs: frame.glyphs.map((glyph) => {
-      if (!glyph.layers) return { fills: [glyph.fillPath], holes: glyph.holePath ? [glyph.holePath] : [] }
+      if (!glyph.layers) return { fills: [glyph.fillPath], holes: glyph.holePath ? [glyph.holePath] : [], islands: glyph.islandPath ? [glyph.islandPath] : [] }
       const layer = glyph.layers.reduce((best, candidate) => (candidate.opacity > best.opacity ? candidate : best))
       return { fills: [transformPath(layer.d, layer.place)], holes: [] }
     })

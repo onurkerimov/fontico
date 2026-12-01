@@ -576,7 +576,8 @@ function drawableGlyphs(glyphs) {
     .map((glyph, index) => ({
       id: glyph.id ?? index,
       fillPath: glyph.fillPath || glyph.d || '',
-      holePath: glyph.holePath || ''
+      holePath: glyph.holePath || '',
+      islandPath: glyph.islandPath || ''
     }))
     .filter((glyph) => glyph.fillPath)
 }
@@ -608,6 +609,7 @@ function GlyphPaths({ glyphs, maskPrefix }) {
               <rect x="0" y="0" width={canvasSize} height={canvasSize} fill="black" />
               <path d={glyph.fillPath} fill="white" fillRule="nonzero" clipRule="nonzero" />
               <path d={glyph.holePath} fill="black" fillRule="nonzero" clipRule="nonzero" />
+              {glyph.islandPath ? <path d={glyph.islandPath} fill="white" fillRule="nonzero" clipRule="nonzero" /> : null}
             </mask>
           )
         })}
