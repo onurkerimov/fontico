@@ -9,6 +9,7 @@ import {
   Download,
   Link,
   Palette,
+  RotateCcw,
   Share2,
   Shuffle,
   SlidersHorizontal,
@@ -77,8 +78,17 @@ const slotParams = { A: 'a', B: 'b', C: 'c', A2: 'a2', B2: 'b2' }
 // The slot whose family an extra slot can reuse at another weight ("@700").
 const slotBase = { C: 'A', A2: 'A', B2: 'B' }
 const anyConstraint = { category: 'all', trait: 'any' }
+// The colours of a fresh load (and of "Reset" in the menu): very light grey
+// text on black.
+const defaultPalette = {
+  bg: [0, 0, 0],
+  text: [237, 237, 237],
+  contrast: contrastRatio([0, 0, 0], [237, 237, 237]),
+  bgLuminance: 0,
+  textLuminance: 0
+}
 const defaultState = {
-  palette: createPalette({ minContrast: 6, preferDarkBackground: false }),
+  palette: defaultPalette,
   picks: { A: 'inter', B: 'playfair-display', C: 'space-mono', A2: 'roboto', B2: 'merriweather' },
   customText: '',
   composition: 50,
@@ -1606,6 +1616,10 @@ function App() {
     setPalette(createRandomPalette())
   }
 
+  function resetColors() {
+    setPalette(defaultPalette)
+  }
+
   function randomizeFonts() {
     setPicks((current) => ({ ...current, ...randomPicks(activeSlots, constraints) }))
     isScrubbingRef.current = false
@@ -1820,7 +1834,7 @@ function App() {
             ))}
             <span aria-hidden="true">fonts</span>
           </div>
-          <button type="button" className="tool-button" onClick={randomizeEverything} aria-label="Randomize all" title="Randomize colour and all fonts">
+          <button type="button" className="tool-button" onClick={randomizeFonts} aria-label="Randomize fonts" title="Randomize the fonts (each within its own filters)">
             <Dices size={17} />
           </button>
           <div className="menu-anchor" ref={menuRef}>
@@ -1842,7 +1856,22 @@ function App() {
                   <div className="menu-grid menu-grid-3">
                     <ActionButton icon={<Dices size={15} />} onClick={randomizeEverything}>All</ActionButton>
                     <ActionButton icon={<Palette size={15} />} onClick={randomizeColors} aria-label="Randomize color">Colour</ActionButton>
-                    <ActionButton icon={<Shuffle size={15} />} onClick={randomizeFonts} aria-label="Randomize fonts">Fonts</ActionButton>
+                    <ActionButton icon={<Shuffle size={15} />} onClick={randomizeFonts} aria-label="Randomize all fonts">Fonts</ActionButton>
+                  </div>
+                </section>
+                <section>
+                  <h2>Colour</h2>
+                  <div className="menu-grid menu-grid-2">
+                    <ActionButton icon={<Palette size={15} />} onClick={randomizeColors} aria-label="Random colours">Random</ActionButton>
+                    <ActionButton
+                      icon={<RotateCcw size={15} />}
+                      onClick={resetColors}
+                      disabled={toHex(palette.bg) === toHex(defaultPalette.bg) && toHex(palette.text) === toHex(defaultPalette.text)}
+                      aria-label="Reset colours"
+                      title="Back to light grey on black"
+                    >
+                      Reset
+                    </ActionButton>
                   </div>
                 </section>
                 <section>
