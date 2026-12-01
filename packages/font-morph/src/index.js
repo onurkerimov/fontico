@@ -1531,9 +1531,95 @@ export function buildGlyphMastersGrid(fonts, char, options = {}) {
   if (sides.every((side) => !side.d)) return { advances, contours: [] }
   if (sides.some((side) => !side.d)) return null
   try {
-    const reference = normalizeGlyph(sides[0].d)
+    const glyphs = sides.map((side) => normalizeGlyph(side.d))
+    const order = gridReferenceOrder(glyphs, options.gridReference)
+    if (order[0] !== 0) {
+      // Built with another font as the reference, then put back in the
+      // caller's order.
+      const built = buildGlyphMastersGridFrom(order.map((index) => glyphs[index]), order.map((index) => advances[index]), options)
+      if (!built) return null
+      const back = order.map((_, slot) => order.indexOf(slot))
+      return {
+        advances,
+        contours: built.contours.map((contour) => ({ ...contour, masters: back.map((at) => contour.masters[at]) }))
+      }
+    }
+    return buildGlyphMastersGridFrom(glyphs, advances, options)
+  } catch (error) {
+    options.onError?.(error)
+    return null
+  }
+}
+
+// Which font of a grid the others are paired with. Every pairing runs through
+// the reference, so two fonts that are alike but unlike the reference (the
+// two-storey a of two serifs against a single-storey sans a) blend with each
+// other through the reference's structure and pick up its cuts and retractions.
+// The reference is the font whose filled shape (each glyph stretched to the
+// same box) differs least from the others in all; the first font unless
+// another one is clearly closer to the rest. `forced` (an index) overrides.
+function gridReferenceOrder(glyphs, forced) {
+  const order = glyphs.map((_, index) => index)
+  let pick = 0
+  if (Number.isInteger(forced) && forced >= 0 && forced < glyphs.length) pick = forced
+  else if (forced !== 'first' && glyphs.length > 2) {
+    const masks = glyphs.map((glyph) => fillMask(glyph))
+    if (masks.every(Boolean)) {
+      const totals = masks.map((mask, i) => masks.reduce((sum, other, j) => sum + (i === j ? 0 : maskDistance(mask, other)), 0))
+      const best = totals.indexOf(Math.min(...totals))
+      if (totals[best] < totals[0] * 0.8) pick = best
+    }
+  }
+  if (pick) {
+    order.splice(pick, 1)
+    order.unshift(pick)
+  }
+  return order
+}
+
+const fillMaskSize = 40
+
+function fillMask(glyph) {
+  const records = flattenGlyphParts(glyph)
+  if (!records) return null
+  const rings = records.map((record) => record.contour.points).filter((points) => points?.length > 2)
+  if (!rings.length) return null
+  let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity
+  for (const ring of rings) for (const point of ring) {
+    x1 = Math.min(x1, point.x); y1 = Math.min(y1, point.y); x2 = Math.max(x2, point.x); y2 = Math.max(y2, point.y)
+  }
+  if (!(x2 - x1 > 1e-6 && y2 - y1 > 1e-6)) return null
+  const mask = new Uint8Array(fillMaskSize * fillMaskSize)
+  for (let row = 0; row < fillMaskSize; row += 1) {
+    const y = y1 + ((row + 0.5) / fillMaskSize) * (y2 - y1)
+    const crossings = []
+    for (const ring of rings) for (let k = 0; k < ring.length; k += 1) {
+      const a = ring[k]
+      const b = ring[(k + 1) % ring.length]
+      if ((a.y <= y) === (b.y <= y)) continue
+      crossings.push(a.x + ((y - a.y) / (b.y - a.y)) * (b.x - a.x))
+    }
+    crossings.sort((p, q) => p - q)
+    for (let k = 0; k + 1 < crossings.length; k += 2) {
+      const from = Math.max(0, Math.ceil(((crossings[k] - x1) / (x2 - x1)) * fillMaskSize - 0.5))
+      const to = Math.min(fillMaskSize - 1, Math.floor(((crossings[k + 1] - x1) / (x2 - x1)) * fillMaskSize - 0.5))
+      for (let column = from; column <= to; column += 1) mask[row * fillMaskSize + column] = 1
+    }
+  }
+  return mask
+}
+
+function maskDistance(a, b) {
+  let count = 0
+  for (let index = 0; index < a.length; index += 1) if (a[index] !== b[index]) count += 1
+  return count
+}
+
+function buildGlyphMastersGridFrom(glyphs, advances, options) {
+  try {
+    const reference = glyphs[0]
     const parts = [...reference.outers, ...reference.holes]
-    const others = sides.slice(1).map((side) => normalizeGlyph(side.d))
+    const others = glyphs.slice(1)
     const built = others.map((other) => buildCompoundGlyphInterpolator(reference, other, options))
     const pairings = built.map((pairing) => pairing.pairs)
     // Every pairing kept the contours of the reference as they are: the cuts
