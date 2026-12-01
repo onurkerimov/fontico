@@ -16,7 +16,7 @@ self.onmessage = (event) => {
       last = now
       self.postMessage({ type: 'progress', done, total })
     }
-    const result = masters.length === 4
+    const result = masters.length >= 3
       ? exportVariableFontGrid(masters, { ...options, onProgress })
       : exportVariableFont(masters[0], masters[1], { ...options, onProgress })
     self.postMessage({

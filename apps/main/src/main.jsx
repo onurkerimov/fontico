@@ -2,17 +2,18 @@ import React, { Component, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Check,
+  ChevronDown,
   Copy,
-  Download,
+  Crosshair,
   Dices,
-  ImageDown,
+  Download,
   Link,
   Palette,
   Share2,
   Shuffle,
   SlidersHorizontal,
   Sparkles,
-  Type
+  X
 } from 'lucide-react'
 import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
 import {
@@ -24,13 +25,12 @@ import {
   exportVariableFontGrid,
   fontVariationAxes,
   instanceFont,
-  leftAlignInset,
   morphFrameHasPaths,
   morphFramePaths,
   morphFrameToSvg,
   parseFont,
-  textMetrics,
-  textPath
+  textPath,
+  triangleWeights
 } from '@kerimov/font-morph'
 import { bundledGoogleFonts } from '../../../src/google-fonts-catalog'
 import './styles.css'
@@ -69,11 +69,17 @@ const skeletonAlignMethods = [
 ]
 const skeletonOverlayColors = { from: '#2f7bff', to: '#ff4d6d', pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
 const structurePalette = ['#2f7bff', '#ff8a00', '#12a150', '#ff4d6d', '#8b5cf6', '#00a7b5', '#c9a100', '#d6336c']
-const specimenBox = 880
+// Font slots: A and B always; C is the third font of the triangle; A2 and B2
+// are the far corners of the four-font pad.
+const slotsByMode = { 2: ['A', 'B'], 3: ['A', 'B', 'C'], 4: ['A', 'B', 'A2', 'B2'] }
+const slotNames = ['A', 'B', 'C', 'A2', 'B2']
+const slotParams = { A: 'a', B: 'b', C: 'c', A2: 'a2', B2: 'b2' }
+// The slot whose family an extra slot can reuse at another weight ("@700").
+const slotBase = { C: 'A', A2: 'A', B2: 'B' }
+const anyConstraint = { category: 'all', trait: 'any' }
 const defaultState = {
   palette: createPalette({ minContrast: 6, preferDarkBackground: false }),
-  fontA: 'inter',
-  fontB: 'playfair-display',
+  picks: { A: 'inter', B: 'playfair-display', C: 'space-mono', A2: 'roboto', B2: 'merriweather' },
   customText: '',
   composition: 50,
   skeletonOverlay: 'off',
@@ -81,17 +87,14 @@ const defaultState = {
   skeletonAlignMethod: 'closest',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
-    B: { category: 'Serif', trait: 'any' }
+    B: { category: 'Serif', trait: 'any' },
+    C: anyConstraint,
+    A2: anyConstraint,
+    B2: anyConstraint
   }
 }
 
 const fontMap = new Map(bundledGoogleFonts.map((font) => [font.id, font]))
-// Choices for the two extra fonts of the four-font mode: the most used ones.
-const gridFontOptions = bundledGoogleFonts
-  .filter((font) => font.directory && font.fileName && font.subsets?.includes('latin'))
-  .sort((a, b) => (a.popularity ?? 9999) - (b.popularity ?? 9999))
-  .slice(0, 250)
-  .sort((a, b) => a.family.localeCompare(b.family))
 // A corner of the four-font mode can be "the same family as A / B at another
 // weight": the value is then "@700" instead of a font id.
 const weightSteps = [100, 200, 300, 400, 500, 600, 700, 800, 900]
@@ -128,7 +131,7 @@ class AppErrorBoundary extends Component {
     if (this.state.error) {
       return (
         <main className="app error-app">
-          <section className="composition-stage">
+          <section>
             <div className="error-panel">
               <Sparkles size={22} />
               <h1>Interpolation reset needed</h1>
@@ -269,25 +272,18 @@ function createRandomPalette() {
   }
 }
 
-function randomFontPair(constraints) {
-  const fontA = randomItem(constrainedRandomFonts(constraints.A))
-  const fontBOptions = constrainedRandomFonts(constraints.B).filter((font) => font.id !== fontA.id)
-  const fontB = randomItem(fontBOptions.length ? fontBOptions : constrainedRandomFonts(constraints.B))
-
-  return {
-    fontA: fontA.id,
-    fontB: fontB.id
-  }
+function randomFontFor(constraint, exclude = []) {
+  const options = constrainedRandomFonts(constraint)
+  const fresh = options.filter((font) => !exclude.includes(font.id))
+  return randomItem(fresh.length ? fresh : options).id
 }
 
-function randomizeAll(constraints) {
-  const pair = randomFontPair(constraints)
-
-  return {
-    palette: createRandomPalette(),
-    ...pair,
-    composition: defaultState.composition
-  }
+// A new font for each of the given slots, each within its own constraint and
+// all different where the constraints allow.
+function randomPicks(slots, constraints) {
+  const next = {}
+  for (const slot of slots) next[slot] = randomFontFor(constraints[slot], Object.values(next))
+  return next
 }
 
 function encodeSkeletonAlign(align) {
@@ -299,14 +295,41 @@ function decodeSkeletonAlign(value) {
   return Object.fromEntries(skeletonAlignOptions.map((option) => [option.value, codes.includes(option.code)]))
 }
 
-function encodeState({ palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod, grid }) {
+function clampPercent(value) {
+  return Math.max(0, Math.min(100, Math.round(Number(value) || 0)))
+}
+
+// Three fonts: x is the share of B, y the share of C, and x + y <= 100.
+function normalizePosition(mode, x, y) {
+  const cy = clampPercent(y)
+  const cx = clampPercent(x)
+  return mode === 3 ? { x: Math.min(cx, 100 - cy), y: cy } : { x: cx, y: cy }
+}
+
+// Share of each active font at a position, as fractions that sum to 1.
+function slotShares(mode, x, y) {
+  const fx = x / 100
+  const fy = y / 100
+  if (mode === 3) {
+    const [a, b, c] = triangleWeights(fx, fy)
+    return { A: a, B: b, C: c }
+  }
+  if (mode === 4) return { A: (1 - fx) * (1 - fy), B: fx * (1 - fy), A2: (1 - fx) * fy, B2: fx * fy }
+  return { A: 1 - fx, B: fx }
+}
+
+// URL: bg fg a b mix [text overlay align alignby], then with three fonts
+// fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
+// fonts=4 a2 b2 mix2. A slot's constraint is written only when it is not the
+// default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
+function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
-  params.set('a', fontA)
-  params.set('b', fontB)
+  params.set('a', picks.A)
+  params.set('b', picks.B)
   if (customText.trim()) params.set('text', customText.trim())
-  params.set('mix', String(composition))
+  params.set('mix', String(position.x))
   if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
   }
@@ -314,16 +337,16 @@ function encodeState({ palette, fontA, fontB, customText, composition, constrain
     params.set('align', encodeSkeletonAlign(skeletonAlign))
     if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
   }
-  if (grid?.on) {
-    params.set('fonts', '4')
-    params.set('a2', grid.a2)
-    params.set('b2', grid.b2)
-    params.set('mix2', String(grid.mix2))
+  if (mode !== 2) {
+    params.set('fonts', String(mode))
+    for (const slot of slotsByMode[mode].slice(2)) params.set(slotParams[slot], picks[slot])
+    params.set('mix2', String(position.y))
   }
-  params.set('ac', constraints.A.category)
-  params.set('at', constraints.A.trait)
-  params.set('bc', constraints.B.category)
-  params.set('bt', constraints.B.trait)
+  for (const slot of slotsByMode[mode]) {
+    const fallback = defaultState.constraints[slot]
+    if (constraints[slot].category !== fallback.category) params.set(`${slotParams[slot]}c`, constraints[slot].category)
+    if (constraints[slot].trait !== fallback.trait) params.set(`${slotParams[slot]}t`, constraints[slot].trait)
+  }
   return params.toString()
 }
 
@@ -346,7 +369,7 @@ function decodeTrait(value, fallback) {
 
 function decodeComposition(value, fallback) {
   const parsed = Number(value)
-  if (!Number.isFinite(parsed)) return fallback
+  if (value === null || value === '' || !Number.isFinite(parsed)) return fallback
   return Math.max(0, Math.min(100, Math.round(parsed)))
 }
 
@@ -358,21 +381,32 @@ function normalizeCustomTextInput(value) {
   return (value ?? '').replace(/\s+/g, ' ').slice(0, 48)
 }
 
-function clampComposition(value) {
-  return Math.max(0, Math.min(100, Math.round(Number(value) || 0)))
-}
 
 function decodeOption(value, options, fallback) {
   return options.some((option) => option.value === value) ? value : fallback
 }
 
-function decodeInitialState() {
+// `previous` (the state on screen) fills in what the URL leaves out when
+// moving through history: the fonts and constraints of slots not in use.
+function decodeState(previous = null) {
   const params = new URLSearchParams(window.location.search)
   const bg = decodeHexColor(params.get('bg'))
   const text = decodeHexColor(params.get('fg'))
-  const fontA = fontMap.has(params.get('a')) ? params.get('a') : defaultState.fontA
-  const fontB = fontMap.has(params.get('b')) ? params.get('b') : defaultState.fontB
-  const composition = decodeComposition(params.get('mix'), defaultState.composition)
+  const mode = params.get('fonts') === '4' ? 4 : params.get('fonts') === '3' ? 3 : 2
+  const picks = {}
+  const constraints = {}
+  for (const slot of slotNames) {
+    const value = params.get(slotParams[slot])
+    const valid = fontMap.has(value) || (slotBase[slot] && cornerWeight(value) !== null)
+    picks[slot] = valid ? value : previous?.picks[slot] ?? defaultState.picks[slot]
+    const fallback = slotsByMode[mode].includes(slot)
+      ? defaultState.constraints[slot]
+      : previous?.constraints[slot] ?? defaultState.constraints[slot]
+    constraints[slot] = {
+      category: decodeCategory(params.get(`${slotParams[slot]}c`), fallback.category),
+      trait: decodeTrait(params.get(`${slotParams[slot]}t`), fallback.trait)
+    }
+  }
 
   return {
     palette: bg && text
@@ -383,30 +417,19 @@ function decodeInitialState() {
           bgLuminance: 0,
           textLuminance: 0
         }
-      : defaultState.palette,
-    fontA,
-    fontB,
+      : previous?.palette ?? defaultState.palette,
+    mode,
+    picks,
     customText: decodeCustomText(params.get('text')),
-    composition,
+    position: normalizePosition(
+      mode,
+      decodeComposition(params.get('mix'), defaultState.composition),
+      decodeComposition(params.get('mix2'), mode === 2 ? previous?.position.y ?? 0 : 0)
+    ),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
-    grid: {
-      on: params.get('fonts') === '4',
-      a2: fontMap.has(params.get('a2')) || cornerWeight(params.get('a2')) ? params.get('a2') : 'roboto',
-      b2: fontMap.has(params.get('b2')) || cornerWeight(params.get('b2')) ? params.get('b2') : 'merriweather',
-      mix2: decodeComposition(params.get('mix2'), 0)
-    },
-    constraints: {
-      A: {
-        category: decodeCategory(params.get('ac'), defaultState.constraints.A.category),
-        trait: decodeTrait(params.get('at'), defaultState.constraints.A.trait)
-      },
-      B: {
-        category: decodeCategory(params.get('bc'), defaultState.constraints.B.category),
-        trait: decodeTrait(params.get('bt'), defaultState.constraints.B.trait)
-      }
-    }
+    constraints
   }
 }
 
@@ -455,8 +478,24 @@ async function svgToImage(svg) {
   })
 }
 
-async function makeShareImage({ palette, frame, activeFontA, activeFontB, composition }) {
-  if (!frame) return ''
+function escapeXml(value) {
+  return String(value).replace(/[&<>"]/g, (char) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[char])
+}
+
+// A square SVG of a three- or four-font blend ({ glyphs, viewBox }).
+function blendToSvg(view, { fill, background, title }) {
+  const [x, y, width, height] = view.viewBox.split(' ').map(Number)
+  const size = Math.max(width, height) * 1.1
+  const box = [x + width / 2 - size / 2, y + height / 2 - size / 2, size, size].map((value) => Number(value.toFixed(2)))
+  const paths = view.glyphs.map((glyph) => `<path d="${glyph.d}" transform="translate(${glyph.x} 0)"/>`).join('')
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box.join(' ')}" width="1000" height="1000">` +
+    `<title>${escapeXml(title)}</title>` +
+    `<rect x="${box[0]}" y="${box[1]}" width="${size}" height="${size}" fill="${background}"/>` +
+    `<g fill="${fill}" fill-rule="nonzero">${paths}</g></svg>`
+}
+
+async function makeShareImage({ palette, svg, lines }) {
+  if (!svg) return ''
 
   const { background, foreground } = textPalette(palette)
   const canvas = document.createElement('canvas')
@@ -464,11 +503,6 @@ async function makeShareImage({ palette, frame, activeFontA, activeFontB, compos
   if (!ctx) return ''
   const width = 1200
   const height = 630
-  const svg = morphFrameToSvg(frame, {
-    fill: toHex(foreground),
-    background: toHex(background),
-    title: `${100 - composition}% ${activeFontA.family} / ${composition}% ${activeFontB.family}`
-  })
   const image = await svgToImage(svg)
 
   canvas.width = width
@@ -482,11 +516,11 @@ async function makeShareImage({ palette, frame, activeFontA, activeFontB, compos
   ctx.globalAlpha = 1
   ctx.font = '700 24px Inter, ui-sans-serif, system-ui, sans-serif'
   ctx.fillText('Fontico interpolation', 740, 138)
-  ctx.font = '800 58px Inter, ui-sans-serif, system-ui, sans-serif'
-  ctx.fillText(`${100 - composition}% ${activeFontA.family}`, 740, 282)
-  ctx.fillText(`${composition}% ${activeFontB.family}`, 740, 352)
+  const size = lines.length > 2 ? 40 : 58
+  ctx.font = `800 ${size}px Inter, ui-sans-serif, system-ui, sans-serif`
+  lines.forEach((line, index) => ctx.fillText(line, 740, 282 + index * size * 1.2, 420))
   ctx.font = '700 22px Inter, ui-sans-serif, system-ui, sans-serif'
-  ctx.fillText(`${pointMapping} / ${toHex(background)} / ${toHex(foreground)}`, 740, 520)
+  ctx.fillText(`${pointMapping} / ${toHex(background)} / ${toHex(foreground)}`, 740, 540)
 
   return canvas.toDataURL('image/png')
 }
@@ -844,107 +878,260 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
   )
 }
 
-function FontSelect({ label, slot, value, constraint, onSelect, onConstraint, loading }) {
-  const selectedFont = fontMap.get(value)
-  const constrainedOptions = constrainedFonts(constraint)
-  const options = selectedFont && !constrainedOptions.some((font) => font.id === selectedFont.id)
-    ? [selectedFont, ...constrainedOptions.slice(0, 179)]
-    : constrainedOptions.slice(0, 180)
+// Weights the loaded font can be pinned at, other than its default.
+function weightOptions(loaded) {
+  const axis = loaded?.font ? fontVariationAxes(loaded.font).find((candidate) => candidate.tag === 'wght') : null
+  if (!axis) return []
+  return weightSteps.filter((weight) => weight >= axis.min && weight <= axis.max && weight !== axis.default)
+}
+
+// value: a font id (then `loaded` is that font once fetched) or "@700" (then
+// the slot is `base` pinned at that weight).
+function resolveCorner(value, base, loaded) {
+  const weight = cornerWeight(value)
+  if (weight === null) return loaded?.id === value ? loaded : null
+  if (!base?.font) return null
+  const variable = weightOptions(base).length > 0
+  return {
+    id: `${base.id}${value}`,
+    family: variable ? `${base.family} ${weight}` : base.family,
+    font: variable ? instanceFont(base.font, { wght: weight }) : base.font,
+    weight: variable ? weight : null
+  }
+}
+
+const pickerLimit = 80
+
+// Fonts for the open picker: within the slot's constraint, narrowed by the
+// search; when the constraint leaves nothing, the search runs over everything.
+function searchFonts(query, constraint) {
+  const needle = query.trim().toLowerCase()
+  const match = (list) => {
+    if (!needle) return list
+    const found = list.filter((font) => font.family.toLowerCase().includes(needle))
+    const starts = (font) => (font.family.toLowerCase().startsWith(needle) ? 0 : 1)
+    return found.sort((a, b) => starts(a) - starts(b) || (a.popularity ?? 9999) - (b.popularity ?? 9999))
+  }
+  const inside = fonts.filter((font) => (
+    (constraint.category === 'all' || font.category === constraint.category) && matchesTrait(font, constraint.trait)
+  ))
+  const byPopularity = (list) => [...list].sort((a, b) => (a.popularity ?? 9999) - (b.popularity ?? 9999))
+  const results = match(byPopularity(inside))
+  if (results.length || !needle) return { results: results.slice(0, pickerLimit), outside: false }
+  return { results: match(byPopularity(fonts)).slice(0, pickerLimit), outside: true }
+}
+
+// One font of the blend: its sample, and under it the name (which is the
+// picker), a dice and the font's share. Clicking the name turns it into a
+// search field with the category / trait filters and the matching fonts.
+function FontSlot({
+  slot, family, sample, share, value, constraint, align, drop, loading, weightBase,
+  open, onOpen, onPick, onConstraint, onDice
+}) {
+  const rootRef = useRef(null)
+  const inputRef = useRef(null)
+  const listRef = useRef(null)
+  const [query, setQuery] = useState('')
+  const [active, setActive] = useState(0)
+  const { results, outside } = useMemo(
+    () => (open ? searchFonts(query, constraint) : { results: [], outside: false }),
+    [open, query, constraint]
+  )
+  const weights = weightBase?.weights ?? []
+  const chosenWeight = cornerWeight(value)
+  const listId = `font-list-${slot}`
+
+  useEffect(() => {
+    if (!open) return undefined
+    setQuery('')
+    setActive(0)
+    inputRef.current?.focus()
+    const onPointerDown = (event) => {
+      if (!rootRef.current?.contains(event.target)) onOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    return () => document.removeEventListener('pointerdown', onPointerDown)
+  }, [open])
+
+  useEffect(() => {
+    listRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: 'nearest' })
+  }, [active, results])
+
+  function choose(next) {
+    onPick(next)
+    onOpen(false)
+  }
+
+  function handleKeyDown(event) {
+    if (event.key === 'Escape') {
+      event.preventDefault()
+      onOpen(false)
+    } else if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      if (!results.length) return
+      const step = event.key === 'ArrowDown' ? 1 : -1
+      setActive((current) => (current + step + results.length) % results.length)
+    } else if (event.key === 'Enter') {
+      event.preventDefault()
+      if (results[active]) choose(results[active].id)
+    }
+  }
 
   return (
-    <section className="control-group">
-      <div className="group-heading">
-        <span>{label}</span>
+    <div ref={rootRef} className={`slot slot-${align}${open ? ' slot-open' : ''}`} style={{ '--share': share }}>
+      <button type="button" className="slot-sample" tabIndex="-1" aria-hidden="true" onClick={() => onOpen(!open)}>
+        {sample ? (
+          <svg viewBox={sample.viewBox} preserveAspectRatio={`${align === 'left' ? 'xMin' : align === 'right' ? 'xMax' : 'xMid'}YMid meet`}>
+            <GlyphPaths glyphs={sample.glyphs} maskPrefix={`fontico-sample-${slot}`} />
+          </svg>
+        ) : <span className="slot-sample-wait">{loading ? '···' : ''}</span>}
+      </button>
+      <div className="slot-line">
+        {open ? (
+          <input
+            ref={inputRef}
+            className="slot-search"
+            type="text"
+            role="combobox"
+            aria-label={`Search fonts for font ${slot}`}
+            aria-expanded="true"
+            aria-controls={listId}
+            aria-activedescendant={results[active] ? `${listId}-${results[active].id}` : undefined}
+            autoComplete="off"
+            spellCheck="false"
+            placeholder={family}
+            value={query}
+            onChange={(event) => {
+              setQuery(event.target.value)
+              setActive(0)
+            }}
+            onKeyDown={handleKeyDown}
+          />
+        ) : (
+          <button
+            type="button"
+            className="slot-name"
+            aria-haspopup="listbox"
+            aria-label={`Font ${slot}: ${family}. Change font`}
+            title="Change font"
+            onClick={() => onOpen(true)}
+          >
+            <span>{family}</span>
+            <ChevronDown size={12} aria-hidden="true" />
+          </button>
+        )}
+        <button type="button" className="slot-dice" aria-label={`Random font ${slot}`} title="Random font (within this slot's filters)" onClick={onDice}>
+          <Dices size={15} />
+        </button>
+        <strong className="slot-share" aria-label={`${Math.round(share * 100)} percent`}>{Math.round(share * 100)}%</strong>
       </div>
-      <label>
-        <span>Category</span>
-        <select
-          value={constraint.category}
-          onChange={(event) => onConstraint(slot, { ...constraint, category: event.target.value })}
-        >
-          <option value="all">All categories</option>
-          {categoryOrder.map((category) => (
-            <option key={category} value={category}>{category}</option>
-          ))}
-        </select>
-      </label>
-      <label>
-        <span>Trait</span>
-        <select
-          value={constraint.trait}
-          onChange={(event) => onConstraint(slot, { ...constraint, trait: event.target.value })}
-        >
-          {traitOptions.map((trait) => (
-            <option key={trait.value} value={trait.value}>{trait.label}</option>
-          ))}
-        </select>
-      </label>
-      <label>
-        <span>{loading ? 'Loading outline...' : 'Font'}</span>
-        <select value={value} onChange={(event) => onSelect(event.target.value)}>
-          {options.map((font) => (
-            <option key={font.id} value={font.id}>
-              {font.family} - {font.category}
-            </option>
-          ))}
-        </select>
-      </label>
-    </section>
+      {open ? (
+        <div className={`picker picker-${drop}`}>
+          <div className="picker-filters">
+            <select
+              aria-label={`Category for font ${slot}`}
+              value={constraint.category}
+              onChange={(event) => onConstraint({ ...constraint, category: event.target.value })}
+            >
+              <option value="all">Any category</option>
+              {categoryOrder.map((category) => (
+                <option key={category} value={category}>{category}</option>
+              ))}
+            </select>
+            <select
+              aria-label={`Trait for font ${slot}`}
+              value={constraint.trait}
+              onChange={(event) => onConstraint({ ...constraint, trait: event.target.value })}
+            >
+              {traitOptions.map((trait) => (
+                <option key={trait.value} value={trait.value}>{trait.label}</option>
+              ))}
+            </select>
+          </div>
+          {weights.length || chosenWeight !== null ? (
+            <div className="picker-weights" role="group" aria-label={`${weightBase.family} at another weight`}>
+              <span>{weightBase.family} at</span>
+              {weights.map((weight) => (
+                <button
+                  key={weight}
+                  type="button"
+                  className={chosenWeight === weight ? 'active' : ''}
+                  aria-pressed={chosenWeight === weight}
+                  onClick={() => choose(`@${weight}`)}
+                >
+                  {weight}
+                </button>
+              ))}
+              {chosenWeight !== null && !weights.includes(chosenWeight) ? <em>{chosenWeight} not available</em> : null}
+            </div>
+          ) : null}
+          {outside ? <p className="picker-note">Nothing within the filters. From all fonts:</p> : null}
+          <ul ref={listRef} id={listId} className="picker-list" role="listbox" aria-label={`Fonts for font ${slot}`}>
+            {results.map((font, index) => (
+              <li
+                key={font.id}
+                id={`${listId}-${font.id}`}
+                role="option"
+                aria-selected={index === active}
+                className={font.id === value ? 'current' : ''}
+                onPointerMove={() => setActive(index)}
+                onPointerDown={(event) => event.preventDefault()}
+                onClick={() => choose(font.id)}
+              >
+                <span>{font.family}</span>
+                <small>{font.category}</small>
+              </li>
+            ))}
+            {!results.length ? <li className="picker-empty" role="presentation">No fonts found</li> : null}
+          </ul>
+        </div>
+      ) : null}
+    </div>
   )
 }
 
-const xyPadSnapPoints = [0, 25, 50, 75, 100]
+const padSnapPoints = [0, 25, 50, 75, 100]
+// Triangle snap points as [x, y]: the vertices, edge midpoints and centroid.
+const triangleSnapPoints = [[0, 0], [100, 0], [0, 100], [50, 0], [0, 50], [50, 50], [33, 33]]
+const padCenter = { square: [50, 50], triangle: [33, 33] }
 
 function snapPadValue(value) {
-  const near = xyPadSnapPoints.find((point) => Math.abs(point - value) <= 2)
+  const near = padSnapPoints.find((point) => Math.abs(point - value) <= 2)
   return near ?? value
 }
 
-// A sample word blended at one point of the design space, with the glyphs
-// placed side by side as the engine lays them out.
-function PadSample({ masters, point, viewBox, className }) {
-  const blended = useMemo(() => {
-    if (!masters) return null
-    try {
-      return blendTextMasters(masters, point)
-    } catch {
-      return null
-    }
-  }, [masters, point[0], point[1]])
-  if (!blended || !viewBox) return null
-  return (
-    <svg className={className} viewBox={viewBox} preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-      {blended.glyphs.map((glyph, index) => (
-        <path key={index} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
-      ))}
-    </svg>
-  )
+function snapTriangle(x, y) {
+  const near = triangleSnapPoints.find(([px, py]) => Math.abs(px - x) + Math.abs(py - y) <= 4)
+  return near ?? [x, y]
 }
 
-// Four-font design space: font A bottom-left, B bottom-right, A2 top-left,
-// B2 top-right. x is axis 1 (A → B), y is axis 2 (A → A2).
-function XYPad({ x, y, corners, masters, viewBox, onMove, onStart, onCommit }) {
+// The two-dimensional blend control, drawn around the blended text.
+// square: four fonts, A bottom-left, B bottom-right, A2 top-left, B2 top-right;
+//   x is axis 1 (A → B), y is axis 2 (A → A2).
+// triangle: three fonts, A bottom-left, B bottom-right, C top; x is the share
+//   of B and y the share of C (x + y <= 100), so the puck sits at
+//   (x + y / 2, y) on screen.
+function PadField({ shape, x, y, shares, label, onMove, onStart, onCommit, children }) {
   const fieldRef = useRef(null)
   const draggingRef = useRef(false)
-  const fx = x / 100
-  const fy = y / 100
-  const weights = {
-    a: (1 - fx) * (1 - fy),
-    b: fx * (1 - fy),
-    a2: (1 - fx) * fy,
-    b2: fx * fy
-  }
+  const triangle = shape === 'triangle'
+  const puckX = triangle ? x + y / 2 : x
 
   function pointFromEvent(event) {
     const rect = fieldRef.current.getBoundingClientRect()
-    const px = Math.min(Math.max((event.clientX - rect.left) / rect.width, 0), 1) * 100
-    const py = Math.min(Math.max(1 - (event.clientY - rect.top) / rect.height, 0), 1) * 100
-    return [snapPadValue(Math.round(px)), snapPadValue(Math.round(py))]
+    const u = Math.min(Math.max((event.clientX - rect.left) / rect.width, 0), 1) * 100
+    const v = Math.min(Math.max(1 - (event.clientY - rect.top) / rect.height, 0), 1) * 100
+    if (!triangle) return [snapPadValue(Math.round(u)), snapPadValue(Math.round(v))]
+    // Outside the triangle the puck stays on the nearest edge at that height.
+    const cy = Math.round(v)
+    const cx = Math.round(Math.min(Math.max(u - v / 2, 0), 100 - cy))
+    return snapTriangle(Math.min(cx, 100 - cy), cy)
   }
 
   function handlePointerDown(event) {
     if (event.button !== 0) return
     event.preventDefault()
+    fieldRef.current.focus({ preventScroll: true })
     fieldRef.current.setPointerCapture(event.pointerId)
     draggingRef.current = true
     onStart()
@@ -968,58 +1155,61 @@ function XYPad({ x, y, corners, masters, viewBox, onMove, onStart, onCommit }) {
     const move = moves[event.key]
     if (!move) return
     event.preventDefault()
-    const clamp = (value) => Math.min(Math.max(value, 0), 100)
-    onMove(clamp(x + move[0]), clamp(y + move[1]))
+    const clamp = (value, max = 100) => Math.min(Math.max(value, 0), max)
+    if (triangle) {
+      // Arrows move the puck on screen: up and down keep it at the same
+      // horizontal place, trading A and B equally for C.
+      const nextY = clamp(y + move[1])
+      const nextX = clamp(Math.round(puckX + move[0] - nextY / 2), 100 - nextY)
+      onMove(nextX, nextY)
+    } else {
+      onMove(clamp(x + move[0]), clamp(y + move[1]))
+    }
+    onCommit()
+  }
+
+  function center() {
+    onMove(...padCenter[shape])
     onCommit()
   }
 
   return (
-    <div className="xy-pad">
-      <div
-        ref={fieldRef}
-        className="xy-pad-field"
-        role="slider"
-        tabIndex="0"
-        aria-label="Four-font blend"
-        aria-valuetext={`Axis 1 ${x}%, axis 2 ${y}%`}
-        onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={endDrag}
-        onPointerCancel={endDrag}
-        onLostPointerCapture={endDrag}
-        onKeyDown={handleKeyDown}
-        onDoubleClick={() => {
-          onMove(50, 50)
-          onCommit()
-        }}
-        style={{ '--pad-x': `${x}%`, '--pad-y': `${100 - y}%` }}
-      >
-        <span className="xy-pad-axis xy-pad-axis-x" aria-hidden="true" />
-        <span className="xy-pad-axis xy-pad-axis-y" aria-hidden="true" />
-        {corners.map((corner) => {
-          const share = Math.round(weights[corner.key] * 100)
-          return (
-            <div key={corner.key} className={`xy-pad-corner xy-pad-corner-${corner.key}`} style={{ '--share': weights[corner.key] }}>
-              <PadSample className="xy-pad-corner-sample" masters={masters} point={corner.point} viewBox={viewBox} />
-              <span className="xy-pad-corner-name">{corner.family}</span>
-              <strong className="xy-pad-corner-share">{share}%</strong>
-            </div>
-          )
-        })}
-        <div className="xy-pad-puck" aria-hidden="true">
-          <PadSample className="xy-pad-puck-sample" masters={masters} point={[fx, fy]} viewBox={viewBox} />
-        </div>
-      </div>
-      <div className="xy-pad-readout">
-        <span>Axis 1 <strong>{x}%</strong></span>
-        <span>Axis 2 <strong>{y}%</strong></span>
-        <button type="button" onClick={() => { onMove(50, 50); onCommit() }}>Center</button>
-      </div>
+    <div
+      ref={fieldRef}
+      className={`blend-field pad pad-${shape}`}
+      role="slider"
+      tabIndex="0"
+      aria-label={label}
+      aria-valuetext={shares}
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onLostPointerCapture={endDrag}
+      onKeyDown={handleKeyDown}
+      onDoubleClick={center}
+      style={{ '--pad-x': `${puckX}%`, '--pad-y': `${100 - y}%` }}
+    >
+      {triangle ? (
+        <svg className="pad-lines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+          <polygon points="50,0 0,100 100,100" />
+          <line className="pad-spoke" x1={puckX} y1={100 - y} x2="0" y2="100" />
+          <line className="pad-spoke" x1={puckX} y1={100 - y} x2="100" y2="100" />
+          <line className="pad-spoke" x1={puckX} y1={100 - y} x2="50" y2="0" />
+        </svg>
+      ) : (
+        <>
+          <span className="pad-axis pad-axis-x" aria-hidden="true" />
+          <span className="pad-axis pad-axis-y" aria-hidden="true" />
+        </>
+      )}
+      {children}
+      <span className="pad-puck" aria-hidden="true" />
     </div>
   )
 }
 
-function ActionButton({ copied, icon, copiedIcon = <Check size={16} />, children, ...props }) {
+function ActionButton({ copied, icon, copiedIcon = <Check size={15} />, children, ...props }) {
   return (
     <button className="action-button" type="button" {...props}>
       {copied ? copiedIcon : icon}
@@ -1028,49 +1218,32 @@ function ActionButton({ copied, icon, copiedIcon = <Check size={16} />, children
   )
 }
 
-// Weights the loaded font can be pinned at, other than its default.
-function weightOptions(loaded) {
-  const axis = loaded?.font ? fontVariationAxes(loaded.font).find((candidate) => candidate.tag === 'wght') : null
-  if (!axis) return []
-  return weightSteps.filter((weight) => weight >= axis.min && weight <= axis.max && weight !== axis.default)
-}
-
-// value: a font id (then `loaded` is that font once fetched) or "@700" (then
-// the corner is `base` pinned at that weight).
-function resolveCorner(value, base, loaded) {
-  const weight = cornerWeight(value)
-  if (weight === null) return loaded?.id === value ? loaded : null
-  if (!base?.font) return null
-  const variable = weightOptions(base).length > 0
-  return {
-    id: `${base.id}${value}`,
-    family: variable ? `${base.family} ${weight}` : base.family,
-    font: variable ? instanceFont(base.font, { wght: weight }) : base.font,
-    weight: variable ? weight : null
-  }
+function glyphBlendBounds(blended) {
+  return mergeBounds(blended.glyphs.map((glyph) => {
+    const own = pathBounds(glyph.d)
+    return own ? { x1: own.x1 + glyph.x, y1: own.y1, x2: own.x2 + glyph.x, y2: own.y2 } : null
+  }))
 }
 
 function App() {
-  const initial = useMemo(decodeInitialState, [])
+  const initial = useMemo(() => decodeState(), [])
   const [palette, setPalette] = useState(initial.palette)
-  const [fontA, setFontA] = useState(initial.fontA)
-  const [fontB, setFontB] = useState(initial.fontB)
+  const [mode, setMode] = useState(initial.mode)
+  const [picks, setPicks] = useState(initial.picks)
   const [customText, setCustomText] = useState(initial.customText)
-  const [composition, setComposition] = useState(initial.composition)
-  const [liveComposition, setLiveComposition] = useState(initial.composition)
-  const [isScrubbing, setIsScrubbing] = useState(false)
+  // Where the blend is: x is the slider / axis 1 / share of B, y is axis 2 /
+  // share of C. `live` follows the pointer; `position` is what the URL holds.
+  const [position, setPosition] = useState(initial.position)
+  const [live, setLive] = useState(initial.position)
   const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
-  // Four-font mode: fonts A2 and B2 sit at the far end of a second axis.
-  const [grid, setGrid] = useState(initial.grid)
-  const [loadedGrid, setLoadedGrid] = useState({ a2: null, b2: null })
   const [constraints, setConstraints] = useState(initial.constraints)
   const skipHistoryPushRef = useRef(true)
   const lastHistoryPushRef = useRef(0)
-  const [loadedA, setLoadedA] = useState(null)
-  const [loadedB, setLoadedB] = useState(null)
-  const [loading, setLoading] = useState({ A: false, B: false })
+  // Fetched fonts by slot; one is current when its id is the slot's pick.
+  const [loaded, setLoaded] = useState({})
+  const [failed, setFailed] = useState({})
   const [interpolatorState, setInterpolatorState] = useState({
     interpolator: null,
     diagnostics: null,
@@ -1080,132 +1253,89 @@ function App() {
   const [messages, setMessages] = useState([])
   const [copiedLink, setCopiedLink] = useState(false)
   const [copiedCss, setCopiedCss] = useState(false)
-  const [imageUrl, setImageUrl] = useState('')
+  const [openSlot, setOpenSlot] = useState(null)
+  const [menuOpen, setMenuOpen] = useState(false)
+  const menuRef = useRef(null)
   const downloadRef = useRef(null)
   // The variable font is built in a worker: { busy, done, total }.
   const [fontExport, setFontExport] = useState({ busy: false, done: 0, total: 0 })
   const exportWorkerRef = useRef(null)
-  const liveCompositionRef = useRef(initial.composition)
+  const liveRef = useRef(initial.position)
   const isScrubbingRef = useRef(false)
+  const stateRef = useRef(null)
+  stateRef.current = { palette, picks, constraints, position }
 
-  const activeFontA = fontMap.get(fontA) ?? fontMap.get(defaultState.fontA)
-  const activeFontB = fontMap.get(fontB) ?? fontMap.get(defaultState.fontB)
+  const activeSlots = slotsByMode[mode]
+  const activeFontA = fontMap.get(picks.A) ?? fontMap.get(defaultState.picks.A)
+  const activeFontB = fontMap.get(picks.B) ?? fontMap.get(defaultState.picks.B)
   const previewPalette = textPalette(palette)
-  const morphAmount = liveComposition
+  const morphAmount = live.x
   const jointFontName = useMemo(() => makeJointFontName(activeFontA, activeFontB), [activeFontA, activeFontB])
   const previewText = customText.trim()
   const compositionText = previewText || jointFontName
-  const originalTextA = previewText || activeFontA.family
-  const originalTextB = previewText || activeFontB.family
-  const specimenScales = useMemo(() => {
-    if (loadedA?.id !== fontA || loadedB?.id !== fontB) return null
+  const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
 
-    const originalA = textMetrics(loadedA.font, originalTextA)
-    const centerA = textMetrics(loadedA.font, compositionText)
-    const centerB = textMetrics(loadedB.font, compositionText)
-    const originalB = textMetrics(loadedB.font, originalTextB)
-    const centerMetrics = [centerA, centerB].filter(Boolean)
-
-    if (!centerMetrics.length) return null
-
-    const centerHeight = Math.max(...centerMetrics.map((metric) => metric.height), 1)
-    const centerWidth = Math.max(...centerMetrics.map((metric) => metric.width), 1)
-    const availableWidth = canvasSize - leftAlignInset
-    const centerScale = Math.min(specimenBox / centerHeight, availableWidth / centerWidth)
-    const fitOriginal = (metric) => {
-      if (!metric) return centerScale
-      return Math.min(centerScale, specimenBox / metric.height, availableWidth / metric.width)
-    }
-
-    return {
-      center: centerScale,
-      originalA: fitOriginal(originalA),
-      originalB: fitOriginal(originalB)
-    }
-  }, [compositionText, fontA, fontB, loadedA, loadedB, originalTextA, originalTextB])
-  const shareUrl = `${window.location.origin}${window.location.pathname}?${encodeState({
-    palette,
-    fontA,
-    fontB,
-    customText,
-    composition,
-    constraints,
-    skeletonOverlay,
-    skeletonAlign,
-    skeletonAlignMethod,
-    grid
-  })}`
-  const css = `--composition-bg: ${toHex(previewPalette.background)};
---composition-text: ${toHex(previewPalette.foreground)};
---composition-font-a: "${activeFontA.family}";
---composition-font-b: "${activeFontB.family}";
---composition-a-percent: ${100 - composition};
---composition-b-percent: ${composition};
---composition-morph-amount: ${composition};
---composition-mapper: ${pointMapping};`
-  const tweetText = `${100 - composition}% ${activeFontA.family} / ${composition}% ${activeFontB.family}`
+  const loadedA = loaded.A?.id === picks.A ? loaded.A : null
+  const loadedB = loaded.B?.id === picks.B ? loaded.B : null
+  // The extra slots: a font of their own, or font A / B at another weight.
+  const resolvedC = useMemo(() => resolveCorner(picks.C, loadedA, loaded.C), [picks.C, loadedA, loaded.C])
+  const resolvedA2 = useMemo(() => resolveCorner(picks.A2, loadedA, loaded.A2), [picks.A2, loadedA, loaded.A2])
+  const resolvedB2 = useMemo(() => resolveCorner(picks.B2, loadedB, loaded.B2), [picks.B2, loadedB, loaded.B2])
+  const resolved = { A: loadedA, B: loadedB, C: resolvedC, A2: resolvedA2, B2: resolvedB2 }
+  const familyOf = (slot) => {
+    if (resolved[slot]) return resolved[slot].family
+    const weight = cornerWeight(picks[slot])
+    if (weight !== null) return `${(slotBase[slot] === 'A' ? activeFontA : activeFontB).family} ${weight}`
+    return fontMap.get(picks[slot])?.family ?? slot
+  }
+  const families = Object.fromEntries(activeSlots.map((slot) => [slot, familyOf(slot)]))
+  const shares = slotShares(mode, live.x, live.y)
+  const committedShares = slotShares(mode, position.x, position.y)
+  const shareLines = activeSlots.map((slot) => `${Math.round(committedShares[slot] * 100)}% ${families[slot]}`)
+  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod }
+  const query = encodeState(stateForUrl)
+  const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
+  const css = [
+    `--composition-bg: ${toHex(previewPalette.background)};`,
+    `--composition-text: ${toHex(previewPalette.foreground)};`,
+    ...activeSlots.map((slot) => `--composition-font-${slot.toLowerCase()}: "${families[slot]}";`),
+    ...activeSlots.map((slot) => `--composition-${slot.toLowerCase()}-percent: ${Math.round(committedShares[slot] * 100)};`),
+    `--composition-morph-amount: ${position.x};`,
+    ...(mode === 2 ? [] : [`--composition-morph-amount-2: ${position.y};`]),
+    `--composition-mapper: ${pointMapping};`
+  ].join('\n')
   const twitterUrl = `https://twitter.com/intent/tweet?${new URLSearchParams({
-    text: tweetText,
+    text: shareLines.join(' / '),
     url: shareUrl
   }).toString()}`
 
+  // Fetch the font of every slot in use.
+  const wanted = activeSlots.filter((slot) => fontMap.has(picks[slot])).map((slot) => `${slot}:${picks[slot]}`).join(' ')
   useEffect(() => {
     let cancelled = false
-    setLoadedA(null)
-    setLoading((current) => ({ ...current, A: true }))
     setMessages([])
-
-    loadGoogleFont(activeFontA)
-      .then((font) => {
-        if (!cancelled) setLoadedA(font)
-      })
-      .catch(() => {
-        if (!cancelled) setMessages([`Could not load ${activeFontA.family} from Google Fonts.`])
-      })
-      .finally(() => {
-        if (!cancelled) setLoading((current) => ({ ...current, A: false }))
-      })
-
+    for (const entry of wanted.split(' ').filter(Boolean)) {
+      const [slot, id] = entry.split(':')
+      const option = fontMap.get(id)
+      loadGoogleFont(option)
+        .then((font) => {
+          if (!cancelled) setLoaded((current) => (current[slot] === font ? current : { ...current, [slot]: font }))
+        })
+        .catch(() => {
+          if (cancelled) return
+          setFailed((current) => ({ ...current, [slot]: id }))
+          setMessages([`Could not load ${option.family} from Google Fonts.`])
+        })
+    }
     return () => {
       cancelled = true
     }
-  }, [activeFontA])
+  }, [wanted])
+  const isLoading = (slot) => fontMap.has(picks[slot]) && loaded[slot]?.id !== picks[slot] && failed[slot] !== picks[slot]
+  const loadingAny = activeSlots.some(isLoading)
 
   useEffect(() => {
-    let cancelled = false
-    setLoadedB(null)
-    setLoading((current) => ({ ...current, B: true }))
-    setMessages([])
-
-    loadGoogleFont(activeFontB)
-      .then((font) => {
-        if (!cancelled) setLoadedB(font)
-      })
-      .catch(() => {
-        if (!cancelled) setMessages([`Could not load ${activeFontB.family} from Google Fonts.`])
-      })
-      .finally(() => {
-        if (!cancelled) setLoading((current) => ({ ...current, B: false }))
-      })
-
-    return () => {
-      cancelled = true
-    }
-  }, [activeFontB])
-
-  useEffect(() => {
-    const nextUrl = `${window.location.pathname}?${encodeState({
-      palette,
-      fontA,
-      fontB,
-      customText,
-      composition,
-      constraints,
-      skeletonOverlay,
-      skeletonAlign,
-      skeletonAlignMethod,
-      grid
-    })}`
+    const nextUrl = `${window.location.pathname}?${query}`
     const currentUrl = `${window.location.pathname}${window.location.search}`
     if (nextUrl === currentUrl) {
       skipHistoryPushRef.current = false
@@ -1224,40 +1354,38 @@ function App() {
       window.history.pushState(null, '', nextUrl)
     }
     lastHistoryPushRef.current = now
-  }, [palette, fontA, fontB, customText, composition, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod, grid])
+  }, [query])
 
   useEffect(() => {
     const onPopState = () => {
-      const next = decodeInitialState()
+      const next = decodeState(stateRef.current)
       skipHistoryPushRef.current = true
       lastHistoryPushRef.current = 0
+      isScrubbingRef.current = false
+      liveRef.current = next.position
       setPalette(next.palette)
-      setFontA(next.fontA)
-      setFontB(next.fontB)
+      setMode(next.mode)
+      setPicks(next.picks)
       setCustomText(next.customText)
-      setComposition(next.composition)
-      setLiveComposition(next.composition)
+      setPosition(next.position)
+      setLive(next.position)
       setSkeletonOverlay(next.skeletonOverlay)
       setSkeletonAlign(next.skeletonAlign)
       setSkeletonAlignMethod(next.skeletonAlignMethod)
-      setGrid(next.grid)
       setConstraints(next.constraints)
+      setOpenSlot(null)
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
   }, [])
 
+  // Two fonts: the pairwise interpolator (it also feeds the skeleton overlay).
   useEffect(() => {
     let cancelled = false
-    const canBuild = loadedA?.id === fontA && loadedB?.id === fontB && loadedA?.font && loadedB?.font
+    const canBuild = mode === 2 && loadedA?.font && loadedB?.font
 
     if (!canBuild) {
-      setInterpolatorState({
-        interpolator: null,
-        diagnostics: null,
-        busy: loading.A || loading.B,
-        error: ''
-      })
+      setInterpolatorState({ interpolator: null, diagnostics: null, busy: mode === 2 && loadingAny, error: '' })
       return () => {
         cancelled = true
       }
@@ -1282,9 +1410,7 @@ function App() {
           return
         }
 
-        const interpolator = buildTextInterpolator(pathA, pathB, {
-          align: { ...skeletonAlign, method: skeletonAlignMethod }
-        })
+        const interpolator = buildTextInterpolator(pathA, pathB, { align: alignOptions })
 
         if (!cancelled) {
           setInterpolatorState({
@@ -1310,7 +1436,7 @@ function App() {
       cancelled = true
       window.clearTimeout(timer)
     }
-  }, [compositionText, fontA, fontB, loadedA, loadedB, loading.A, loading.B, skeletonAlign, skeletonAlignMethod, specimenScales])
+  }, [mode, compositionText, loadedA, loadedB, loadingAny, alignOptions])
 
   const renderedMorph = useMemo(() => {
     if (!interpolatorState.interpolator) return { frame: null, error: '' }
@@ -1330,16 +1456,11 @@ function App() {
   const morph = renderedMorph.frame
   const morphPaths = useMemo(() => safeMorphFramePaths(morph), [morph])
   const endpointCenterPath = useMemo(() => {
-    if (liveComposition === 0 && loadedA?.id === fontA) {
-      return textPath(loadedA.font, compositionText)
-    }
-
-    if (liveComposition === 100 && loadedB?.id === fontB) {
-      return textPath(loadedB.font, compositionText)
-    }
-
+    if (mode !== 2) return null
+    if (live.x === 0 && loadedA) return textPath(loadedA.font, compositionText)
+    if (live.x === 100 && loadedB) return textPath(loadedB.font, compositionText)
     return null
-  }, [compositionText, fontA, fontB, liveComposition, loadedA, loadedB])
+  }, [mode, compositionText, live.x, loadedA, loadedB])
   const centerPathBounds = useMemo(() => (
     endpointCenterPath
       ? pathBounds(endpointCenterPath.d)
@@ -1347,168 +1468,138 @@ function App() {
   ), [endpointCenterPath, morphPaths])
   const morphViewBox = useMemo(() => viewBoxForBounds(centerPathBounds), [centerPathBounds])
 
-  useEffect(() => {
-    if (!grid.on) return undefined
-    let cancelled = false
-    for (const key of ['a2', 'b2']) {
-      const option = fontMap.get(grid[key])
-      if (!option) continue
-      loadGoogleFont(option)
-        .then((font) => {
-          if (!cancelled) setLoadedGrid((current) => ({ ...current, [key]: font }))
-        })
-        .catch(() => {
-          if (!cancelled) setMessages([`Could not load ${option.family}.`])
-        })
-    }
-    return () => {
-      cancelled = true
-    }
-  }, [grid.on, grid.a2, grid.b2])
-  // The two far corners: a font of their own, or font A / B at another weight.
-  const cornerA2 = useMemo(() => resolveCorner(grid.a2, loadedA?.id === fontA ? loadedA : null, loadedGrid.a2), [grid.a2, fontA, loadedA, loadedGrid.a2])
-  const cornerB2 = useMemo(() => resolveCorner(grid.b2, loadedB?.id === fontB ? loadedB : null, loadedGrid.b2), [grid.b2, fontB, loadedB, loadedGrid.b2])
-  const gridFonts = useMemo(() => {
-    const ready = grid.on && loadedA?.id === fontA && loadedB?.id === fontB && cornerA2 && cornerB2
-    return ready ? [loadedA.font, loadedB.font, cornerA2.font, cornerB2.font] : null
-  }, [grid.on, fontA, fontB, loadedA, loadedB, cornerA2, cornerB2])
-  const gridMasters = useMemo(() => {
-    if (!gridFonts) return null
+  // Three or four fonts: compatible masters for the text, blended at the puck.
+  const multiFonts = useMemo(() => {
+    if (mode === 2) return null
+    const members = slotsByMode[mode].map((slot) => ({ A: loadedA, B: loadedB, C: resolvedC, A2: resolvedA2, B2: resolvedB2 })[slot])
+    return members.every((member) => member?.font) ? members.map((member) => member.font) : null
+  }, [mode, loadedA, loadedB, resolvedC, resolvedA2, resolvedB2])
+  const multiMasters = useMemo(() => {
+    if (!multiFonts) return null
     try {
-      return buildTextMastersGrid(gridFonts, compositionText.replace(/\n/g, ' '), {
-        align: { ...skeletonAlign, method: skeletonAlignMethod }
-      })
+      return buildTextMastersGrid(multiFonts, compositionText.replace(/\n/g, ' '), { align: alignOptions })
     } catch {
       return null
     }
-  }, [gridFonts, compositionText, skeletonAlign, skeletonAlignMethod])
-  // A short sample for the XY pad, with one view box that fits all four
-  // corners so the puck's sample does not jump in size while dragging.
-  const padMasters = useMemo(() => {
-    if (!gridFonts) return null
+  }, [multiFonts, compositionText, alignOptions])
+  const multiView = useMemo(() => {
+    if (!multiMasters) return null
     try {
-      return buildTextMastersGrid(gridFonts, 'Ag', { align: { ...skeletonAlign, method: skeletonAlignMethod } })
+      const location = mode === 3
+        ? { weights: triangleWeights(live.x / 100, live.y / 100) }
+        : [live.x / 100, live.y / 100]
+      const blended = blendTextMasters(multiMasters, location)
+      // The view box hugs the ink, as it does for the two-font morph, so the
+      // text is drawn at the same size in every mode.
+      const bounds = glyphBlendBounds(blended)
+      return { ...blended, viewBox: bounds ? viewBoxForBounds(bounds) : `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
     } catch {
       return null
     }
-  }, [gridFonts, skeletonAlign, skeletonAlignMethod])
-  const padViewBox = useMemo(() => {
-    if (!padMasters) return null
-    const bounds = mergeBounds([[0, 0], [1, 0], [0, 1], [1, 1], [0.5, 0.5]].flatMap((point) => {
-      try {
-        return blendTextMasters(padMasters, point).glyphs.map((glyph) => {
-          const own = pathBounds(glyph.d)
-          return own ? { x1: own.x1 + glyph.x, y1: own.y1, x2: own.x2 + glyph.x, y2: own.y2 } : null
-        })
-      } catch {
-        return []
-      }
-    }))
-    if (!bounds) return null
-    const pad = Math.max(bounds.x2 - bounds.x1, bounds.y2 - bounds.y1) * 0.08
-    return `${bounds.x1 - pad} ${bounds.y1 - pad} ${bounds.x2 - bounds.x1 + pad * 2} ${bounds.y2 - bounds.y1 + pad * 2}`
-  }, [padMasters])
-  const gridView = useMemo(() => {
-    if (!gridMasters) return null
-    const blended = blendTextMasters(gridMasters, [morphAmount / 100, grid.mix2 / 100])
-    // The view box hugs the ink, as it does for the two-font morph, so the
-    // text is drawn at the same size in both modes.
-    const bounds = mergeBounds(blended.glyphs.map((glyph) => {
-      const own = pathBounds(glyph.d)
-      return own ? { x1: own.x1 + glyph.x, y1: own.y1, x2: own.x2 + glyph.x, y2: own.y2 } : null
-    }))
-    return { ...blended, viewBox: bounds ? viewBoxForBounds(bounds) : `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
-  }, [gridMasters, morphAmount, grid.mix2])
-  const skeletonDebug = skeletonOverlay !== 'off'
+  }, [multiMasters, mode, live.x, live.y])
+  const skeletonDebug = mode === 2 && skeletonOverlay !== 'off'
     ? interpolatorState.interpolator?.debug ?? null
     : null
   const overlayUnit = centerPathBounds
     ? Math.max(centerPathBounds.y2 - centerPathBounds.y1, 1) / 260
     : 1
-  const hasMorph = Boolean(endpointCenterPath?.d) || safeMorphFrameHasPaths(morph)
-  const originalPathA = useMemo(() => {
-    if (loadedA?.id !== fontA) return null
-    return textPath(loadedA.font, originalTextA, { alignX: 'left', scale: specimenScales?.originalA })
-  }, [fontA, loadedA, originalTextA, specimenScales])
-  const originalViewBoxA = useMemo(() => viewBoxForBounds(pathBounds(originalPathA?.d ?? '')), [originalPathA])
-  const originalPathB = useMemo(() => {
-    if (loadedB?.id !== fontB) return null
-    return textPath(loadedB.font, originalTextB, { alignX: 'left', scale: specimenScales?.originalB })
-  }, [fontB, loadedB, originalTextB, specimenScales])
-  const originalViewBoxB = useMemo(() => viewBoxForBounds(pathBounds(originalPathB?.d ?? '')), [originalPathB])
-  // Four-font mode: the reference rows show all four corners.
-  const cornerSpecimens = useMemo(() => {
-    if (!gridFonts) return null
-    const corners = [
-      { key: 'a', family: activeFontA.family, font: gridFonts[0] },
-      { key: 'a2', family: cornerA2.family, font: gridFonts[2] },
-      { key: 'b', family: activeFontB.family, font: gridFonts[1] },
-      { key: 'b2', family: cornerB2.family, font: gridFonts[3] }
-    ]
-    return corners.map((corner) => {
-      let path = null
+  const hasPreview = mode === 2
+    ? Boolean(endpointCenterPath?.d) || safeMorphFrameHasPaths(morph)
+    : Boolean(multiView?.glyphs.length)
+  // Each font's own sample: the preview text when it is short, else "Ag".
+  const sampleText = compositionText.length <= 14 ? compositionText : 'Ag'
+  const samples = useMemo(() => {
+    const members = { A: loadedA, B: loadedB, C: resolvedC, A2: resolvedA2, B2: resolvedB2 }
+    return Object.fromEntries(slotsByMode[mode].map((slot) => {
+      if (!members[slot]?.font) return [slot, null]
       try {
-        path = textPath(corner.font, previewText || corner.family, { alignX: 'left' })
+        const path = textPath(members[slot].font, sampleText, { alignX: 'left' })
+        return [slot, path ? { glyphs: path.glyphs, viewBox: viewBoxForBounds(pathBounds(path.d ?? '')) } : null]
       } catch {
-        path = null
+        return [slot, null]
       }
-      return { ...corner, path, viewBox: viewBoxForBounds(pathBounds(path?.d ?? '')) }
-    })
-  }, [gridFonts, activeFontA, activeFontB, cornerA2, cornerB2, previewText])
+    }))
+  }, [mode, loadedA, loadedB, resolvedC, resolvedA2, resolvedB2, sampleText])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
-    if (loading.A || loading.B) return 'Loading font outlines...'
-    if (interpolatorState.error) return interpolatorState.error
-    if (renderedMorph.error) return renderedMorph.error
-    if (interpolatorState.busy || !hasMorph) return 'Building interpolation...'
-    return `${interpolatorState.diagnostics?.mapper ?? pointMapping} interpolation ready`
-  }, [hasMorph, interpolatorState, loading, messages, renderedMorph.error])
-
-  useEffect(() => {
-    setImageUrl('')
-  }, [activeFontA, activeFontB, composition, morph, palette])
+    if (loadingAny) return 'Loading font outlines...'
+    if (mode === 2) {
+      if (interpolatorState.error) return interpolatorState.error
+      if (renderedMorph.error) return renderedMorph.error
+      if (interpolatorState.busy || !hasPreview) return 'Building interpolation...'
+    } else if (!hasPreview) {
+      return multiFonts ? 'These fonts could not be blended.' : 'Building interpolation...'
+    }
+    return ''
+  }, [hasPreview, interpolatorState, loadingAny, messages, mode, multiFonts, renderedMorph.error])
 
   useEffect(() => () => exportWorkerRef.current?.terminate(), [])
 
   useEffect(() => {
-    if (!isScrubbing) return undefined
-
+    // A drag that ends outside its control still ends.
     const stopScrubbing = () => {
-      isScrubbingRef.current = false
-      setIsScrubbing(false)
-      setComposition(liveCompositionRef.current)
+      if (isScrubbingRef.current) commitPosition()
     }
-
     window.addEventListener('pointerup', stopScrubbing)
     window.addEventListener('blur', stopScrubbing)
-
     return () => {
       window.removeEventListener('pointerup', stopScrubbing)
       window.removeEventListener('blur', stopScrubbing)
     }
-  }, [isScrubbing])
+  }, [])
 
-  function updateLiveComposition(value) {
-    const next = clampComposition(value)
-    liveCompositionRef.current = next
-    setLiveComposition(next)
-    return next
+  useEffect(() => {
+    if (!menuOpen) return undefined
+    const onPointerDown = (event) => {
+      if (!menuRef.current?.contains(event.target)) setMenuOpen(false)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [menuOpen])
+
+  function samePosition(a, b) {
+    return a.x === b.x && a.y === b.y
   }
 
-  function commitComposition(value = liveCompositionRef.current) {
-    const next = updateLiveComposition(value)
+  function moveTo(x, y = liveRef.current.y, forMode = mode) {
+    const next = normalizePosition(forMode, x, y)
+    liveRef.current = next
+    setLive((current) => (samePosition(current, next) ? current : next))
+    if (!isScrubbingRef.current) setPosition((current) => (samePosition(current, next) ? current : next))
+  }
+
+  function commitPosition() {
     isScrubbingRef.current = false
-    setIsScrubbing(false)
-    setComposition(next)
+    const next = liveRef.current
+    setPosition((current) => (samePosition(current, next) ? current : next))
   }
 
   function startScrubbing() {
     isScrubbingRef.current = true
-    setIsScrubbing(true)
   }
 
-  function updateConstraint(slot, nextConstraint) {
-    setConstraints((current) => ({ ...current, [slot]: nextConstraint }))
+  function changeMode(next) {
+    if (next === mode) return
+    setOpenSlot(null)
+    setMode(next)
+    isScrubbingRef.current = false
+    moveTo(liveRef.current.x, liveRef.current.y, next)
+  }
+
+  function pickFont(slot, value) {
+    setPicks((current) => ({ ...current, [slot]: value }))
+  }
+
+  function randomizeSlot(slot) {
+    const others = activeSlots.map((name) => picks[name])
+    pickFont(slot, randomFontFor(constraints[slot], others))
   }
 
   function randomizeColors() {
@@ -1516,68 +1607,57 @@ function App() {
   }
 
   function randomizeFonts() {
-    const next = randomFontPair(constraints)
-    setFontA(next.fontA)
-    setFontB(next.fontB)
-    commitComposition(defaultState.composition)
+    setPicks((current) => ({ ...current, ...randomPicks(activeSlots, constraints) }))
+    isScrubbingRef.current = false
+    moveTo(...(mode === 3 ? padCenter.triangle : mode === 4 ? padCenter.square : [defaultState.composition]))
   }
 
   function randomizeEverything() {
-    const next = randomizeAll(constraints)
-    setPalette(next.palette)
-    setFontA(next.fontA)
-    setFontB(next.fontB)
-    commitComposition(next.composition)
+    randomizeColors()
+    randomizeFonts()
   }
 
-  async function downloadImage() {
-    if (!morph || !downloadRef.current) return
+  function currentSvg() {
+    const options = {
+      fill: toHex(previewPalette.foreground),
+      background: toHex(previewPalette.background),
+      title: mode === 2 ? compositionText.replace('\n', ' / ') : shareLines.join(' / ')
+    }
+    if (mode === 2) return morph ? morphFrameToSvg(morph, options) : ''
+    return multiView ? blendToSvg(multiView, options) : ''
+  }
 
+  const fileStem = `fontico-${[position.x, ...(mode === 2 ? [] : [position.y])].join('-')}-${activeSlots.map((slot) => safeFileName(families[slot])).join('-')}`
+
+  async function downloadImage() {
+    if (!downloadRef.current) return
     try {
-      const url = await makeShareImage({
-        palette,
-        frame: morph,
-        activeFontA,
-        activeFontB,
-        composition
-      })
+      const url = await makeShareImage({ palette, svg: currentSvg(), lines: shareLines })
       if (!url) return
-      setImageUrl(url)
       downloadRef.current.href = url
-      downloadRef.current.download = `fontico-${composition}-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}.png`
+      downloadRef.current.download = `${fileStem}.png`
       downloadRef.current.click()
     } catch {
-      setImageUrl('')
       setMessages(['Could not export this PNG. Try another color or font pair.'])
     }
   }
 
-  // A real variable font: font A at 0, font B at 100 on the "MRPH" axis and,
-  // with four fonts, A2 / B2 at 100 on "MRP2". Built in a worker so the page
-  // stays usable; the button shows how far it is.
+  // A real variable font. Two fonts: A at 0, B at 100 on the "MRPH" axis.
+  // Four: A2 / B2 at 100 on a second axis "MRP2". Three: B at MRPH 100, C at
+  // MRP2 100, inside the triangle MRPH + MRP2 <= 100. Built in a worker so the
+  // page stays usable; the button shows how far it is.
   function downloadVariableFont() {
     if (fontExport.busy || !loadedA?.font || !loadedB?.font || !downloadRef.current) return
-    const masters = gridFonts ?? [loadedA.font, loadedB.font]
+    if (mode !== 2 && !multiFonts) return
+    const masters = multiFonts ?? [loadedA.font, loadedB.font]
+    const corners = { 2: [[0], [100]], 3: [[0, 0], [100, 0], [0, 100]], 4: [[0, 0], [100, 0], [0, 100], [100, 100]] }[mode]
+    const middle = { 2: { name: 'Half', location: [50] }, 3: { name: 'Middle', location: [33.33, 33.33] }, 4: { name: 'Middle', location: [50, 50] } }[mode]
     const options = {
-      familyName: gridFonts
-        ? `${activeFontA.family} ${activeFontB.family} ${cornerA2.family} ${cornerB2.family} Morph`
-        : `${activeFontA.family} ${activeFontB.family} Morph`,
-      instances: gridFonts
-        ? [
-            { name: activeFontA.family, location: [0, 0] },
-            { name: activeFontB.family, location: [100, 0] },
-            { name: cornerA2.family, location: [0, 100] },
-            { name: cornerB2.family, location: [100, 100] },
-            { name: 'Middle', location: [50, 50] }
-          ]
-        : [
-            { name: activeFontA.family, location: [0] },
-            { name: 'Half', location: [50] },
-            { name: activeFontB.family, location: [100] }
-          ],
-      align: { ...skeletonAlign, method: skeletonAlignMethod }
+      familyName: `${activeSlots.map((slot) => families[slot]).join(' ')} Morph`,
+      instances: [...activeSlots.map((slot, index) => ({ name: families[slot], location: corners[index] })), middle],
+      align: alignOptions
     }
-    const fileName = `fontico-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}-variable.ttf`
+    const fileName = `fontico-${activeSlots.map((slot) => safeFileName(families[slot])).join('-')}-variable.ttf`
     const started = performance.now()
     const finish = ({ bytes, glyphCount, skipped, flat = [] }) => {
       const url = URL.createObjectURL(new Blob([bytes], { type: 'font/ttf' }))
@@ -1593,9 +1673,9 @@ function App() {
     }
     const onMainThread = () => {
       try {
-        finish(gridFonts ? exportVariableFontGrid(gridFonts, options) : exportVariableFont(loadedA.font, loadedB.font, options))
+        finish(multiFonts ? exportVariableFontGrid(multiFonts, options) : exportVariableFont(loadedA.font, loadedB.font, options))
       } catch {
-        setMessages(['Could not export a variable font for this pair.'])
+        setMessages(['Could not export a variable font for these fonts.'])
       }
       setFontExport({ busy: false, done: 0, total: 0 })
     }
@@ -1633,7 +1713,7 @@ function App() {
       }
       stop()
       if (data.type === 'done') finish(data)
-      else setMessages(['Could not export a variable font for this pair.'])
+      else setMessages(['Could not export a variable font for these fonts.'])
       setFontExport({ busy: false, done: 0, total: 0 })
     }
     worker.onerror = () => {
@@ -1645,342 +1725,290 @@ function App() {
   }
 
   function downloadSvg() {
-    if (!morph || !downloadRef.current) return
+    if (!downloadRef.current) return
     try {
-      const svg = morphFrameToSvg(morph, {
-        fill: toHex(previewPalette.foreground),
-        background: toHex(previewPalette.background),
-        title: compositionText.replace('\n', ' / ')
-      })
+      const svg = currentSvg()
+      if (!svg) return
       const blob = new Blob([svg], { type: 'image/svg+xml' })
       const url = URL.createObjectURL(blob)
       downloadRef.current.href = url
-      downloadRef.current.download = `fontico-${composition}-${safeFileName(activeFontA.family)}-${safeFileName(activeFontB.family)}.svg`
+      downloadRef.current.download = `${fileStem}.svg`
       downloadRef.current.click()
       window.setTimeout(() => URL.revokeObjectURL(url), 0)
     } catch {
-      setMessages(['Could not export this SVG. Try another mapper or font pair.'])
+      setMessages(['Could not export this SVG. Try another font pair.'])
     }
   }
+
+  const exportLabel = fontExport.busy
+    ? `Building ${fontExport.total ? Math.round((100 * fontExport.done) / fontExport.total) : 0}%`
+    : 'Variable font'
+  const weightBases = {
+    A: { family: activeFontA.family, weights: weightOptions(loadedA) },
+    B: { family: activeFontB.family, weights: weightOptions(loadedB) }
+  }
+  const slot = (name, align, drop) => (
+    <FontSlot
+      key={name}
+      slot={name}
+      family={families[name]}
+      sample={samples[name]}
+      share={shares[name]}
+      value={picks[name]}
+      constraint={constraints[name]}
+      align={align}
+      drop={drop}
+      loading={isLoading(name)}
+      weightBase={slotBase[name] ? weightBases[slotBase[name]] : null}
+      open={openSlot === name}
+      onOpen={(next) => setOpenSlot((current) => (next ? name : current === name ? null : current))}
+      onPick={(value) => pickFont(name, value)}
+      onConstraint={(next) => setConstraints((current) => ({ ...current, [name]: next }))}
+      onDice={() => randomizeSlot(name)}
+    />
+  )
+  const preview = (
+    <>
+      <svg
+        className="morph-preview"
+        viewBox={multiView?.viewBox ?? morphViewBox}
+        preserveAspectRatio="xMidYMid meet"
+        role="img"
+        aria-label={`${compositionText}: ${shareLines.join(', ')}`}
+      >
+        {mode !== 2 ? (multiView?.glyphs ?? []).map((glyph, index) => (
+          <path key={`blend-${index}`} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
+        )) : endpointCenterPath ? (
+          <GlyphPaths glyphs={endpointCenterPath.glyphs} maskPrefix="fontico-center-endpoint" />
+        ) : (
+          <GlyphPaths glyphs={morphPaths} maskPrefix="fontico-morph" />
+        )}
+        <SkeletonOverlay debug={skeletonDebug} mode={skeletonOverlay} amount={morphAmount} unit={overlayUnit} />
+      </svg>
+      {!hasPreview ? <div className="stage-status">{statusMessage || 'Building interpolation...'}</div> : null}
+    </>
+  )
+  const valueText = shareLines.join(', ')
 
   return (
     <main
       className="app"
       style={{
         '--preview-bg': toRgbCss(previewPalette.background),
-        '--preview-text': toRgbCss(previewPalette.foreground),
-        '--slider-progress': `${liveComposition}%`
+        '--preview-text': toRgbCss(previewPalette.foreground)
       }}
     >
-      <section className="composition-stage" aria-label="Interpolated font composition preview">
-        <header className="stage-header">
-          <div className="brand">
-            <Sparkles size={20} />
-            <span>Fontico Palette</span>
-          </div>
-        </header>
-
-        <div className="composition-card">
-          {cornerSpecimens ? (
-            <div className="original-pair original-preview-top">
-              {cornerSpecimens.slice(0, 2).map((corner) => (
-                <svg key={corner.key} className="original-preview" viewBox={corner.viewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${corner.family} original`}>
-                  <GlyphPaths glyphs={corner.path?.glyphs} maskPrefix={`fontico-original-${corner.key}`} />
-                </svg>
-              ))}
-            </div>
-          ) : (
-            <svg className="original-preview original-preview-top" viewBox={originalViewBoxA} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontA.family} original`}>
-              <GlyphPaths glyphs={originalPathA?.glyphs} maskPrefix="fontico-original-a" />
-            </svg>
-          )}
-          <svg className="morph-preview" viewBox={gridView?.viewBox ?? morphViewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${jointFontName} interpolated`}>
-            {gridView ? gridView.glyphs.map((glyph, index) => (
-              <path key={`grid-${index}`} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />
-            )) : endpointCenterPath ? (
-              <GlyphPaths glyphs={endpointCenterPath.glyphs} maskPrefix="fontico-center-endpoint" />
-            ) : (
-              <GlyphPaths glyphs={morphPaths} maskPrefix="fontico-morph" />
-            )}
-            <SkeletonOverlay debug={gridView ? null : skeletonDebug} mode={skeletonOverlay} amount={morphAmount} unit={overlayUnit} />
-          </svg>
-          {cornerSpecimens ? (
-            <div className="original-pair original-preview-bottom">
-              {cornerSpecimens.slice(2).map((corner) => (
-                <svg key={corner.key} className="original-preview" viewBox={corner.viewBox} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${corner.family} original`}>
-                  <GlyphPaths glyphs={corner.path?.glyphs} maskPrefix={`fontico-original-${corner.key}`} />
-                </svg>
-              ))}
-            </div>
-          ) : (
-            <svg className="original-preview original-preview-bottom" viewBox={originalViewBoxB} preserveAspectRatio="xMinYMid meet" role="img" aria-label={`${activeFontB.family} original`}>
-              <GlyphPaths glyphs={originalPathB?.glyphs} maskPrefix="fontico-original-b" />
-            </svg>
-          )}
-          {!hasMorph ? <div className="stage-status">{statusMessage}</div> : null}
+      <header className="toolbar">
+        <div className="brand">
+          <Sparkles size={16} />
+          <span>Fontico</span>
         </div>
-
-        {gridFonts ? (
-          <footer className="stage-footer stage-footer-grid">
-            <span>Axis 1 at {liveComposition}%: {activeFontA.family} → {activeFontB.family}</span>
-            <span>Axis 2 at {grid.mix2}%: {cornerA2.family} / {cornerB2.family}</span>
-            <span>{pointMapping}</span>
-          </footer>
-        ) : (
-          <footer className="stage-footer">
-            <span>{100 - liveComposition}% {activeFontA.family}</span>
-            <span>{liveComposition}% {activeFontB.family}</span>
-            <span>{pointMapping}</span>
-          </footer>
-        )}
-      </section>
-
-      <aside className="sidebar" aria-label="Composition controls">
-        <div className="sidebar-title">
-          <Type size={18} />
-          <h1>Composition</h1>
-        </div>
-
-        <section className="quick-actions">
-          <button type="button" onClick={randomizeEverything} aria-label="Randomize all">
-            <Dices size={16} />
-            <span>Randomize all</span>
-          </button>
-          <button type="button" onClick={randomizeColors} aria-label="Randomize color">
-            <Palette size={16} />
-            <span>Randomize color</span>
-          </button>
-          <button type="button" onClick={randomizeFonts} aria-label="Randomize fonts">
-            <Shuffle size={16} />
-            <span>Randomize fonts</span>
-          </button>
-        </section>
-
-        <section className="control-group">
-          <div className="group-heading">
-            <span>Preview Text</span>
-            <Type size={16} />
-          </div>
-          <label>
-            <span>Custom text</span>
-            <input
-              type="text"
-              value={customText}
-              maxLength="48"
-              placeholder="Use generated names"
-              onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
-            />
-          </label>
-        </section>
-
-        {grid.on ? (
-          <section className="control-group">
-            <div className="group-heading">
-              <span>Font Composition</span>
-              <strong>{liveComposition}% · {grid.mix2}%</strong>
-            </div>
-            <XYPad
-              x={liveComposition}
-              y={grid.mix2}
-              masters={padMasters}
-              viewBox={padViewBox}
-              corners={[
-                { key: 'a2', family: cornerA2?.family ?? 'A2', point: [0, 1] },
-                { key: 'b2', family: cornerB2?.family ?? 'B2', point: [1, 1] },
-                { key: 'a', family: activeFontA.family, point: [0, 0] },
-                { key: 'b', family: activeFontB.family, point: [1, 0] }
-              ]}
-              onStart={startScrubbing}
-              onMove={(nextX, nextY) => {
-                const next = updateLiveComposition(nextX)
-                if (!isScrubbingRef.current) setComposition(next)
-                setGrid((current) => (current.mix2 === nextY ? current : { ...current, mix2: nextY }))
-              }}
-              onCommit={() => commitComposition()}
-            />
-          </section>
-        ) : null}
-        <section className="control-group" hidden={grid.on}>
-          <div className="group-heading">
-            <span>Font Composition</span>
-            <strong>{100 - liveComposition}/{liveComposition}</strong>
-          </div>
-          <label className="range-field">
-            <span>{liveComposition}% {activeFontB.family}</span>
-            <input
-              type="range"
-              min="0"
-              max="100"
-              step="1"
-              value={liveComposition}
-              onPointerDown={startScrubbing}
-              onPointerUp={() => commitComposition()}
-              onPointerCancel={() => commitComposition()}
-              onChange={(event) => {
-                const next = updateLiveComposition(event.target.value)
-                if (!isScrubbingRef.current) setComposition(next)
-              }}
-              onBlur={() => commitComposition()}
-            />
-          </label>
-          <div className="tick-row" aria-hidden="true">
-            {compositionMarks.map((step) => (
+        <div className="toolbar-actions">
+          <div className="mode-switch" role="group" aria-label="Number of fonts">
+            {[2, 3, 4].map((count) => (
               <button
-                key={step}
+                key={count}
                 type="button"
-                className={liveComposition === step ? 'active' : ''}
-                onClick={() => commitComposition(step)}
-                tabIndex="-1"
+                className={mode === count ? 'active' : ''}
+                aria-pressed={mode === count}
+                aria-label={`${count} fonts`}
+                title={`${count} fonts`}
+                onClick={() => changeMode(count)}
               >
-                {step}
+                {count}
               </button>
             ))}
+            <span aria-hidden="true">fonts</span>
           </div>
-        </section>
-
-        <section className="control-group">
-          <div className="group-heading">
-            <span>Interpolation</span>
-            <SlidersHorizontal size={16} />
-          </div>
-            <div className="mapper-field">
-              <span>Fonts</span>
-              <div className="mapper-grid" role="group" aria-label="Number of fonts">
-                <button type="button" className={grid.on ? '' : 'active'} aria-pressed={!grid.on} onClick={() => setGrid((current) => ({ ...current, on: false }))}>
-                  2 fonts
-                </button>
-                <button type="button" className={grid.on ? 'active' : ''} aria-pressed={grid.on} onClick={() => setGrid((current) => ({ ...current, on: true }))}>
-                  4 fonts (2 axes)
-                </button>
+          <button type="button" className="tool-button" onClick={randomizeEverything} aria-label="Randomize all" title="Randomize colour and all fonts">
+            <Dices size={17} />
+          </button>
+          <div className="menu-anchor" ref={menuRef}>
+            <button
+              type="button"
+              className={`tool-button${menuOpen ? ' active' : ''}`}
+              aria-label="Options, export and share"
+              title="Options, export and share"
+              aria-expanded={menuOpen}
+              aria-controls="app-menu"
+              onClick={() => setMenuOpen((current) => !current)}
+            >
+              {menuOpen ? <X size={17} /> : <SlidersHorizontal size={17} />}
+            </button>
+            {menuOpen ? (
+              <div className="menu" id="app-menu" role="dialog" aria-label="Options, export and share">
+                <section>
+                  <h2>Randomize</h2>
+                  <div className="menu-grid menu-grid-3">
+                    <ActionButton icon={<Dices size={15} />} onClick={randomizeEverything}>All</ActionButton>
+                    <ActionButton icon={<Palette size={15} />} onClick={randomizeColors} aria-label="Randomize color">Colour</ActionButton>
+                    <ActionButton icon={<Shuffle size={15} />} onClick={randomizeFonts} aria-label="Randomize fonts">Fonts</ActionButton>
+                  </div>
+                </section>
+                <section>
+                  <h2><label htmlFor="preview-text">Preview text</label></h2>
+                  <input
+                    id="preview-text"
+                    type="text"
+                    value={customText}
+                    maxLength="48"
+                    placeholder={jointFontName}
+                    onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
+                  />
+                </section>
+                <section>
+                  <h2>Skeleton alignment</h2>
+                  <div className="menu-grid menu-grid-4" role="group" aria-label="Skeleton alignment">
+                    {skeletonAlignOptions.map((option) => (
+                      <button
+                        key={option.value}
+                        type="button"
+                        className={`chip${skeletonAlign[option.value] ? ' active' : ''}`}
+                        aria-pressed={skeletonAlign[option.value]}
+                        onClick={() => setSkeletonAlign((current) => ({ ...current, [option.value]: !current[option.value] }))}
+                      >
+                        {option.label}
+                      </button>
+                    ))}
+                  </div>
+                  <label className="menu-row">
+                    <span>Align by</span>
+                    <select value={skeletonAlignMethod} onChange={(event) => setSkeletonAlignMethod(event.target.value)}>
+                      {skeletonAlignMethods.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="menu-row">
+                    <span>Overlay{mode === 2 ? '' : ' (2 fonts)'}</span>
+                    <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>
+                      {skeletonOverlayOptions.map((option) => (
+                        <option key={option.value} value={option.value}>{option.label}</option>
+                      ))}
+                    </select>
+                  </label>
+                </section>
+                <section>
+                  <h2>Export</h2>
+                  <div className="menu-grid menu-grid-3">
+                    <ActionButton icon={<Download size={15} />} onClick={downloadImage} disabled={!hasPreview}>PNG</ActionButton>
+                    <ActionButton icon={<Download size={15} />} onClick={downloadSvg} disabled={!hasPreview}>SVG</ActionButton>
+                    <ActionButton
+                      icon={<Download size={15} />}
+                      onClick={downloadVariableFont}
+                      disabled={fontExport.busy || !hasPreview}
+                      aria-busy={fontExport.busy}
+                      aria-label="Variable font"
+                    >
+                      {fontExport.busy ? exportLabel : 'Font'}
+                    </ActionButton>
+                  </div>
+                </section>
+                <section>
+                  <h2>Share</h2>
+                  <div className="menu-grid menu-grid-3">
+                    <ActionButton copied={copiedLink} icon={<Link size={15} />} onClick={() => copyText(shareUrl, setCopiedLink)}>
+                      Link
+                    </ActionButton>
+                    <ActionButton copied={copiedCss} icon={<Copy size={15} />} onClick={() => copyText(css, setCopiedCss)}>
+                      CSS
+                    </ActionButton>
+                    <a className="action-button" href={twitterUrl} target="_blank" rel="noreferrer">
+                      <Share2 size={15} />
+                      <span>Twitter</span>
+                    </a>
+                  </div>
+                </section>
+                <p className="menu-status">{statusMessage || `${interpolatorState.diagnostics?.mapper ?? pointMapping} interpolation ready`}</p>
               </div>
-            </div>
-            {grid.on ? (
-              <>
-                {[['a2', 'Font A2 (axis 2 from A)', loadedA, activeFontA], ['b2', 'Font B2 (axis 2 from B)', loadedB, activeFontB]].map(([key, label, base, active]) => {
-                  const weights = weightOptions(base?.id === active.id ? base : null)
-                  const chosen = cornerWeight(grid[key])
-                  return (
-                    <label key={key}>
-                      <span>{label}</span>
-                      <select value={grid[key]} onChange={(event) => setGrid((current) => ({ ...current, [key]: event.target.value }))}>
-                        {weights.length ? (
-                          <optgroup label={`${active.family} at another weight`}>
-                            {weights.map((weight) => (
-                              <option key={weight} value={`@${weight}`}>{active.family} {weight}</option>
-                            ))}
-                          </optgroup>
-                        ) : null}
-                        {chosen !== null && !weights.includes(chosen) ? (
-                          <option value={grid[key]}>{active.family} (weight {chosen} not available)</option>
-                        ) : null}
-                        <optgroup label="Another font">
-                          {gridFontOptions.map((font) => (
-                            <option key={font.id} value={font.id}>{font.family}</option>
-                          ))}
-                        </optgroup>
-                      </select>
-                    </label>
-                  )
-                })}
-              </>
             ) : null}
-            <label>
-              <span>Skeleton Overlay</span>
-              <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>
-                {skeletonOverlayOptions.map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
-            </label>
-            <div className="mapper-field">
-              <span>Skeleton Alignment</span>
-              <div className="mapper-grid" role="group" aria-label="Skeleton alignment">
-                {skeletonAlignOptions.map((option) => (
+          </div>
+        </div>
+      </header>
+
+      <section className={`blend blend-${mode}`} aria-label="Blended font preview">
+        {mode === 3 ? <div className="blend-row blend-row-top">{slot('C', 'center', 'down')}</div> : null}
+        {mode === 4 ? (
+          <div className="blend-row blend-row-top">
+            {slot('A2', 'left', 'down')}
+            {slot('B2', 'right', 'down')}
+          </div>
+        ) : null}
+
+        {mode === 2 ? (
+          <div className="blend-field">{preview}</div>
+        ) : (
+          <PadField
+            shape={mode === 3 ? 'triangle' : 'square'}
+            x={live.x}
+            y={live.y}
+            label={mode === 3 ? 'Three-font blend' : 'Four-font blend'}
+            shares={valueText}
+            onStart={startScrubbing}
+            onMove={(x, y) => moveTo(x, y)}
+            onCommit={commitPosition}
+          >
+            {preview}
+          </PadField>
+        )}
+
+        <div className="blend-row blend-row-bottom">
+          {slot('A', 'left', 'up')}
+          {mode === 2 ? (
+            <div className="mix" style={{ '--slider-progress': `${live.x}%` }}>
+              <input
+                type="range"
+                min="0"
+                max="100"
+                step="1"
+                aria-label={`Blend from ${families.A} to ${families.B}`}
+                aria-valuetext={valueText}
+                value={live.x}
+                onPointerDown={startScrubbing}
+                onPointerUp={commitPosition}
+                onPointerCancel={commitPosition}
+                onChange={(event) => moveTo(event.target.value)}
+                onBlur={commitPosition}
+              />
+              <div className="tick-row" aria-hidden="true">
+                {compositionMarks.map((step) => (
                   <button
-                    key={option.value}
+                    key={step}
                     type="button"
-                    className={skeletonAlign[option.value] ? 'active' : ''}
-                    aria-pressed={skeletonAlign[option.value]}
-                    onClick={() => setSkeletonAlign((current) => ({ ...current, [option.value]: !current[option.value] }))}
+                    className={live.x === step ? 'active' : ''}
+                    onClick={() => {
+                      isScrubbingRef.current = false
+                      moveTo(step)
+                    }}
+                    tabIndex="-1"
                   >
-                    {option.label}
+                    {step}
                   </button>
                 ))}
               </div>
             </div>
-            <label>
-              <span>Alignment Method</span>
-              <select value={skeletonAlignMethod} onChange={(event) => setSkeletonAlignMethod(event.target.value)}>
-                {skeletonAlignMethods.map((option) => (
-                  <option key={option.value} value={option.value}>{option.label}</option>
-                ))}
-              </select>
-            </label>
-          <p className="status-line">{statusMessage}</p>
-        </section>
+          ) : (
+            <div className="pad-readout">
+              {mode === 4 ? <span>{live.x} · {live.y}</span> : null}
+              <button
+                type="button"
+                aria-label="Center"
+                title="Centre (or double-click the field)"
+                onClick={() => {
+                  isScrubbingRef.current = false
+                  moveTo(...padCenter[mode === 3 ? 'triangle' : 'square'])
+                }}
+              >
+                <Crosshair size={15} />
+              </button>
+            </div>
+          )}
+          {slot('B', 'right', 'up')}
+        </div>
+      </section>
 
-        <FontSelect
-          label="First Font"
-          slot="A"
-          value={fontA}
-          constraint={constraints.A}
-          loading={loading.A}
-          onSelect={setFontA}
-          onConstraint={updateConstraint}
-        />
-
-        <FontSelect
-          label="Second Font"
-          slot="B"
-          value={fontB}
-          constraint={constraints.B}
-          loading={loading.B}
-          onSelect={setFontB}
-          onConstraint={updateConstraint}
-        />
-
-        <section className="control-group">
-          <div className="group-heading">
-            <span>Share Assets</span>
-            <button className="icon-button" type="button" onClick={downloadImage} aria-label="Download generated image">
-              <ImageDown size={16} />
-            </button>
-          </div>
-          <div className="og-preview" style={{ backgroundImage: imageUrl ? `url(${imageUrl})` : undefined }} />
-          <div className="action-grid">
-            <ActionButton icon={<Download size={16} />} onClick={downloadImage}>
-              PNG
-            </ActionButton>
-            <ActionButton icon={<Download size={16} />} onClick={downloadSvg}>
-              SVG
-            </ActionButton>
-            <ActionButton icon={<Download size={16} />} onClick={downloadVariableFont} disabled={fontExport.busy} aria-busy={fontExport.busy}>
-              {fontExport.busy
-                ? `Building ${fontExport.total ? Math.round((100 * fontExport.done) / fontExport.total) : 0}%`
-                : 'Variable font'}
-            </ActionButton>
-            <ActionButton
-              copied={copiedLink}
-              icon={<Link size={16} />}
-              onClick={() => copyText(shareUrl, setCopiedLink)}
-            >
-              Link
-            </ActionButton>
-            <ActionButton
-              copied={copiedCss}
-              icon={<Copy size={16} />}
-              onClick={() => copyText(css, setCopiedCss)}
-            >
-              CSS
-            </ActionButton>
-            <a className="action-button wide" href={twitterUrl} target="_blank" rel="noreferrer">
-              <Share2 size={16} />
-              <span>Twitter</span>
-            </a>
-          </div>
-          <a ref={downloadRef} className="hidden-download" aria-hidden="true" tabIndex="-1" />
-        </section>
-      </aside>
+      <p className="status-line" role="status">{statusMessage}</p>
+      <a ref={downloadRef} className="hidden-download" aria-hidden="true" tabIndex="-1" />
     </main>
   )
 }

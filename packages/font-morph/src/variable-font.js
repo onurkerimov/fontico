@@ -157,10 +157,15 @@ function checksum(bytes) {
 // axes:   [{ tag, name }]  (K axes, 2^K masters; values run 0..100)
 // instances: [{ name, location: [0..100 per axis] }] named instances for font
 //         menus; by default the corners and the middle of the design space.
+// triangle: two axes and three masters per glyph (A, B = axis 1, C = axis 2);
+//         the (1, 1) corner gets no delta, so the font draws
+//         A + x(B - A) + y(C - A), the barycentric blend on x + y <= 100.
 // Returns a Uint8Array holding the font file.
-export function buildVariableFont({ glyphs, axes, instances = null, familyName = 'Fontico Morph', unitsPerEm = 1000, ascender = 800, descender = -200 }) {
+export function buildVariableFont({ glyphs, axes, instances = null, triangle = false, familyName = 'Fontico Morph', unitsPerEm = 1000, ascender = 800, descender = -200 }) {
   const axisCount = axes.length
   const masterCount = 1 << axisCount
+  if (triangle && axisCount !== 2) throw new Error('buildVariableFont: a triangle needs two axes')
+  const ownMasters = triangle ? 3 : masterCount
   const named = instances ?? [
     ...Array.from({ length: masterCount }, (_, mask) => ({
       name: axes.map((axis, index) => `${axis.name} ${mask & (1 << index) ? 100 : 0}`).join(' '),
@@ -168,12 +173,19 @@ export function buildVariableFont({ glyphs, axes, instances = null, familyName =
     })),
     { name: axes.map((axis) => `${axis.name} 50`).join(' '), location: axes.map(() => 50) }
   ]
-  const all = [{ unicode: null, advances: Array(masterCount).fill(Math.round(unitsPerEm / 2)), contours: [] }, ...glyphs]
-  const built = all.map((glyph) => ({
-    ...glyphPoints(glyph.contours.filter((contour) => contour.masters?.length === masterCount && contour.masters.every(Boolean)), masterCount),
-    advances: glyph.advances.map((advance) => Math.max(0, Math.round(advance))),
-    unicode: glyph.unicode
-  }))
+  const all = [{ unicode: null, advances: Array(ownMasters).fill(Math.round(unitsPerEm / 2)), contours: [] }, ...glyphs]
+  const built = all.map((glyph) => {
+    const points = glyphPoints(glyph.contours.filter((contour) => contour.masters?.length === ownMasters && contour.masters.every(Boolean)), ownMasters)
+    const advances = glyph.advances.slice(0, ownMasters).map((advance) => Math.max(0, Math.round(advance)))
+    if (triangle) {
+      // The (1, 1) corner B + C - A, from the rounded values so its
+      // inclusion-exclusion delta is exactly zero.
+      const [a, b, c] = points.points
+      points.points.push(a.map((point, index) => ({ x: b[index].x + c[index].x - point.x, y: b[index].y + c[index].y - point.y })))
+      advances.push(advances[1] + advances[2] - advances[0])
+    }
+    return { ...points, advances, unicode: glyph.unicode }
+  })
 
   // glyf + loca
   const glyf = new Writer()
