@@ -8,6 +8,7 @@
 //   await pool.addFont('inter@700', { base: 'inter', location: { wght: 700 }, slant: 0 })
 //   await pool.text('inter', 'Hamburg')                  -> glyph outlines
 //   await pool.glyph(['inter', 'lora'], 'a', { align })  -> masters or null
+//   await pool.glyph(['inter', 'lora'], ['a', 'b'])      -> masters from inter's a to lora's b
 //   pool.peek(['inter', 'lora'], 'a', { align })         -> masters, null or undefined
 //   pool.keep('preview', keys)                           drop queued work not in keys
 //   pool.warm()                                          start the workers now
@@ -27,9 +28,19 @@ export class CancelledError extends Error {
 // One string per (fonts, options that change the outlines, character): the
 // alignment options and the opt-outs of direct correspondence and contour
 // joining (keys of the defaults are unchanged).
+// `char` is a character, or [from, to] for two fonts: the first font's
+// character and the second's. A pair of the same character is that character.
 export function glyphKey(keys, char, options = {}) {
-  return `${keys.join('|')}\n${optionsKey(options)}\n${char}`
+  return `${keys.join('|')}\n${optionsKey(options)}\n${charKey(char)}`
 }
+
+function charKey(char) {
+  if (!Array.isArray(char)) return char
+  return char[1] === undefined || char[1] === char[0] ? char[0] : `${char[0]}\n${char[1]}`
+}
+
+// What is posted to a worker: one character where both are the same.
+const charOrPair = (char) => (Array.isArray(char) ? (char[1] === undefined || char[1] === char[0] ? char[0] : [char[0], char[1]]) : char)
 
 function optionsKey(options) {
   const align = options.align ?? {}
@@ -360,7 +371,7 @@ export function createEnginePool({
       run: (post) => post({
         op: 'glyph',
         keys,
-        char,
+        char: charOrPair(char),
         options: { align: options.align ?? null, debug: Boolean(options.debug) }
       })
     })

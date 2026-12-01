@@ -8,7 +8,8 @@
 //                                          slanted (styledFont)        -> metrics
 //   { op: 'drop', key }                    forget a font
 //   { op: 'text', key, text }              glyphs of a line (textGlyphs)
-//   { op: 'glyph', keys, char, options }   compatible masters (buildGlyph)
+//   { op: 'glyph', keys, char, options }   compatible masters (buildGlyph);
+//                                          char: a character, or [from, to]
 //   { op: 'assemble', job, entries }       glyphs for a font file, in order
 //   { op: 'assemble', job, finish: { metrics, options } }
 //                                          -> { bytes, glyphCount, skipped, flat }
