@@ -148,7 +148,7 @@ for (const [name, query] of [
   await context.close()
 }
 
-// ---- Styles, presets, the deep matcher and the eight-font cube
+// ---- Styles, presets and the eight-font cube
 {
   const names = (page) => page.locator('.slot-name').allTextContents()
   // A slot with a style: the same file pinned at a weight, by a worker.
@@ -176,15 +176,11 @@ for (const [name, query] of [
   ])
   const bytes = fs.readFileSync(await download.path())
   check('its variable font has a wght axis', bytes.includes(Buffer.from('wght')) && bytes.includes(Buffer.from('fvar')), `${bytes.length} bytes`)
-  // The deep matcher is its own build (and its own cache entry).
+  // An old link with the removed deep matcher opens with the default one.
   await page.goto(`${origin}/?a=inter&b=playfair-display&mix=50&text=Kerimoving&match=deep`)
   await waitFor(page, 'ready')
-  check('match=deep builds', await page.locator('svg.morph-preview path:not(.plain-glyph)').count() > 0)
-  await page.getByRole('button', { name: 'Options, export and share' }).click()
-  check('and shows in the menu', (await page.locator('.menu select').evaluateAll((list) => list.map((item) => item.value))).includes('deep'))
-  await page.locator('.menu select').filter({ hasText: 'Deep (script)' }).selectOption('default')
-  await waitFor(page, 'ready')
-  check('switching the matcher off drops it from the URL', new URL(page.url()).searchParams.get('match') === null)
+  check('an old match=deep link builds', await page.locator('svg.morph-preview path:not(.plain-glyph)').count() > 0)
+  check('and drops match from the URL', new URL(page.url()).searchParams.get('match') === null)
   check('no page errors', errors.length === 0, errors.join('; '))
   check('no long task', await page.evaluate(() => window.__longest) < 50, `${Math.round(await page.evaluate(() => window.__longest))} ms`)
   await context.close()

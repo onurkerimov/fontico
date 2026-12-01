@@ -39,11 +39,7 @@ export const SETS = {
   pair2: ['roboto', 'merriweather'],
   // Three axes: italic (a synthetic slant) x weight x fonts, the corners made
   // the way the app makes them (a file pinned at a weight, then slanted).
-  cube1: ['inter', 'inter:o', 'inter@700', 'inter@700:o', 'roboto', 'roboto:o', 'roboto@700', 'roboto@700:o'],
-  // The deep matcher (matcher: 'deep'), on the letters of a word.
-  deep1: { fonts: ['inter', 'playfair-display'], options: { matcher: 'deep' }, chars: 'Kerimovng' },
-  deep2: { fonts: ['ysabeau-office', 'bonbon'], options: { matcher: 'deep' }, chars: 'Kerimovng', words: ['Kerimoving'] },
-  deepgrid: { fonts: ['inter', 'playfair-display', 'roboto', 'merriweather'], options: { matcher: 'deep' }, chars: 'Kerimovng' }
+  cube1: ['inter', 'inter:o', 'inter@700', 'inter@700:o', 'roboto', 'roboto:o', 'roboto@700', 'roboto@700:o']
 }
 const ALIGN_METHODS = ['closest', 'landmarks']
 const ALIGN_CHARS = 'aegRQ&4$fy'

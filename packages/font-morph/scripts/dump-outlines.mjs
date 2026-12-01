@@ -3,7 +3,7 @@
 // full precision) and prints a SHA-256 per job and of everything, so two
 // versions of the engine can be checked for byte-identical output.
 //
-//   node scripts/dump-outlines.mjs [--fonts DIR] [--jobs grid1,pair1] [--matcher deep] [--out dump.json]
+//   node scripts/dump-outlines.mjs [--fonts DIR] [--jobs grid1,pair1] [--out dump.json]
 
 import fs from 'node:fs'
 import os from 'node:os'
@@ -17,7 +17,6 @@ const argv = process.argv.slice(2)
 for (let i = 0; i < argv.length; i += 2) args[argv[i].slice(2)] = argv[i + 1]
 const fontsDir = args.fonts ?? process.env.FONTICO_FONTS ?? path.join(os.homedir(), '.cache', 'fontico-fonts')
 const jobs = args.jobs ? args.jobs.split(',') : Object.keys(JOBS)
-const options = args.matcher ? { matcher: args.matcher } : {}
 const chars = defaultExportCharacters.slice(1)
 const load = (id) => {
   const bytes = fs.readFileSync(path.join(fontsDir, `${id}.ttf`))
@@ -32,7 +31,7 @@ for (const job of jobs) {
   for (const char of chars) {
     let masters
     try {
-      masters = fonts.length === 4 ? buildGlyphMastersGrid(fonts, char, options) : buildGlyphMasters(fonts[0], fonts[1], char, options)
+      masters = fonts.length === 4 ? buildGlyphMastersGrid(fonts, char) : buildGlyphMasters(fonts[0], fonts[1], char)
     } catch (error) {
       masters = { error: String(error) }
     }

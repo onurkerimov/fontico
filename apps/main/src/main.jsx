@@ -94,12 +94,6 @@ const skeletonAlignMethods = [
   { value: 'closest', label: 'Closest points' },
   { value: 'landmarks', label: 'Landmarks' }
 ]
-// How glyphs are matched: the default corner and stroke matching, or the
-// deep matching of pen strokes (slower; for script and display letters).
-const strokeMatchers = [
-  { value: 'default', label: 'Default' },
-  { value: 'deep', label: 'Deep (script)' }
-]
 const skeletonOverlayColors = { pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
 // Each font has one colour wherever it shows: the dot by its name, its
 // spoke of the triangle, and its lines in the overlay.
@@ -140,7 +134,6 @@ const defaultState = {
   skeletonOverlay: 'off',
   skeletonAlign: noSkeletonAlign,
   skeletonAlignMethod: 'closest',
-  strokeMatcher: 'default',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
     B: { category: 'Serif', trait: 'any' },
@@ -367,7 +360,7 @@ function slotShares(mode, x, y, z = 0) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: bg fg a b mix [text overlay focus align alignby match], then with three fonts
+// URL: bg fg a b mix [text overlay focus align alignby], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
 // fonts=4 a2 b2 mix2, with eight fonts=8 a2 b2 az bz a2z b2z mix2 mix3.
 // A slot is a family id with an optional style: a=inter, a2=inter:700,
@@ -375,7 +368,7 @@ function slotShares(mode, x, y, z = 0) {
 // A slot's constraint is written only when it is not the
 // default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
 // focus: the font kept singled out in the overlay (a b c a2 b2).
-function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod, strokeMatcher }) {
+function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -391,7 +384,6 @@ function encodeState({ palette, mode, picks, customText, position, constraints, 
     params.set('align', encodeSkeletonAlign(skeletonAlign))
     if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
   }
-  if (strokeMatcher && strokeMatcher !== 'default') params.set('match', strokeMatcher)
   if (mode !== 2) {
     params.set('fonts', String(mode))
     for (const slot of slotsByMode[mode].slice(2)) params.set(slotParams[slot], picks[slot])
@@ -490,7 +482,6 @@ function decodeState(previous = null) {
     focusSlot: slotsByMode[mode].find((slot) => slotParams[slot] === params.get('focus')) ?? null,
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
-    strokeMatcher: decodeOption(params.get('match'), strokeMatchers, defaultState.strokeMatcher),
     constraints
   }
 }
@@ -1583,7 +1574,6 @@ function App() {
   const lastOverlayRef = useRef(initial.skeletonOverlay === 'off' ? 'skeleton' : initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
-  const [strokeMatcher, setStrokeMatcher] = useState(initial.strokeMatcher)
   const [constraints, setConstraints] = useState(initial.constraints)
   const skipHistoryPushRef = useRef(true)
   const lastHistoryPushRef = useRef(0)
@@ -1622,7 +1612,7 @@ function App() {
   const compositionText = previewText || defaultPreviewText
   const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
   // Everything the engine is given besides the fonts and the text.
-  const morphOptions = useMemo(() => ({ align: alignOptions, ...(strokeMatcher === 'deep' ? { matcher: 'deep' } : {}) }), [alignOptions, strokeMatcher])
+  const morphOptions = useMemo(() => ({ align: alignOptions }), [alignOptions])
 
   // Every slot: where its font comes from and, once the file is in, the font.
   const sources = useMemo(() => Object.fromEntries(slotNames.map((slot) => [slot, slotSource(picks[slot])])), [picks])
@@ -1642,7 +1632,7 @@ function App() {
   const activeFocus = overlayOn
     ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
     : null
-  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod, strokeMatcher }
+  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
   const query = encodeState(stateForUrl)
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
   const css = [
@@ -1773,7 +1763,6 @@ function App() {
       setHoverSlot(null)
       setSkeletonAlign(next.skeletonAlign)
       setSkeletonAlignMethod(next.skeletonAlignMethod)
-      setStrokeMatcher(next.strokeMatcher)
       setConstraints(next.constraints)
       setOpenSlot(null)
     }
@@ -1792,7 +1781,7 @@ function App() {
   const sampleText = drawText.length <= 14 ? drawText : 'Ag'
   // The eight corners of the cube show their names only.
   const sampleLines = mode === 8 ? [drawText] : [drawText, sampleText]
-  // What changes the outlines: the alignment options and the matcher.
+  // What changes the outlines: the alignment options.
   const plainOptions = morphOptions
   // The overlay data is a by-product of the pairing; it is only asked for
   // while an overlay is shown.
@@ -2441,14 +2430,6 @@ function App() {
                     <span>Align by</span>
                     <select value={skeletonAlignMethod} onChange={(event) => setSkeletonAlignMethod(event.target.value)}>
                       {skeletonAlignMethods.map((option) => (
-                        <option key={option.value} value={option.value}>{option.label}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label className="menu-row">
-                    <span>Matching</span>
-                    <select value={strokeMatcher} onChange={(event) => setStrokeMatcher(event.target.value)}>
-                      {strokeMatchers.map((option) => (
                         <option key={option.value} value={option.value}>{option.label}</option>
                       ))}
                     </select>

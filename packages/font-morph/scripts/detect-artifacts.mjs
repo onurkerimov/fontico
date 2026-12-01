@@ -3,7 +3,7 @@
 //
 //   node scripts/detect-artifacts.mjs [--fonts DIR] [--chars '$&4'] [--jobs grid1,pair1]
 //                                     [--steps 9] [--out report.json] [--compare before.json]
-//                                     [--matcher deep] [--ids a,b[,c,d]] [--name custom]
+//                                     [--ids a,b[,c,d]] [--name custom]
 //
 // Jobs: four 4-font grids (9x9 cells of the two-axis design space) and three
 // 2-font morphs (t = 0..100 in 9 steps). Every printable ASCII glyph by default.
@@ -330,7 +330,7 @@ if (isMainThread && process.argv[1] === fileURLToPath(import.meta.url)) {
   if (!ids) for (const job of jobs) for (const id of JOBS[job]) await fontPath(fontsDir, id)
   const started = Date.now()
   const results = await Promise.all(jobs.map((job) => new Promise((resolve, reject) => {
-    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { job, fontsDir, chars, steps, matcher: args.matcher ?? null, ids } })
+    const worker = new Worker(fileURLToPath(import.meta.url), { workerData: { job, fontsDir, chars, steps, ids } })
     worker.on('message', resolve)
     worker.on('error', reject)
   })))
@@ -341,6 +341,6 @@ if (isMainThread && process.argv[1] === fileURLToPath(import.meta.url)) {
   if (args.out) fs.writeFileSync(args.out, JSON.stringify({ ...report, summary: { total: summary.total, cellsFlagged: summary.cellsFlagged, unbuilt: summary.unbuilt } }))
   if (args.compare) console.log(compare(JSON.parse(fs.readFileSync(args.compare, 'utf8')), report))
 } else if (!isMainThread) {
-  const { job, fontsDir, chars, steps, matcher, ids } = workerData
-  parentPort.postMessage(await runJob(job, fontsDir, chars, steps, matcher ? { matcher } : {}, ids))
+  const { job, fontsDir, chars, steps, ids } = workerData
+  parentPort.postMessage(await runJob(job, fontsDir, chars, steps, {}, ids))
 }
