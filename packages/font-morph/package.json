@@ -4,7 +4,14 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.js"
+    ".": "./src/index.js",
+    "./blend": "./src/blend.js",
+    "./curves": "./src/skeleton-corners.js",
+    "./overlay": "./src/grid-skeleton.js",
+    "./host": "./src/host.js",
+    "./styles": "./src/font-styles.js",
+    "./font-file": "./src/variable-font.js",
+    "./pool": "./src/pool.js"
   },
   "scripts": {
     "check": "node --check src/index.js",

@@ -19,7 +19,7 @@ import {
   styleWeight,
   syntheticSlant,
   weightName
-} from '@kerimov/font-morph'
+} from '@kerimov/font-morph/styles'
 import { googleFontStyles } from '../../../src/google-fonts-styles'
 
 // Slot names. A and B always; C is the third vertex of the triangle; A2 and
