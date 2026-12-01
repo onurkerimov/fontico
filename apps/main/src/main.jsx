@@ -1395,8 +1395,7 @@ function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onS
           {[[0, 100], [100, 100], [50, 0]].map(([vx, vy], index) => (
             <line
               key={index}
-              className={`pad-spoke${colors ? ' pad-spoke-color' : ''}`}
-              style={colors ? { stroke: colors[index] } : undefined}
+              className="pad-spoke"
               x1={puckX}
               y1={100 - y}
               x2={vx}

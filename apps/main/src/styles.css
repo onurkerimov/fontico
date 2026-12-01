@@ -1033,10 +1033,6 @@ button:disabled {
   box-shadow: 0 0 0 2px var(--preview-bg), 0 0 0 4px var(--slot-color);
 }
 
-.pad-lines .pad-spoke-color {
-  stroke-opacity: 0.75;
-}
-
 .pad-corner {
   position: absolute;
   width: 7px;
