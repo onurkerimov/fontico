@@ -1,0 +1,183 @@
+#!/usr/bin/env node
+// Checks the built app in Chromium (Playwright): a font that fails to load
+// stays in its own slot and can be retried, the overlays draw, the history
+// works, and the page is not blocked on the way.
+//
+//   pnpm --dir apps/main exec vite build
+//   node apps/main/scripts/check.mjs [--dist apps/main/dist] [--fonts DIR] [--shots DIR]
+//
+// Fonts are answered from --fonts (see serve.mjs). Exits non-zero on a failure.
+
+import fs from 'node:fs'
+import path from 'node:path'
+import { loadPlaywright } from '../../../packages/font-morph/scripts/playwright.mjs'
+import { defaultFontsDir, routeFonts, serveDist } from './serve.mjs'
+
+const args = {}
+const argv = process.argv.slice(2)
+for (let i = 0; i < argv.length; i += 2) args[argv[i].slice(2)] = argv[i + 1]
+const here = path.dirname(new URL(import.meta.url).pathname)
+const dist = path.resolve(args.dist ?? path.join(here, '..', 'dist'))
+const fontsDir = args.fonts ?? defaultFontsDir
+const shots = args.shots ?? null
+if (shots) fs.mkdirSync(shots, { recursive: true })
+
+const { origin, close } = await serveDist(dist)
+const { chromium } = await loadPlaywright()
+const browser = await chromium.launch()
+let failures = 0
+const check = (name, ok, detail = '') => {
+  if (!ok) failures += 1
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` (${detail})` : ''}`)
+}
+
+async function open(query, { blocked = () => [] } = {}) {
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } })
+  const page = await context.newPage()
+  const errors = []
+  page.on('pageerror', (error) => errors.push(error.message))
+  await page.addInitScript(() => {
+    window.__longest = 0
+    try {
+      new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) window.__longest = Math.max(window.__longest, entry.duration)
+      }).observe({ entryTypes: ['longtask'] })
+    } catch { /* no longtask support */ }
+  })
+  await routeFonts(page, { fontsDir, delay: 60, blocked })
+  await page.goto(`${origin}/?${query}`)
+  return { page, context, errors }
+}
+const morph = (page) => page.locator('svg.morph-preview').getAttribute('data-morph')
+const waitFor = (page, state) => page.waitForFunction((wanted) => document.querySelector('svg.morph-preview')?.getAttribute('data-morph') === wanted, state, { timeout: 60000 })
+const shot = (page, name) => (shots ? page.screenshot({ path: path.join(shots, `${name}.png`) }) : null)
+
+// ---- A font that fails to load, four fonts
+{
+  let blocked = ['roboto']
+  const { page, context, errors } = await open('a=inter&b=playfair-display&fonts=4&a2=roboto&b2=merriweather&mix=50&mix2=50', { blocked: () => blocked })
+  await waitFor(page, 'partial')
+  await page.waitForTimeout(600)
+  const alert = page.locator('.slot-failed [role="alert"]')
+  check('four fonts, one blocked: its slot says so', await alert.count() === 1, await alert.first().textContent().catch(() => ''))
+  check('the other three fonts show their samples', await page.locator('.slot-sample svg path').count() > 0 && await page.locator('.slot:not(.slot-failed) .slot-sample svg').count() === 3)
+  check('the preview draws what it can', await page.locator('svg.morph-preview path[d]').count() > 0)
+  check('the status names the font', /Roboto/.test(await page.locator('.status-line').textContent()))
+  await shot(page, 'failed-font-four')
+  // The rest of the app still works: move the puck, change the text.
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  await page.locator('#preview-text').fill('Still works')
+  await page.waitForTimeout(500)
+  check('the text still changes', (await page.locator('svg.morph-preview').getAttribute('aria-label')).startsWith('Still works'))
+  await page.keyboard.press('Escape')
+  // Retry while it is still blocked: stays failed. Then unblock and retry.
+  await page.getByRole('button', { name: /Retry loading font A2/ }).click()
+  await page.waitForTimeout(700)
+  check('retry while still blocked: still failed', await morph(page) === 'partial' && await alert.count() === 1)
+  blocked = []
+  await page.getByRole('button', { name: /Retry loading font A2/ }).click()
+  await waitFor(page, 'ready')
+  check('retry once it is reachable: the morph is built', await page.locator('.slot-failed').count() === 0)
+  await shot(page, 'failed-font-four-retried')
+  // The dice of a failed slot picks another font.
+  blocked = ['merriweather']
+  await page.evaluate(() => caches.keys().then((names) => Promise.all(names.map((name) => caches.delete(name)))))
+  await page.goto(`${origin}/?a=inter&b=playfair-display&fonts=4&a2=roboto&b2=merriweather&mix=50&mix2=50`)
+  await waitFor(page, 'partial')
+  const before = new URL(page.url()).searchParams.get('b2')
+  await page.getByRole('button', { name: 'Random font B2' }).click()
+  await page.waitForTimeout(300)
+  check('the dice of the failed slot picks another font', new URL(page.url()).searchParams.get('b2') !== before)
+  check('no page errors', errors.length === 0, errors.join('; '))
+  check('no long task', await page.evaluate(() => window.__longest) < 50, `${Math.round(await page.evaluate(() => window.__longest))} ms`)
+  await context.close()
+}
+
+// ---- A font that fails to load, two fonts
+{
+  let blocked = ['playfairdisplay']
+  const { page, context, errors } = await open('a=inter&b=playfair-display&mix=50', { blocked: () => blocked })
+  await waitFor(page, 'partial')
+  await page.waitForTimeout(400)
+  check('two fonts, one blocked: the other is drawn', await page.locator('svg.morph-preview path[d]').count() > 0)
+  check('its slot offers a retry', await page.getByRole('button', { name: /Retry loading font B/ }).count() === 1)
+  await shot(page, 'failed-font-two')
+  blocked = []
+  await page.getByRole('button', { name: /Retry loading font B/ }).click()
+  await waitFor(page, 'ready')
+  check('after the retry the two fonts morph', await page.locator('svg.morph-preview path[mask], svg.morph-preview path:not(.plain-glyph)').count() > 0)
+  check('no page errors', errors.length === 0, errors.join('; '))
+  await context.close()
+}
+
+// ---- A second visit takes the fonts from the Cache API
+{
+  let blocked = []
+  const { page, context, errors } = await open('a=inter&b=playfair-display&mix=50', { blocked: () => blocked })
+  await waitFor(page, 'ready')
+  blocked = ['inter', 'playfairdisplay']
+  await page.reload()
+  await waitFor(page, 'ready').catch(() => {})
+  check('a reload with the network gone still has its fonts', await morph(page) === 'ready')
+  check('no page errors', errors.length === 0, errors.join('; '))
+  await context.close()
+}
+
+// ---- Overlays
+for (const [name, query] of [
+  ['overlay-two-anchors', 'a=inter&b=playfair-display&mix=50&overlay=anchors'],
+  ['overlay-two-structure', 'a=inter&b=playfair-display&mix=50&overlay=structure'],
+  ['overlay-two-parts', 'a=inter&b=playfair-display&mix=50&overlay=parts'],
+  ['overlay-two-aligned', 'a=inter&b=playfair-display&mix=50&overlay=aligned&align=xo-yo-xs-ys'],
+  ['overlay-three-skeleton', 'a=inter&b=playfair-display&fonts=3&c=roboto&mix=33&mix2=33&overlay=skeleton'],
+  ['overlay-four-anchors', 'a=inter&b=playfair-display&fonts=4&a2=roboto&b2=merriweather&mix=50&mix2=50&overlay=anchors'],
+  ['weight-corner', 'a=inter&b=playfair-display&fonts=4&a2=@700&b2=@900&mix=50&mix2=50']
+]) {
+  const { page, context, errors } = await open(query)
+  await waitFor(page, 'ready')
+  if (name.startsWith('overlay')) {
+    await page.waitForFunction(() => document.querySelectorAll('svg.morph-preview .skeleton-overlay *').length > 2, null, { timeout: 30000 }).catch(() => {})
+    check(`${name}: the overlay draws`, await page.locator('svg.morph-preview .skeleton-overlay *').count() > 2)
+  } else {
+    check(`${name}: builds`, await page.locator('svg.morph-preview path[d]').count() > 0, (await page.locator('.slot-name').allTextContents()).join(' / '))
+  }
+  check(`${name}: no page errors`, errors.length === 0, errors.join('; '))
+  await page.waitForTimeout(300)
+  await shot(page, name)
+  await context.close()
+}
+
+// ---- History: every change is an entry, quick ones are folded, Back restores
+{
+  const { page, context, errors } = await open('a=inter&b=playfair-display&mix=50')
+  await waitFor(page, 'ready')
+  const length = () => page.evaluate(() => window.history.length)
+  const start = await length()
+  await page.waitForTimeout(800)
+  await page.getByRole('button', { name: '4 fonts' }).click()
+  await page.waitForTimeout(900)
+  check('a change makes a history entry', await length() === start + 1, `${start} -> ${await length()}`)
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  await page.locator('#preview-text').click()
+  await page.keyboard.type('Quick', { delay: 40 })
+  await page.waitForTimeout(900)
+  check('typing within 700 ms is one entry', await length() === start + 2, `${await length() - start} entries`)
+  check('the text is in the URL', new URL(page.url()).searchParams.get('text') === 'Quick')
+  await page.goBack()
+  await page.waitForTimeout(400)
+  check('Back restores the text', new URL(page.url()).searchParams.get('text') === null && new URL(page.url()).searchParams.get('fonts') === '4')
+  await page.goBack()
+  await page.waitForTimeout(400)
+  check('Back again restores two fonts', new URL(page.url()).searchParams.get('fonts') === null && await page.locator('.blend-2').count() === 1)
+  await page.goForward()
+  await page.waitForTimeout(400)
+  check('Forward restores four fonts', new URL(page.url()).searchParams.get('fonts') === '4' && await page.locator('.blend-4').count() === 1)
+  await waitFor(page, 'ready')
+  check('no page errors', errors.length === 0, errors.join('; '))
+  await context.close()
+}
+
+await browser.close()
+close()
+console.log(failures ? `${failures} check(s) failed` : 'all checks passed')
+process.exit(failures ? 1 : 0)

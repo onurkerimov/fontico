@@ -1073,3 +1073,85 @@ button:disabled {
     transition: none;
   }
 }
+
+/* A font that did not load: said in its own slot, with a retry */
+
+.slot-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  opacity: 1;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+.slot-right .slot-error {
+  justify-content: flex-end;
+}
+
+.slot-center .slot-error {
+  justify-content: center;
+}
+
+.slot-error span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.75;
+}
+
+.slot-error button {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 5px;
+  min-height: 24px;
+  padding: 0 9px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  opacity: 0.85;
+}
+
+.slot-error button:hover,
+.slot-error button:focus-visible {
+  opacity: 1;
+  background: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+.slot-failed .slot-name span {
+  text-decoration: line-through;
+  text-decoration-thickness: 1px;
+  opacity: 0.7;
+}
+
+/* The morph is still being built: a hairline under the preview fills up */
+
+.stage-progress {
+  position: absolute;
+  inset: auto 30% 10px;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+  pointer-events: none;
+}
+
+.stage-progress span {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: currentColor;
+  opacity: 0.7;
+  transform-origin: left center;
+  transition: transform 160ms ease-out;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-progress span {
+    transition: none;
+  }
+}
