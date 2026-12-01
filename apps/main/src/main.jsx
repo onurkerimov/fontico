@@ -297,6 +297,9 @@ function createRandomPalette() {
 
 // A random family within the constraint, other than those in `exclude`,
 // that offers every one of `styles` where any family does.
+// How many times a random font that fails to load is replaced by another.
+const randomLoadTries = 3
+
 function randomFontFor(constraint, exclude = [], styles = []) {
   const options = constrainedRandomFonts(constraint)
   const fresh = options.filter((font) => !exclude.includes(font.id))
@@ -1690,6 +1693,38 @@ function App() {
   const isFailed = (slot) => !sources[slot] || Boolean(failed[sources[slot].fileKey])
   const loadingAny = activeSlots.some(isLoading)
   const failedSlots = activeSlots.filter(isFailed)
+  // Families a dice picked, with how many more times each may be re-rolled
+  // when its file fails to load: a random pick that can't be loaded is
+  // replaced by another random pick, at most `randomLoadTries` times.
+  const rerollBudgetRef = useRef(new Map())
+  const failedRandomFamilies = [...new Set(activeSlots.filter(loadFailed).map((slot) => familyOf(picks[slot])))]
+    .filter((family) => rerollBudgetRef.current.get(family) > 0)
+  useEffect(() => {
+    if (!failedRandomFamilies.length) return
+    let next = picks
+    for (const family of failedRandomFamilies) {
+      const budget = rerollBudgetRef.current.get(family) ?? 0
+      rerollBudgetRef.current.delete(family)
+      if (!slotFamilies(mode, next).includes(family)) continue
+      const before = new Set(slotFamilies(mode, next))
+      next = { ...next, ...rerolledPicks(mode, next, constraints, family) }
+      for (const fresh of slotFamilies(mode, next)) if (!before.has(fresh)) rerollBudgetRef.current.set(fresh, budget - 1)
+    }
+    if (next !== picks) {
+      // Replaces the failed pick in place: no history entry of its own.
+      skipHistoryPushRef.current = true
+      setPicks(next)
+    }
+  }, [failedRandomFamilies.join(' ')])
+
+  // Picks made by a dice: their new families may be re-rolled when they fail.
+  function withRerollBudget(current, rolled) {
+    const before = new Set(slotFamilies(mode, current))
+    const next = { ...current, ...rolled }
+    for (const family of slotFamilies(mode, next)) if (!before.has(family)) rerollBudgetRef.current.set(family, randomLoadTries)
+    return next
+  }
+
   function retryFont(slot) {
     const key = sources[slot]?.fileKey
     if (!key) return
@@ -2034,7 +2069,7 @@ function App() {
   function randomizeSlot(slot) {
     const family = familyOf(picks[slot])
     if (!family) return
-    setPicks((current) => ({ ...current, ...rerolledPicks(mode, current, constraints, family) }))
+    setPicks(withRerollBudget(picks, rerolledPicks(mode, picks, constraints, family)))
   }
 
   // Fills the slots by a preset from the families in use (more, where it
@@ -2072,7 +2107,7 @@ function App() {
   }
 
   function randomizeFonts() {
-    setPicks((current) => ({ ...current, ...rerolledPicks(mode, current, constraints) }))
+    setPicks(withRerollBudget(picks, rerolledPicks(mode, picks, constraints)))
     isScrubbingRef.current = false
     if (mode === 8) moveTo(50, 50, mode, 50)
     else moveTo(...(mode === 3 ? padCenter.triangle : mode === 4 ? padCenter.square : [defaultState.composition]))
