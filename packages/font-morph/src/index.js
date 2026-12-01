@@ -1,6 +1,6 @@
 import opentype from 'opentype.js'
 import paper from 'paper'
-import { buildVariableFont } from './variable-font.js'
+import { axisValue, buildVariableFont } from './variable-font.js'
 import { mergeGridStructure } from './grid-structure.js'
 import { blendSkeletonMasters, skeletonMasters } from './grid-skeleton.js'
 import {
@@ -28,6 +28,8 @@ export const pointMappingOptions = [
 ]
 
 export { canInstanceFont, fontVariationAxes, instanceFont } from './instance-font.js'
+export { axisValue } from './variable-font.js'
+export * from './font-styles.js'
 export { blendSkeletonMasters }
 
 export function parseFont(buffer) {
@@ -1536,7 +1538,7 @@ export function exportVariableFont(fontA, fontB, {
   const bytes = buildVariableFont({
     glyphs,
     axes: [axis],
-    instances: options.instances ?? [0, 50, 100].map((value) => ({ name: `${axis.name} ${value}`, location: [value] })),
+    instances: options.instances ?? [0, 0.5, 1].map((t) => ({ name: `${axis.name} ${Math.round(axisValue(axis, t) * 100) / 100}`, location: [axisValue(axis, t)] })),
     familyName,
     unitsPerEm,
     ascender: metric('ascender', 800),
@@ -1758,6 +1760,11 @@ export function triangleWeights(x, y) {
 
 // A two-axis variable font from four fonts at the corners of the design
 // space: fonts = [A, B, A2, B2]; axis 0 runs A -> B, axis 1 runs A -> A2.
+// With eight fonts, a cube of three axes: font i sits at the corner whose
+// axis k is at its end when bit k of i is set ([A, B, A2, B2] at the start
+// of axis 2, then the same four at its end).
+// Axes are { tag, name, from?, to? } (see buildVariableFont): a weight axis
+// can be { tag: 'wght', name: 'Weight', from: 400, to: 700 }.
 // With three fonts [A, B, C] axis 0 runs A -> B and axis 1 runs A -> C, and
 // the (1, 1) corner gets no delta of its own: the font draws
 // A + x(B - A) + y(C - A), the barycentric blend on the triangle x + y <= 100
@@ -1767,10 +1774,12 @@ export function triangleWeights(x, y) {
 export function exportVariableFontGrid(fonts, {
   characters = defaultExportCharacters,
   familyName = 'Fontico Morph',
-  axes = [{ tag: 'MRPH', name: 'Morph' }, { tag: 'MRP2', name: 'Morph 2' }],
+  axes = null,
   ...options
 } = {}) {
-  if (fonts.length !== 3 && fonts.length !== 4) throw new Error('exportVariableFontGrid needs three or four fonts')
+  if (![3, 4, 8].includes(fonts.length)) throw new Error('exportVariableFontGrid needs three, four or eight fonts')
+  axes = axes ?? defaultGridAxes.slice(0, fonts.length === 8 ? 3 : 2)
+  if (axes.length !== (fonts.length === 8 ? 3 : 2)) throw new Error(`exportVariableFontGrid: ${fonts.length} fonts need ${fonts.length === 8 ? 3 : 2} axes`)
   const triangle = fonts.length === 3
   const unitsPerEm = 1000
   const glyphs = []
@@ -1802,10 +1811,10 @@ export function exportVariableFontGrid(fonts, {
     axes,
     instances: options.instances ?? (triangle
       ? [
-          { name: `${axes[0].name} 0 ${axes[1].name} 0`, location: [0, 0] },
-          { name: `${axes[0].name} 100 ${axes[1].name} 0`, location: [100, 0] },
-          { name: `${axes[0].name} 0 ${axes[1].name} 100`, location: [0, 100] },
-          { name: 'Middle', location: [33.33, 33.33] }
+          { name: `${axes[0].name} 0 ${axes[1].name} 0`, location: [axisValue(axes[0], 0), axisValue(axes[1], 0)] },
+          { name: `${axes[0].name} 100 ${axes[1].name} 0`, location: [axisValue(axes[0], 1), axisValue(axes[1], 0)] },
+          { name: `${axes[0].name} 0 ${axes[1].name} 100`, location: [axisValue(axes[0], 0), axisValue(axes[1], 1)] },
+          { name: 'Middle', location: [axisValue(axes[0], 1 / 3), axisValue(axes[1], 1 / 3)] }
         ]
       : null),
     triangle,
@@ -1816,6 +1825,8 @@ export function exportVariableFontGrid(fonts, {
   })
   return { bytes, glyphCount: glyphs.length + 1, skipped, flat }
 }
+
+const defaultGridAxes = [{ tag: 'MRPH', name: 'Morph' }, { tag: 'MRP2', name: 'Morph 2' }, { tag: 'MRP3', name: 'Morph 3' }]
 
 // The masters of a glyph that follows the first axis only: master i is the
 // first font when bit 0 of i is clear, the second when it is set.
@@ -1838,7 +1849,7 @@ function firstAxisMasters(pair, count) {
   return flat
 }
 
-// Compatible outlines for every character of a text in three or four fonts
+// Compatible outlines for every character of a text in three, four or eight fonts
 // (see exportVariableFontGrid for the order; blend three with { weights }). A character whose outlines
 // cannot share one structure follows the first axis only; one a font lacks
 // is null. options.debug gives every glyph its `debug` (see gridDebug).

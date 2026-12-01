@@ -4,8 +4,9 @@
 //   node scripts/verify-export.mjs --out DIR [--fonts DIR] [--chars '$&4Qb1g']
 //                                  [--dump 'grid1|4|0,0'] (saves an overlay of that render)
 //
-// Builds a 2-axis font from grid1 and a 1-axis font from pair1 (see
-// detect-artifacts.mjs), then:
+// Builds a 2-axis font from grid1, a 1-axis font from pair1 (see
+// detect-artifacts.mjs), a 1-axis wght font (Inter 400 -> 700) and a
+// 3-axis cube (ital x wght x Inter -> Playfair Display, eight masters), then:
 // 1. in Chromium (Playwright) loads each with FontFace, draws every character
 //    with font-variation-settings at several locations (corners, the middle and
 //    off-corner ones such as 25,75), draws the engine's blend of the same
@@ -25,7 +26,8 @@ import {
   buildGlyphMastersGrid,
   blendGlyphMasters,
   exportVariableFont,
-  exportVariableFontGrid
+  exportVariableFontGrid,
+  instanceFont
 } from '../src/index.js'
 import { JOBS } from './detect-artifacts.mjs'
 import { erode, flatten, frameFor, inkMask, piecesFromCommands, rasterWinding } from './artifact-metrics.js'
@@ -43,6 +45,25 @@ const load = (id) => {
   const bytes = fs.readFileSync(path.join(fontsDir, `${id}.ttf`))
   return parseFont(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
 }
+
+// A google/fonts file, downloaded into the fonts directory on first use.
+const fetched = async (relative) => {
+  const file = path.join(fontsDir, relative.replace(/[/[\],]/g, '_'))
+  if (!fs.existsSync(file)) {
+    const response = await fetch(`https://raw.githubusercontent.com/google/fonts/main/ofl/${relative.split('/').map(encodeURIComponent).join('/')}`)
+    if (!response.ok) throw new Error(`could not download ${relative}: ${response.status}`)
+    fs.mkdirSync(fontsDir, { recursive: true })
+    fs.writeFileSync(file, Buffer.from(await response.arrayBuffer()))
+  }
+  const bytes = fs.readFileSync(file)
+  return parseFont(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
+}
+const styleFiles = {
+  inter: ['inter/Inter[opsz,wght].ttf', 'inter/Inter-Italic[opsz,wght].ttf'],
+  playfair: ['playfairdisplay/PlayfairDisplay[wght].ttf', 'playfairdisplay/PlayfairDisplay-Italic[wght].ttf']
+}
+const styleSources = {}
+for (const [id, files] of Object.entries(styleFiles)) styleSources[id] = await Promise.all(files.map(fetched))
 
 const cases = [
   {
@@ -64,8 +85,42 @@ const cases = [
       const masters = Object.fromEntries([...chars].map((char) => [char, buildGlyphMasters(fonts[0], fonts[1], char, { unitsPerEm: 1000 })]))
       return { exported, masters, tags: ['MRPH'] }
     }
+  },
+  {
+    // One family, Regular -> Bold, on a registered wght axis.
+    name: 'weight1',
+    locations: [[400], [700], [550], [475], [625]],
+    toEngine: ([wght]) => [(wght - 400) / 300],
+    build: () => {
+      const fonts = [400, 700].map((wght) => instanceFont(styleSources.inter[0], { wght }))
+      const axis = { tag: 'wght', name: 'Weight', from: 400, to: 700 }
+      const exported = exportVariableFont(fonts[0], fonts[1], { characters: chars, axis })
+      const masters = Object.fromEntries([...chars].map((char) => [char, buildGlyphMasters(fonts[0], fonts[1], char, { unitsPerEm: 1000 })]))
+      return { exported, masters, tags: ['wght'] }
+    }
+  },
+  {
+    // Eight masters: x = ital, y = wght (400 -> 700), z = Inter -> Playfair.
+    name: 'cube1',
+    locations: [[0, 400, 0], [1, 700, 0], [0, 700, 100], [1, 400, 100], [0.5, 550, 50], [0.25, 625, 75], [1, 700, 100]],
+    toEngine: ([ital, wght, morph]) => [ital, (wght - 400) / 300, morph / 100],
+    build: () => {
+      const fonts = Array.from({ length: 8 }, (_, mask) => {
+        const family = styleSources[mask & 4 ? 'playfair' : 'inter']
+        return instanceFont(family[mask & 1 ? 1 : 0], { wght: mask & 2 ? 700 : 400 })
+      })
+      const axes = [
+        { tag: 'ital', name: 'Italic', from: 0, to: 1 },
+        { tag: 'wght', name: 'Weight', from: 400, to: 700 },
+        { tag: 'MRPH', name: 'Morph' }
+      ]
+      const exported = exportVariableFontGrid(fonts, { characters: chars, axes })
+      const masters = Object.fromEntries([...chars].map((char) => [char, buildGlyphMastersGrid(fonts, char, { unitsPerEm: 1000 })]))
+      return { exported, masters, tags: ['ital', 'wght', 'MRPH'] }
+    }
   }
 ]
+const engineLocation = (item, location) => (item.toEngine ? item.toEngine(location) : location.map((v) => v / 100))
 
 const SIZE = 400
 let failures = 0
@@ -85,7 +140,7 @@ for (const item of cases) {
   for (const char of chars) {
     if (!masters[char] || (exported.flat ?? []).includes(char)) continue
     for (const location of item.locations) {
-      const { d } = blendGlyphMasters(masters[char], location.map((v) => v / 100))
+      const { d } = blendGlyphMasters(masters[char], engineLocation(item, location))
       jobs.push({ char, location, d, dump: args.dump === `${item.name}|${char}|${location.join(',')}` })
     }
   }
@@ -165,7 +220,7 @@ for (const item of cases) {
   // Text and paths are antialiased (and snapped) differently, so even a corner,
   // whose outline is the font's own, differs along its edges. An in-between
   // location must not differ more than the corners of the same character do.
-  const isCorner = (location) => location.every((v) => v === 0 || v === 100)
+  const isCorner = (location) => engineLocation(item, location).every((v) => v === 0 || v === 1)
   const allowance = (char) => {
     const corners = results.filter((r) => r.char === char && isCorner(r.location)).map((r) => r.differ)
     return Math.max(...corners) * 1.5 + 30
@@ -237,7 +292,7 @@ print(json.dumps(out))
         else if (op === 'closePath' || op === 'endPath') commands.push({ type: 'Z' })
       }
       const fontPieces = piecesFromCommands(commands)
-      const blend = blendGlyphMasters(masters[char], location.map((v) => v / 100))
+      const blend = blendGlyphMasters(masters[char], engineLocation(item, location))
       const enginePieces = piecesFromCommands(svgCommands(blend.d))
       const frame = frameFor([fontPieces, enginePieces], 2)
       const a = inkMask(rasterWinding(flatten(fontPieces), frame))
