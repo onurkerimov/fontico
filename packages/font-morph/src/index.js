@@ -323,6 +323,27 @@ function classifyParts(paths) {
   return { outers, holes }
 }
 
+// Whether two items fill the same area (non-zero rule), sampled on a grid over
+// the first one's bounds; allows for samples that land on an edge.
+function sameCoverage(original, result, scope, cells = 40) {
+  const bounds = original.bounds
+  if (!(bounds.width > 0 && bounds.height > 0)) return true
+  let differ = 0
+  let filled = 0
+  for (let row = 0; row < cells; row += 1) {
+    for (let column = 0; column < cells; column += 1) {
+      const point = new scope.Point(
+        bounds.left + ((column + 0.5 + 0.0137) / cells) * bounds.width,
+        bounds.top + ((row + 0.5 + 0.0071) / cells) * bounds.height
+      )
+      const inside = original.contains(point)
+      if (inside) filled += 1
+      if (inside !== result.contains(point)) differ += 1
+    }
+  }
+  return differ <= Math.max(2, filled * 0.01)
+}
+
 function normalizeGlyph(pathData) {
   const scope = new paper.PaperScope()
   scope.setup(new scope.Size(canvasSize, canvasSize))
@@ -362,6 +383,10 @@ function normalizeGlyph(pathData) {
       let united = null
       try {
         const resolved = compound.clone({ insert: false }).unite(null, { insert: false })
+        // paper.js can drop whole contours when overlapping contours share
+        // edges exactly (Markazi Text's "k" loses its stem). Such a result
+        // no longer covers what the glyph fills; then unite one by one.
+        if (rawOuters.length > 1 && !sameCoverage(compound, resolved, scope)) throw new Error('lossy union')
         const classified = classifyParts(childrenFromItem(resolved))
         const inkArea = classified.outers.reduce((sum, outer) => sum + Math.abs(outer.area), 0)
         if (classified.outers.length) {
