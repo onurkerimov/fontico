@@ -9,7 +9,8 @@
 // (advances and the cubic pieces of every contour, every number as JavaScript
 // prints it) and the blend at several points of the design space, then a few
 // characters again with the skeleton alignment options on. The two-font
-// sets also dump buildTextInterpolator on a few words. Two dumps of the same
+// sets also dump buildTextInterpolator on a few words, and every set the
+// hash of its exported variable font. Two dumps of the same
 // engine are byte-identical; compare with `cmp` or `shasum`.
 // DIR/timings.json has the build time of each set.
 //
@@ -104,6 +105,26 @@ for (const name of wanted) {
       dump.words[word] = [0, 25, 50, 75, 100].map((amount) => interpolator.interpolate(amount))
     }
     timings[name].wordsMs = Math.round(performance.now() - startedWords)
+  }
+  // The variable font of the set, as the app exports it.
+  if (args.export !== 'no') {
+    engine.clearGlyphCache?.()
+    const startedExport = performance.now()
+    // The font file carries the time it was made; hold the clock still.
+    const now = Date.now
+    Date.now = () => 1700000000000
+    const exported = fonts.length === 2
+      ? engine.exportVariableFont(fonts[0], fonts[1], { characters: characters.join('') })
+      : engine.exportVariableFontGrid(fonts, { characters: characters.join('') })
+    Date.now = now
+    timings[name].exportMs = Math.round(performance.now() - startedExport)
+    dump.export = {
+      bytes: exported.bytes.length,
+      sha256: createHash('sha256').update(exported.bytes).digest('hex'),
+      glyphCount: exported.glyphCount,
+      skipped: exported.skipped,
+      flat: exported.flat ?? []
+    }
   }
   const text = JSON.stringify(dump)
   fs.writeFileSync(path.join(out, `${name}.json`), text)

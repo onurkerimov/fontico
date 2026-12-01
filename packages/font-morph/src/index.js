@@ -17,9 +17,9 @@ import {
   planStructure
 } from './skeleton-corners.js'
 import { decomposeStrokes, matchStrokes, strokeAnchors } from './stroke-match.js'
+import { blendGlyphMasters, blendTextMasters, canvasSize, morphFrameHasPaths, morphFramePaths, morphFrameToSvg, triangleWeights } from './blend.js'
 
 
-export const canvasSize = 1000
 export const glyphBox = 790
 export const pointCount = 96
 // The engine has one mapper. The list is kept so callers can show its name.
@@ -27,8 +27,11 @@ export const pointMappingOptions = [
   { value: 'skeleton-curves', label: 'Skeleton curves' }
 ]
 
+import { fontVariationAxes } from './instance-font.js'
+
 export { canInstanceFont, fontVariationAxes, instanceFont } from './instance-font.js'
 export { blendSkeletonMasters }
+export { blendGlyphMasters, blendTextMasters, canvasSize, morphFrameHasPaths, morphFramePaths, morphFrameToSvg, triangleWeights }
 
 export function parseFont(buffer) {
   const font = opentype.parse(buffer)
@@ -1367,6 +1370,8 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
     pair: curved && (aligned.curves ?? aligned.foldedCurves)?.ranges
       ? { fromPart: from, curves: aligned.curves ?? aligned.foldedCurves, fromShape: aligned.fromShape, toShape: aligned.toShape }
       : null,
+    // Which joints of a curve outline stay smooth on the way (interpolateCurves).
+    smooth: curved && aligned.curves ? aligned.curves.smooth : null,
     // The two end outlines cut into the same pieces: what a font file needs.
     masters: curved && aligned.curves
       ? [aligned.curves.fromCurves, aligned.curves.toCurves]
@@ -1394,6 +1399,8 @@ function buildCompoundGlyphInterpolator(from, to, options = {}) {
 
   return {
     masters: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.masters ?? null),
+    smooth: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.smooth ?? null),
+    outerCount: outerInterpolators.length,
     pairs: [...outerInterpolators, ...holeInterpolators].map((interpolator) => interpolator.pair ?? null),
     // Everything the merge of several pairings looks at.
     grid: {
@@ -1487,50 +1494,6 @@ export function buildTextInterpolator(from, to, ...rest) {
   }
 }
 
-export function morphFrameHasPaths(frame) {
-  return !!frame?.glyphs.some((glyph) => glyph.fills.length)
-}
-
-export function morphFramePaths(frame) {
-  return frame.glyphs.map((glyph, index) => ({
-    id: index,
-    fillPath: glyph.fills.join(' '),
-    holePath: glyph.holes.join(' '),
-    hasHoles: Boolean(glyph.holes.length)
-  })).filter((glyph) => glyph.fillPath)
-}
-
-export function morphFrameToSvg(frame, {
-  fill = '#15171c',
-  background = 'transparent',
-  title = 'Fontico composition'
-} = {}) {
-  const paths = morphFramePaths(frame).map((glyph) => {
-    if (!glyph.hasHoles) {
-      return `<path d="${glyph.fillPath}" fill="${fill}" fill-rule="nonzero" clip-rule="nonzero"/>`
-    }
-
-    const maskId = `fontico-export-hole-mask-${glyph.id}`
-
-    return [
-      `<defs><mask id="${maskId}" maskUnits="userSpaceOnUse" maskContentUnits="userSpaceOnUse" x="0" y="0" width="${canvasSize}" height="${canvasSize}">`,
-      `<rect x="0" y="0" width="${canvasSize}" height="${canvasSize}" fill="black"/>`,
-      `<path d="${glyph.fillPath}" fill="white" fill-rule="nonzero" clip-rule="nonzero"/>`,
-      `<path d="${glyph.holePath}" fill="black" fill-rule="nonzero" clip-rule="nonzero"/>`,
-      `</mask></defs>`,
-      `<path d="${glyph.fillPath}" fill="${fill}" fill-rule="nonzero" clip-rule="nonzero" mask="url(#${maskId})"/>`
-    ].join('')
-  }).join('')
-
-  return [
-    `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${canvasSize} ${canvasSize}" role="img">`,
-    `<title>${title}</title>`,
-    background === 'transparent' ? '' : `<rect width="${canvasSize}" height="${canvasSize}" fill="${background}"/>`,
-    paths,
-    '</svg>'
-  ].join('')
-}
-
 // The printable ASCII range: letters, digits and basic punctuation.
 export const defaultExportCharacters = Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index)).join('')
 
@@ -1557,6 +1520,14 @@ export function buildGlyphMasters(fontA, fontB, char, options = {}) {
     const built = buildCompoundGlyphInterpolator(normalizedGlyph(sides[0].d), normalizedGlyph(sides[1].d), { ...options, strokeParts: Boolean(options.debug) })
     if (built.masters.some((masters) => !masters)) return null
     const result = { advances, contours: built.masters.map((masters) => ({ masters })) }
+    if (options.pairDetails) {
+      // What drawing the pair the way buildTextInterpolator does needs: the
+      // first `outers` contours are filled, the rest are counters.
+      result.outers = built.outerCount
+      built.smooth.forEach((smooth, index) => {
+        if (smooth) result.contours[index].smooth = smooth
+      })
+    }
     if (options.debug) result.debug = gridDebug([built], [0, 1])
     return result
   } catch {
@@ -1603,35 +1574,69 @@ function gridDebug(built, order) {
 // Returns { bytes: Uint8Array, glyphCount, skipped: [chars] }.
 export function exportVariableFont(fontA, fontB, {
   characters = defaultExportCharacters,
-  familyName = 'Fontico Morph',
-  axis = { tag: 'MRPH', name: 'Morph' },
   ...options
 } = {}) {
+  const wanted = [...new Set([...characters])]
+  const entries = wanted.map((char, index) => {
+    options.onProgress?.(index, wanted.length)
+    return { char, glyph: buildGlyphMasters(fontA, fontB, char, { ...options, unitsPerEm: 1000 }) }
+  })
+  options.onProgress?.(wanted.length, wanted.length)
+  const { flat, ...result } = variableFontFromGlyphs([fontA, fontB], entries, options)
+  return result
+}
+
+// The font file for glyphs that were already built (buildGlyph, 1000 units per
+// em): entries = [{ char, glyph }] in the order they go into the font, a null
+// glyph is left out and listed in `skipped`, one that follows the first axis
+// only in `flat`. fonts: the fonts, or just their metrics (fontMetrics), in
+// the order of the masters: two for one axis, three or four for two axes (see
+// exportVariableFontGrid). Returns { bytes, glyphCount, skipped, flat }.
+export function variableFontFromGlyphs(fonts, entries, {
+  familyName = 'Fontico Morph',
+  axis = { tag: 'MRPH', name: 'Morph' },
+  axes = [axis, { tag: 'MRP2', name: 'Morph 2' }],
+  instances = null
+} = {}) {
+  if (fonts.length < 2 || fonts.length > 4) throw new Error('variableFontFromGlyphs needs two, three or four fonts')
+  const pair = fonts.length === 2
+  const triangle = fonts.length === 3
   const unitsPerEm = 1000
   const glyphs = []
   const skipped = []
-  const wanted = [...new Set([...characters])]
-  wanted.forEach((char, index) => {
-    options.onProgress?.(index, wanted.length)
-    const masters = buildGlyphMasters(fontA, fontB, char, { ...options, unitsPerEm })
-    if (!masters) skipped.push(char)
-    else glyphs.push({ unicode: char.codePointAt(0), advances: masters.advances, contours: masters.contours })
-  })
-  options.onProgress?.(wanted.length, wanted.length)
-  const metric = (key, fallback) => Math.round(Math.max(
-    Math.abs(fontA[key] ?? fallback) * (unitsPerEm / fontA.unitsPerEm),
-    Math.abs(fontB[key] ?? fallback) * (unitsPerEm / fontB.unitsPerEm)
-  ))
+  const flat = []
+  for (const { char, glyph } of entries) {
+    if (!glyph) {
+      skipped.push(char)
+      continue
+    }
+    if (glyph.flat) flat.push(char)
+    glyphs.push({ unicode: char.codePointAt(0), advances: glyph.advances, contours: glyph.contours })
+  }
+  const metric = (key, fallback) => Math.round(Math.max(...fonts.map((font) => (
+    Math.abs(font[key] ?? fallback) * (unitsPerEm / font.unitsPerEm)
+  ))))
+  const used = pair ? [axes[0]] : axes
   const bytes = buildVariableFont({
     glyphs,
-    axes: [axis],
-    instances: options.instances ?? [0, 50, 100].map((value) => ({ name: `${axis.name} ${value}`, location: [value] })),
+    axes: used,
+    instances: instances ?? (pair
+      ? [0, 50, 100].map((value) => ({ name: `${used[0].name} ${value}`, location: [value] }))
+      : triangle
+        ? [
+            { name: `${axes[0].name} 0 ${axes[1].name} 0`, location: [0, 0] },
+            { name: `${axes[0].name} 100 ${axes[1].name} 0`, location: [100, 0] },
+            { name: `${axes[0].name} 0 ${axes[1].name} 100`, location: [0, 100] },
+            { name: 'Middle', location: [33.33, 33.33] }
+          ]
+        : null),
+    ...(pair ? {} : { triangle }),
     familyName,
     unitsPerEm,
     ascender: metric('ascender', 800),
     descender: -metric('descender', 200)
   })
-  return { bytes, glyphCount: glyphs.length + 1, skipped }
+  return { bytes, glyphCount: glyphs.length + 1, skipped, flat }
 }
 
 // Compatible outlines of one character in N fonts: the first font is the
@@ -1806,46 +1811,6 @@ function mergeWalks(reference, others, built, options, advances) {
   return { advances, contours: merged.contours, pairings }
 }
 
-// Blend of the masters at a point of the design space. `location` is either
-// an array, location[i] in 0..1 per axis, for the multilinear blend of corner
-// masters (master index = bit mask of the axes at 1), or { weights } with one
-// weight per master (summing to 1), e.g. barycentric weights of three masters
-// at the vertices of a triangle (see triangleWeights).
-// Returns { advance, d } with the outline as path data (y down).
-export function blendGlyphMasters(glyph, location) {
-  const weights = masterWeights(location, glyph.advances.length)
-  const blend = (values) => values.reduce((sum, value, index) => sum + value * weights[index], 0)
-  const d = glyph.contours.map((contour) => curvesToPath(contour.masters[0].map((piece, index) => (
-    piece.map((_, k) => blend(contour.masters.map((pieces) => pieces[index][k])))
-  )))).join(' ')
-  return { advance: blend(glyph.advances), d }
-}
-
-function masterWeights(location, count) {
-  if (location && !Array.isArray(location) && Array.isArray(location.weights)) {
-    if (location.weights.length !== count) throw new Error(`blendGlyphMasters: ${location.weights.length} weights for ${count} masters`)
-    return location.weights
-  }
-  return Array.from({ length: count }, (_, mask) => location.reduce(
-    (weight, value, axis) => weight * (mask & (1 << axis) ? value : 1 - value), 1
-  ))
-}
-
-// Barycentric weights of three masters for the point (x, y) of the triangle
-// A = (0, 0), B = (1, 0), C = (0, 1): the blend A + x(B - A) + y(C - A),
-// which is also what a three-font variable font (axis 1 = x, axis 2 = y)
-// draws. The point is clamped into the triangle.
-export function triangleWeights(x, y) {
-  let u = Math.max(0, Number(x) || 0)
-  let v = Math.max(0, Number(y) || 0)
-  if (u + v > 1) {
-    const sum = u + v
-    u /= sum
-    v /= sum
-  }
-  return [1 - u - v, u, v]
-}
-
 // A two-axis variable font from four fonts at the corners of the design
 // space: fonts = [A, B, A2, B2]; axis 0 runs A -> B, axis 1 runs A -> A2.
 // With three fonts [A, B, C] axis 0 runs A -> B and axis 1 runs A -> C, and
@@ -1856,55 +1821,130 @@ export function triangleWeights(x, y) {
 // that follows axis 0 only (listed in `flat`).
 export function exportVariableFontGrid(fonts, {
   characters = defaultExportCharacters,
-  familyName = 'Fontico Morph',
-  axes = [{ tag: 'MRPH', name: 'Morph' }, { tag: 'MRP2', name: 'Morph 2' }],
   ...options
 } = {}) {
   if (fonts.length !== 3 && fonts.length !== 4) throw new Error('exportVariableFontGrid needs three or four fonts')
-  const triangle = fonts.length === 3
-  const unitsPerEm = 1000
-  const glyphs = []
-  const skipped = []
-  const flat = []
   const wanted = [...new Set([...characters])]
-  let built = 0
-  for (const char of wanted) {
-    options.onProgress?.(built, wanted.length)
-    built += 1
-    let masters = buildGlyphMastersGrid(fonts, char, { ...options, unitsPerEm })
-    if (!masters) {
-      const pair = buildGlyphMasters(fonts[0], fonts[1], char, { ...options, unitsPerEm })
-      if (!pair) {
-        skipped.push(char)
-        continue
-      }
-      flat.push(char)
-      masters = firstAxisMasters(pair, fonts.length)
-    }
-    glyphs.push({ unicode: char.codePointAt(0), advances: masters.advances, contours: masters.contours })
-  }
-  options.onProgress?.(wanted.length, wanted.length)
-  const metric = (key, fallback) => Math.round(Math.max(...fonts.map((font) => (
-    Math.abs(font[key] ?? fallback) * (unitsPerEm / font.unitsPerEm)
-  ))))
-  const bytes = buildVariableFont({
-    glyphs,
-    axes,
-    instances: options.instances ?? (triangle
-      ? [
-          { name: `${axes[0].name} 0 ${axes[1].name} 0`, location: [0, 0] },
-          { name: `${axes[0].name} 100 ${axes[1].name} 0`, location: [100, 0] },
-          { name: `${axes[0].name} 0 ${axes[1].name} 100`, location: [0, 100] },
-          { name: 'Middle', location: [33.33, 33.33] }
-        ]
-      : null),
-    triangle,
-    familyName,
-    unitsPerEm,
-    ascender: metric('ascender', 800),
-    descender: -metric('descender', 200)
+  const entries = wanted.map((char, index) => {
+    options.onProgress?.(index, wanted.length)
+    return { char, glyph: buildGlyph(fonts, char, { ...options, unitsPerEm: 1000 }) }
   })
-  return { bytes, glyphCount: glyphs.length + 1, skipped, flat }
+  options.onProgress?.(wanted.length, wanted.length)
+  return variableFontFromGlyphs(fonts, entries, options)
+}
+
+// Compatible outlines of one character in two, three or four fonts, as the
+// previews and the export use them: buildGlyphMasters for two fonts (with
+// `outers` and the `smooth` joints of every contour), buildGlyphMastersGrid
+// for more, where a character whose outlines cannot share one structure
+// follows the first axis only (`flat`). null when it cannot be built.
+// options.debug: `debug` holds what the overlays draw and nothing else (see
+// overlayDebug), so the result can be posted from a worker.
+export function buildGlyph(fonts, char, options = {}) {
+  let glyph
+  if (fonts.length === 2) glyph = buildGlyphMasters(fonts[0], fonts[1], char, { ...options, pairDetails: true })
+  else {
+    glyph = buildGlyphMastersGrid(fonts, char, options)
+    if (!glyph) {
+      const pair = buildGlyphMasters(fonts[0], fonts[1], char, options)
+      glyph = pair ? firstAxisMasters(pair, fonts.length) : null
+    }
+  }
+  if (glyph?.debug) glyph.debug = overlayDebug(glyph.debug)
+  return glyph
+}
+
+// The part of a grid's debug data (gridDebug) the overlays draw, as plain
+// data: centre lines, corners, matched anchors, the structure plan, the fitted
+// placement and the compatible centre lines. Objects that were shared stay
+// shared (a corner listed as unmatched is the corner of its contour).
+export function overlayDebug(debug) {
+  if (!debug) return null
+  const seen = new Map()
+  const once = (value, make) => {
+    if (!value) return null
+    if (!seen.has(value)) seen.set(value, make(value))
+    return seen.get(value)
+  }
+  const point = (value) => (value ? { x: value.x, y: value.y } : null)
+  const feature = (value) => once(value, (item) => ({ kind: item.kind, convex: item.convex, point: point(item.point) }))
+  const analysis = (value) => once(value, (item) => ({
+    skeleton: item.skeleton
+      ? { branches: item.skeleton.branches.map((branch) => ({ id: branch.id, closed: branch.closed, points: branch.points.map(point) })) }
+      : null,
+    contours: item.contours.map((contour) => ({ features: contour.features.map(feature) }))
+  }))
+  const lines = (list) => list.map((item) => ({ ...item, points: item.points.map(point) }))
+  const structure = (value) => (value ? {
+    branchPairs: value.branchPairs.map((pair) => [...pair]),
+    holePairs: value.holePairs.map((pair) => ({ from: pair.from, to: pair.to, fromCenter: point(pair.fromCenter), toCenter: point(pair.toCenter) })),
+    ops: value.ops.map((op) => ({ type: op.type, side: op.side, a: point(op.a), b: point(op.b), center: point(op.center), target: point(op.target) })),
+    retracting: value.retracting.map((stroke) => ({ side: stroke.side, tip: point(stroke.tip) })),
+    strokes: value.strokes ? {
+      anchors: value.strokes.anchors,
+      parts: { from: lines(value.strokes.parts.from), to: lines(value.strokes.parts.to) },
+      runs: { from: lines(value.strokes.runs.from), to: lines(value.strokes.runs.to) },
+      tails: { from: lines(value.strokes.tails.from), to: lines(value.strokes.tails.to) },
+      anchorPoints: value.strokes.anchorPoints.map((anchor) => ({ kind: anchor.kind, from: point(anchor.from), to: point(anchor.to) }))
+    } : null
+  } : null)
+  const pairing = (value) => once(value, (item) => ({
+    from: analysis(item.from),
+    to: analysis(item.to),
+    structure: structure(item.structure),
+    alignment: item.alignment ? { kx: item.alignment.kx, ky: item.alignment.ky, ox: item.alignment.ox, oy: item.alignment.oy, fitted: Boolean(item.alignment.fitted) } : null,
+    parts: item.parts.map((part) => (part ? {
+      pairs: part.pairs.map((pair) => ({ from: feature(pair.from), to: feature(pair.to) })),
+      unmatchedFrom: part.unmatchedFrom.map(feature),
+      unmatchedTo: part.unmatchedTo.map(feature)
+    } : null))
+  }))
+  return {
+    reference: debug.reference,
+    fonts: debug.fonts.map(analysis),
+    pairings: debug.pairings.map(pairing),
+    skeleton: debug.skeleton.map((stroke) => ({ closed: stroke.closed, masters: stroke.masters.map((master) => (master ? master.map(point) : master)) }))
+  }
+}
+
+// What a page needs of a font without parsing it: the size of its em, its
+// vertical metrics and its variation axes.
+export function fontMetrics(font) {
+  return {
+    unitsPerEm: font.unitsPerEm,
+    ascender: font.ascender,
+    descender: font.descender,
+    axes: fontVariationAxes(font.source ?? font),
+    location: font.location ?? null
+  }
+}
+
+// The glyphs of a line of text, each in its own coordinates (y down, origin
+// on the baseline, `unitsPerEm` units per em, 1000 by default):
+// [{ char, d, bounds, advance, layoutAdvance, kerning, missing }].
+// d: the outline as the font has it (fill it with the non-zero rule), '' for
+// a space; bounds: the box of its points or null; advance: as the masters
+// have it; layoutAdvance and kerning (before this glyph): as textPath sets a
+// line; missing: the font has no glyph for the character.
+export function textGlyphs(font, text, { unitsPerEm = 1000 } = {}) {
+  const scale = unitsPerEm / font.unitsPerEm
+  let previous = null
+  return [...text].map((char) => {
+    const glyph = font.charToGlyph(char)
+    const kerning = previous ? font.getKerningValue(previous, glyph) * scale : 0
+    previous = glyph
+    const commands = char.trim() ? glyph.getPath(0, 0, font.unitsPerEm).commands : []
+    const box = commands.length ? commandBounds(commands) : null
+    return {
+      char,
+      d: commands.length ? pathDataFromCommands(commands, scale, 0, 0) : '',
+      bounds: box ? { x1: box.x1 * scale, y1: box.y1 * scale, x2: box.x2 * scale, y2: box.y2 * scale } : null,
+      advance: (glyph.advanceWidth ?? font.unitsPerEm / 2) * scale,
+      layoutAdvance: (glyph.advanceWidth || font.unitsPerEm * 0.35) * scale,
+      kerning,
+      missing: Boolean(glyph.index === 0 && char !== '\u0000' && char.trim())
+    }
+  })
 }
 
 // The masters of a glyph that follows the first axis only: master i is the
@@ -1945,22 +1985,4 @@ export function buildTextMastersGrid(fonts, text, options = {}) {
     }
     return cache.get(char)
   })
-}
-
-// The text at one point of the design space: outlines (y down, baseline at 0,
-// 1000 units per em) with their x positions, and the total width. `index` is
-// the glyph's place in the text.
-export function blendTextMasters(glyphs, location) {
-  let cursor = 0
-  const placed = []
-  for (const [index, glyph] of glyphs.entries()) {
-    if (!glyph) {
-      cursor += 300
-      continue
-    }
-    const blended = blendGlyphMasters(glyph, location)
-    if (blended.d) placed.push({ d: blended.d, x: cursor, index })
-    cursor += blended.advance
-  }
-  return { glyphs: placed, width: cursor }
 }
