@@ -300,6 +300,18 @@ test('every worker is given the fonts it needs, once', async () => {
   pool.dispose()
 })
 
+test('warmed workers get a font as soon as it is added', async () => {
+  const { pool, logs } = poolOf(3)
+  pool.warm()
+  assert.equal(pool.stats().workers, 3)
+  await withFonts(pool, ['thin'])
+  assert.equal(logs.length, 3)
+  assert.ok(logs.every((log) => log.filter((message) => message.op === 'font' && message.key === 'thin').length === 1))
+  pool.warm()
+  assert.equal(pool.stats().workers, 3, 'never more than the size of the pool')
+  pool.dispose()
+})
+
 test('a font pinned on an axis is made in the worker from its base font', async () => {
   const { pool, sent } = poolOf(1)
   await withFonts(pool, ['thin', 'bold'])

@@ -6,7 +6,10 @@
 //   pnpm --dir apps/main exec vite build
 //   node apps/main/scripts/bench.mjs [--dist apps/main/dist] [--fonts DIR]
 //                                    [--out file.json] [--runs 3] [--delay 100]
-//                                    [--shots DIR]
+//                                    [--shots DIR] [--text0 Intefair] [--keep DIR]
+//
+// --text0: the preview text the page starts with (to compare builds whose
+// default text differs); --keep: where the exported fonts are copied.
 //
 // The fonts are not fetched from GitHub: requests for them are answered from
 // --fonts (default $FONTICO_FONTS or ~/.cache/fontico-fonts, files named
@@ -89,7 +92,7 @@ async function scenario(browser, name, query, shots) {
   await routeFonts(page, { fontsDir, delay })
   const result = { name }
 
-  await page.goto(`${origin}/?${query}`)
+  await page.goto(`${origin}/?${query}${args.text0 ? `&text=${encodeURIComponent(args.text0)}` : ''}`)
   await settled(page)
   let bench = await page.evaluate(() => window.__bench)
   result.load = {
@@ -103,6 +106,8 @@ async function scenario(browser, name, query, shots) {
   // Typing a preview text, one key every 80 ms.
   await page.getByRole('button', { name: 'Options, export and share' }).click()
   await page.locator('#preview-text').click()
+  // A text given in the link is replaced, as typing into the empty field would.
+  if (args.text0) await page.keyboard.press('ControlOrMeta+a')
   const typeStart = await page.evaluate(() => performance.now())
   await page.keyboard.type(typed, { delay: 80 })
   const typeEnd = await page.evaluate(() => performance.now())

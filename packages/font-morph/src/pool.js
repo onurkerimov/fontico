@@ -10,6 +10,7 @@
 //   await pool.glyph(['inter', 'lora'], 'a', { align })  -> masters or null
 //   pool.peek(['inter', 'lora'], 'a', { align })         -> masters, null or undefined
 //   pool.keep('preview', keys)                           drop queued work not in keys
+//   pool.warm()                                          start the workers now
 //   pool.exportFont({ keys, characters, options, font }) -> { promise, cancel }
 //
 // A worker is anything with postMessage / terminate and onmessage / onerror
@@ -67,6 +68,7 @@ export function createEnginePool({
   createWorker,
   createFallbackWorker = null,
   size = 2,
+  eagerFonts = true,
   glyphLimit = 4000,
   textLimit = 300,
   assembleChunk = 6
@@ -272,6 +274,9 @@ export function createEnginePool({
     const record = { source, metrics: null }
     sources.set(key, record)
     record.metrics = enqueue({ priority: 0, needs: [], run: (_, entry) => ensureFont(entry, key) }).promise
+    // The other workers parse it meanwhile, each on its own thread, so the
+    // glyphs that will be asked for next do not wait for that.
+    if (eagerFonts) for (const entry of workers) if (!entry.dead) ensureFont(entry, key).catch(() => {})
     record.metrics.catch(() => {
       if (sources.get(key) === record) sources.delete(key)
     })
@@ -438,6 +443,12 @@ export function createEnginePool({
     }
   }
 
+  // Starts the workers before there is work for them (they take a moment to
+  // load the engine), up to `count` or the size of the pool.
+  function warm(count = size) {
+    while (!disposed && workers.length < Math.min(count, size)) if (!spawn()) break
+  }
+
   function dispose() {
     disposed = true
     const error = new CancelledError('The engine pool was closed')
@@ -464,6 +475,7 @@ export function createEnginePool({
     peek,
     keep,
     exportFont,
+    warm,
     dispose,
     stats: () => ({
       ...counts,

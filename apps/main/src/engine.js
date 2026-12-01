@@ -15,6 +15,9 @@ export const pool = createEnginePool({
   createFallbackWorker: () => inlineWorker(() => import('@kerimov/font-morph/host'))
 })
 
+// The workers load the engine while the first fonts are on their way.
+pool.warm()
+
 const fontStore = 'fontico-fonts-v1'
 const fetchTimeout = 20000
 const keptFonts = 16
