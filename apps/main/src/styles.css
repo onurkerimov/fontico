@@ -8,6 +8,8 @@
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   height: 100%;
 }
 
@@ -29,7 +31,8 @@ body {
 
 button,
 input,
-select {
+select,
+textarea {
   font: inherit;
   color: inherit;
 }
@@ -60,6 +63,7 @@ button:disabled {
   --panel: color-mix(in srgb, var(--preview-text) 5%, var(--preview-bg));
   position: relative;
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr) auto;
   gap: clamp(6px, 1.4vh, 14px);
   height: 100dvh;
@@ -233,6 +237,7 @@ button:disabled {
   color: var(--preview-bg);
 }
 
+.menu textarea,
 .menu input[type="text"],
 .menu select,
 .picker select {
@@ -246,6 +251,17 @@ button:disabled {
   font-size: 13px;
 }
 
+.menu textarea {
+  display: block;
+  height: auto;
+  min-height: 74px;
+  max-height: 40dvh;
+  padding: 8px 10px;
+  line-height: 1.4;
+  resize: vertical;
+}
+
+.menu textarea::placeholder,
 .menu input::placeholder,
 .slot-search::placeholder {
   color: inherit;
@@ -419,6 +435,27 @@ button:disabled {
   box-shadow: 0 0 0 3px var(--preview-bg);
   transform: translate(-50%, -50%);
   pointer-events: none;
+  /* Half there until the pad is pointed at, held or focused, so the text
+     under it shows. */
+  opacity: 0.5;
+  transition: opacity 140ms ease-out;
+}
+
+.pad.pad-held .pad-puck,
+.pad:focus-visible .pad-puck {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .pad:hover .pad-puck {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pad-puck {
+    transition: none;
+  }
 }
 
 .pad:focus-visible {
@@ -440,7 +477,7 @@ button:disabled {
   white-space: nowrap;
 }
 
-.pad-readout span {
+.pad-readout .pad-numbers {
   opacity: 0.6;
 }
 
@@ -959,7 +996,7 @@ button:disabled {
     margin: 0;
   }
 
-  .pad-readout span {
+  .pad-readout .pad-numbers {
     display: none;
   }
 
@@ -1329,6 +1366,7 @@ button:disabled {
 }
 
 .depth span {
+  opacity: 0.6;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.06em;
@@ -1338,4 +1376,409 @@ button:disabled {
 .depth input[type="range"] {
   width: 140px;
   accent-color: var(--preview-text);
+}
+
+/* Preview text: its presets under the field */
+
+.text-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.text-presets .chip {
+  min-height: 28px;
+  padding: 0 9px;
+  border-radius: 999px;
+}
+
+/* Two texts: a label per end, the field the presets fill marked */
+
+.text-end,
+.text-presets-for {
+  font-size: 11px;
+  font-weight: 650;
+  opacity: 0.65;
+}
+
+.text-presets-for {
+  align-self: center;
+  margin-right: 2px;
+}
+
+.menu textarea.text-target {
+  border-color: var(--preview-text);
+}
+
+.chip.text-two {
+  justify-self: start;
+  gap: 7px;
+  padding: 0 12px;
+  border-radius: 999px;
+}
+
+/* Looks: a gallery of whole states, each with its thumbnail */
+
+.look-button {
+  display: flex;
+  gap: 6px;
+  width: auto;
+  padding: 0 12px 0 10px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.look-menu {
+  right: -126px;
+  width: min(520px, calc(100vw - 28px));
+  gap: 12px;
+}
+
+.look-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.look-card {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 6px 8px;
+  border-radius: 12px;
+  text-align: left;
+}
+
+.look-card:hover,
+.look-card.active {
+  background: var(--soft);
+}
+
+.look-thumb {
+  display: block;
+  aspect-ratio: 16 / 10;
+  margin-bottom: 5px;
+  padding: 9% 8%;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+
+.look-card.active .look-thumb {
+  outline: 2px solid var(--preview-text);
+  outline-offset: 1px;
+}
+
+.look-thumb img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  pointer-events: none;
+  transition: transform 160ms ease-out;
+}
+
+.look-card:hover .look-thumb img {
+  transform: scale(1.05);
+}
+
+.look-card strong,
+.look-card small {
+  overflow: hidden;
+  padding: 0 2px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* The fonts of a look: up to two lines. */
+.look-card small {
+  display: -webkit-box;
+  line-height: 1.3;
+  white-space: normal;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.look-card strong {
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.look-card small {
+  font-size: 11px;
+  opacity: 0.6;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .look-thumb img {
+    transition: none;
+  }
+}
+
+/* Play: animates the blend along the slider or round the pad */
+
+.play {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+}
+
+.play button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+
+.play button:hover {
+  background: var(--soft);
+  opacity: 1;
+}
+
+.play .play-toggle {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  opacity: 1;
+}
+
+.play .play-toggle.active {
+  border-color: var(--preview-text);
+  background: var(--preview-text);
+  color: var(--preview-bg);
+}
+
+/* Two fonts: the controls sit left of the slider, the marks under it. */
+.mix {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 12px;
+  align-items: center;
+}
+
+.mix .play {
+  grid-row: 1 / span 2;
+}
+
+.mix input[type="range"],
+.mix .tick-row,
+.mix .mix-axis {
+  grid-column: 2;
+}
+
+@media (pointer: coarse) {
+  .play button {
+    width: 34px;
+    height: 34px;
+  }
+
+  .play .play-toggle {
+    width: 36px;
+    height: 36px;
+  }
+}
+
+/* Phone: everything within the width of the screen. The toolbar keeps its
+   five tools beside the 2/3/4/8 switch, and a menu is a panel across the
+   screen under the toolbar instead of hanging from its button. */
+
+@media (max-width: 640px) {
+  .app {
+    padding-left: max(14px, env(safe-area-inset-left));
+    padding-right: max(14px, env(safe-area-inset-right));
+  }
+
+  .toolbar {
+    gap: 8px;
+  }
+
+  .brand span {
+    display: none;
+  }
+
+  .toolbar-actions {
+    flex: 1 1 auto;
+    justify-content: flex-end;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .mode-switch {
+    flex: none;
+  }
+
+  .mode-switch button {
+    width: 28px;
+    height: 30px;
+  }
+
+  .tool-button,
+  .preset-button,
+  .look-button {
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    padding: 0;
+  }
+
+  /* Room for the names: no chevron beside them, and on the pads no share
+     (the samples fade with it, and the puck shows it). */
+  .slot-name svg {
+    display: none;
+  }
+
+  .blend-3 .slot-share,
+  .blend-4 .slot-share,
+  .blend-8 .slot-share {
+    display: none;
+  }
+
+  /* The pads: play, centre (and the cube's third axis) get their own row
+     above the bottom fonts, which then have half the width each. */
+  .blend-3 .blend-row-bottom,
+  .blend-4 .blend-row-bottom,
+  .blend-8 .blend-row-bottom {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .pad-readout {
+    order: -1;
+    flex: 1 0 100%;
+    justify-content: center;
+  }
+
+  .blend-3 .slot,
+  .blend-4 .slot {
+    max-width: calc(50% - 6px);
+  }
+
+  .mix {
+    column-gap: 8px;
+  }
+
+  .blend-8 .depth {
+    flex: 1 1 auto;
+  }
+
+  .blend-8 .depth input[type="range"] {
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+  }
+
+  .look-button span {
+    display: none;
+  }
+
+  .menu,
+  .preset-menu,
+  .look-menu {
+    position: fixed;
+    top: 54px;
+    right: 10px;
+    left: 10px;
+    width: auto;
+    max-height: calc(100dvh - 66px);
+  }
+
+  .look-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  /* 16px keeps iOS from zooming the page when a field is focused. */
+  .menu textarea,
+  .menu input[type="text"],
+  .menu select,
+  .picker select,
+  .slot-search {
+    font-size: 16px;
+  }
+
+  .chip {
+    font-size: 12px;
+  }
+
+  .text-presets .chip {
+    min-height: 34px;
+    padding: 0 12px;
+  }
+
+  .tick-row button,
+  .pad-label,
+  .mix-axis,
+  .depth span {
+    font-size: 11px;
+  }
+
+  .tick-row button {
+    padding: 6px 0;
+  }
+
+  .picker-weights button {
+    min-width: 38px;
+    height: 32px;
+  }
+
+  .picker-list li {
+    padding: 10px 8px;
+    font-size: 14px;
+  }
+
+  .picker-list li small {
+    font-size: 11px;
+  }
+
+  .preset-item {
+    padding: 9px 8px;
+  }
+}
+
+@media (max-width: 380px) {
+  .tool-button,
+  .preset-button,
+  .look-button {
+    width: 34px;
+  }
+
+  .toolbar-actions {
+    gap: 3px;
+  }
+}
+
+@media (max-width: 350px) {
+  .brand,
+  .tool-dice {
+    display: none;
+  }
+}
+
+/* A phone on its side: the page scrolls, and a menu with it. */
+@media (max-height: 460px) {
+  .blend-field {
+    min-height: 170px;
+  }
+
+  .slot-sample {
+    height: 24px;
+  }
+
+  .menu,
+  .preset-menu,
+  .look-menu {
+    max-height: none;
+  }
+
+  .look-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
 }

@@ -226,7 +226,7 @@ export const presets = [
     build: ([a]) => ({ A: slotValue(a), B: slotValue(a, bold(a)) })
   },
   {
-    id: 'range', fonts: 1, mode: 2, label: 'Weight range', detail: 'Lightest → heaviest',
+    id: 'range', fonts: 1, mode: 2, label: 'Weight range', detail: 'Lightest → heaviest (Light → Black)',
     build: ([a]) => {
       const { weights } = familyStyles(stylesOf(a))
       need(weights.length > 1 ? true : null, `${nameOf(a)} has one weight`)
@@ -236,6 +236,13 @@ export const presets = [
   {
     id: 'italic', fonts: 1, mode: 2, label: 'Italic', detail: 'Upright → Italic',
     build: ([a]) => ({ A: slotValue(a), B: slotValue(a, null, italicAt(a, null)) })
+  },
+  {
+    id: 'bold-italic', fonts: 1, mode: 2, label: 'Bold Italic', detail: 'Regular → Bold Italic',
+    build: ([a]) => {
+      const heavy = bold(a)
+      return { A: slotValue(a), B: slotValue(a, heavy, italicAt(a, heavy)) }
+    }
   },
   {
     id: 'weight-italic', fonts: 1, mode: 4, label: 'Weight × Italic', detail: 'x Italic, y Weight',

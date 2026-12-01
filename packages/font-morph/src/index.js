@@ -1681,12 +1681,18 @@ export function buildTextInterpolator(from, to, ...rest) {
 // The printable ASCII range: letters, digits and basic punctuation.
 export const defaultExportCharacters = Array.from({ length: 95 }, (_, index) => String.fromCharCode(32 + index)).join('')
 
+// The character a font draws: `char` is one character for every font, or one
+// per font ([charOfFirst, charOfSecond, ...]) for masters that go from one
+// character to another.
+const charFor = (char, index) => (Array.isArray(char) ? char[index] ?? char[0] : char)
+
 // Compatible outlines of one character in two fonts, in a 1000-unit em with
 // y pointing down: { advances: [a, b], contours: [{ masters: [piecesA, piecesB] }] }
-// or null when either font lacks the character.
-function buildGlyphMastersOnce(fontA, fontB, char, options = {}) {
+// or null when either font lacks the character. `char`: see charFor.
+function buildGlyphMastersOnce(fontA, fontB, chars, options = {}) {
   const unitsPerEm = options.unitsPerEm ?? 1000
-  const sides = [fontA, fontB].map((font) => {
+  const sides = [fontA, fontB].map((font, which) => {
+    const char = charFor(chars, which)
     const glyph = font.charToGlyph(char)
     if (!glyph || (glyph.index === 0 && char.trim())) return null
     const scale = unitsPerEm / font.unitsPerEm
@@ -1722,7 +1728,11 @@ function buildGlyphMastersOnce(fontA, fontB, char, options = {}) {
   }
 }
 
-export function buildGlyphMasters(fontA, fontB, char, options = {}) {
+// charB: the character the second font draws when it is not the first font's
+// (`char` in fontA morphs into `charB` in fontB). Left out, or the same
+// character, it is the one-character build, unchanged.
+export function buildGlyphMasters(fontA, fontB, charA, options = {}, charB = charA) {
+  const char = charB === charA ? charA : [charA, charB]
   const result = buildGlyphMastersOnce(fontA, fontB, char, options)
   if (!result?.contours.length) return result
   const paths = ownOutlines([fontA, fontB], char, options.unitsPerEm ?? 1000)
@@ -1746,8 +1756,9 @@ export function buildGlyphMastersGrid(fonts, char, options = {}) {
 
 // Every font's own outline of the character as polygons (1000-unit em, y
 // down, as the masters are), for faithfulCorners.
-function ownOutlines(fonts, char, unitsPerEm) {
-  return fonts.map((font) => {
+function ownOutlines(fonts, chars, unitsPerEm) {
+  return fonts.map((font, which) => {
+    const char = charFor(chars, which)
     const scale = unitsPerEm / font.unitsPerEm
     const rings = []
     let ring = null
@@ -2030,9 +2041,10 @@ export function variableFontFromGlyphs(fonts, entries, {
 // null when a font lacks the character or no shared structure was found.
 // options.debug adds `debug`: each font's skeleton, how it was paired with
 // the reference, and compatible centre lines (see gridDebug).
-function buildGlyphMastersGridOnce(fonts, char, options = {}) {
+function buildGlyphMastersGridOnce(fonts, chars, options = {}) {
   const unitsPerEm = options.unitsPerEm ?? 1000
-  const sides = fonts.map((font) => {
+  const sides = fonts.map((font, which) => {
+    const char = charFor(chars, which)
     const glyph = font.charToGlyph(char)
     if (!glyph || (glyph.index === 0 && char.trim())) return null
     const scale = unitsPerEm / font.unitsPerEm
@@ -2242,10 +2254,16 @@ export function exportVariableFontGrid(fonts, {
 // follows the first axis only (`flat`). null when it cannot be built.
 // options.debug: `debug` holds what the overlays draw and nothing else (see
 // overlayDebug), so the result can be posted from a worker.
+// char: one character, or for two fonts a pair [from, to]: the first font's
+// `from` and the second font's `to` (see buildGlyphMasters).
 export function buildGlyph(fonts, char, options = {}) {
   let glyph
-  if (fonts.length === 2) glyph = buildGlyphMasters(fonts[0], fonts[1], char, { ...options, pairDetails: true })
-  else {
+  if (fonts.length === 2) {
+    const [from, to] = Array.isArray(char) ? char : [char, char]
+    glyph = buildGlyphMasters(fonts[0], fonts[1], from, { ...options, pairDetails: true }, to ?? from)
+  } else if (Array.isArray(char)) {
+    throw new Error('A pair of characters needs two fonts')
+  } else {
     glyph = buildGlyphMastersGrid(fonts, char, options)
     if (!glyph) {
       const pair = buildGlyphMasters(fonts[0], fonts[1], char, options)

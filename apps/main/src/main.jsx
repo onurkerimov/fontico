@@ -1,6 +1,7 @@
 import React, { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
+  ArrowLeftRight,
   Check,
   ChevronDown,
   Copy,
@@ -8,10 +9,14 @@ import {
   Dices,
   Grid2x2,
   Download,
+  GalleryVerticalEnd,
   Layers,
   Link,
   Palette,
+  Pause,
+  Play,
   RefreshCw,
+  Repeat,
   RotateCcw,
   Share2,
   Shuffle,
@@ -28,15 +33,17 @@ import { familyStyles, namedInstances, resolveStyle, weightName } from '@kerimov
 import { ensureInPool, loadFontFile, pool, styledRecord } from './engine.js'
 import {
   canvasSize,
-  fitLine,
+  fitRows,
   gridFrame,
   layoutLine,
   pairFrame,
   pairFrameForSvg,
   placePairMasters,
   placePairing,
-  viewBoxForBounds
+  viewBoxForBounds,
+  wrapText
 } from './preview.js'
+import { looks, lookThumb, textPresets } from './looks.js'
 import { bundledGoogleFonts } from '../../../src/google-fonts-catalog'
 import { eightFontsEnabled } from './features.js'
 import {
@@ -360,7 +367,7 @@ function slotShares(mode, x, y, z = 0) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: bg fg a b mix [text overlay focus align alignby], then with three fonts
+// URL: bg fg a b mix [text text2 overlay focus align alignby], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
 // fonts=4 a2 b2 mix2, with eight fonts=8 a2 b2 az bz a2z b2z mix2 mix3.
 // A slot is a family id with an optional style: a=inter, a2=inter:700,
@@ -368,13 +375,16 @@ function slotShares(mode, x, y, z = 0) {
 // A slot's constraint is written only when it is not the
 // default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
 // focus: the font kept singled out in the overlay (a b c a2 b2).
-function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
+// text2: with two fonts, another text for the B end (the slider then morphs
+// text into text2, character by character).
+function encodeState({ palette, mode, picks, customText, customText2 = '', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
   params.set('a', picks.A)
   params.set('b', picks.B)
-  if (customText.trim()) params.set('text', customText.trim())
+  if (decodeCustomText(customText)) params.set('text', decodeCustomText(customText))
+  if (mode === 2 && decodeCustomText(customText2)) params.set('text2', decodeCustomText(customText2))
   params.set('mix', String(position.x))
   if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
@@ -422,12 +432,19 @@ function decodeComposition(value, fallback) {
   return Math.max(0, Math.min(100, Math.round(parsed)))
 }
 
-function decodeCustomText(value) {
-  return (value ?? '').replace(/\s+/g, ' ').trim().slice(0, 48)
-}
+// The preview text: lines of words. Newlines are kept (the URL writes them as
+// %0A); any other run of white space is one space.
+const maxTextLength = 400
+const maxTextLines = 12
 
 function normalizeCustomTextInput(value) {
-  return (value ?? '').replace(/\s+/g, ' ').slice(0, 48)
+  const lines = (value ?? '').replace(/\r\n?/g, '\n').replace(/[^\S\n]+/g, ' ').split('\n')
+  const kept = lines.length > maxTextLines ? [...lines.slice(0, maxTextLines - 1), lines.slice(maxTextLines - 1).join(' ')] : lines
+  return [...kept.join('\n')].slice(0, maxTextLength).join('')
+}
+
+function decodeCustomText(value) {
+  return normalizeCustomTextInput(value).replace(/ ?\n ?/g, '\n').replace(/\n{3,}/g, '\n\n').trim()
 }
 
 
@@ -437,8 +454,9 @@ function decodeOption(value, options, fallback) {
 
 // `previous` (the state on screen) fills in what the URL leaves out when
 // moving through history: the fonts and constraints of slots not in use.
-function decodeState(previous = null) {
-  const params = new URLSearchParams(window.location.search)
+// `search`: the query to read, when it is not the address bar's (a look).
+function decodeState(previous = null, search = window.location.search) {
+  const params = new URLSearchParams(search)
   const bg = decodeHexColor(params.get('bg'))
   const text = decodeHexColor(params.get('fg'))
   const wantedMode = Number(params.get('fonts'))
@@ -472,6 +490,7 @@ function decodeState(previous = null) {
     mode,
     picks,
     customText: decodeCustomText(params.get('text')),
+    customText2: mode === 2 ? decodeCustomText(params.get('text2')) : '',
     position: normalizePosition(
       mode,
       decodeComposition(params.get('mix'), defaultState.composition),
@@ -524,7 +543,7 @@ function blendToSvg(view, { fill, background, title }) {
   const box = [x + width / 2 - size / 2, y + height / 2 - size / 2, size, size].map((value) => Number(value.toFixed(2)))
   // A glyph drawn as plain fonts exports the font with the largest share.
   const outline = (glyph) => glyph.d ?? glyph.layers.reduce((best, layer) => (layer.opacity > best.opacity ? layer : best)).d
-  const paths = view.glyphs.map((glyph) => `<path d="${outline(glyph)}" transform="translate(${glyph.x} 0)"/>`).join('')
+  const paths = view.glyphs.map((glyph) => `<path d="${outline(glyph)}" transform="translate(${Number(glyph.x.toFixed(2))} ${glyph.y ?? 0})"/>`).join('')
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${box.join(' ')}" width="1000" height="1000">` +
     `<title>${escapeXml(title)}</title>` +
     `<rect x="${box[0]}" y="${box[1]}" width="${size}" height="${size}" fill="${background}"/>` +
@@ -964,15 +983,15 @@ function GridOverlay({ masters, placed, weights, colors, mode, focus, ghost, flo
                   colors={pairColors(colors[reference], colors[target])}
                 />
                 <g strokeWidth={unit * 2.4} strokeLinecap="butt">
-                  <line x1={advance * 0.25} x2={advance * 0.5} y1={floor} y2={floor} stroke={colors[reference]} />
-                  <line x1={advance * 0.5} x2={advance * 0.75} y1={floor} y2={floor} stroke={colors[target]} strokeDasharray={`${unit * 2.4} ${unit * 1.6}`} />
+                  <line x1={advance * 0.25} x2={advance * 0.5} y1={item.floor ?? floor} y2={item.floor ?? floor} stroke={colors[reference]} />
+                  <line x1={advance * 0.5} x2={advance * 0.75} y1={item.floor ?? floor} y2={item.floor ?? floor} stroke={colors[target]} strokeDasharray={`${unit * 2.4} ${unit * 1.6}`} />
                 </g>
               </>
             )
           }
         }
         return (
-          <g key={item.index} transform={`translate(${item.x} 0)`}>
+          <g key={item.index} transform={`translate(${item.x} ${item.y ?? 0})`}>
             {layer}
             {ghost !== null && !pairMode ? (
               <path
@@ -993,6 +1012,10 @@ function GridOverlay({ masters, placed, weights, colors, mode, focus, ghost, flo
 }
 
 const pickerLimit = 80
+// Every look's query the way the app writes it, to tell which one is open.
+const lookQueries = Object.fromEntries(looks.map((look) => (
+  [look.id, encodeState(decodeState(null, `?${look.query}`))]
+)))
 
 // Fonts for the open picker: within the slot's constraint, narrowed by the
 // search; when the constraint leaves nothing, the search runs over everything.
@@ -1306,6 +1329,8 @@ function snapTriangle(x, y) {
 function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onStart, onCommit, children }) {
   const fieldRef = useRef(null)
   const draggingRef = useRef(false)
+  // While the pad is held (a finger has no hover) the puck is fully there.
+  const [held, setHeld] = useState(false)
   const triangle = shape === 'triangle'
   const puckX = triangle ? x + y / 2 : x
 
@@ -1326,6 +1351,7 @@ function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onS
     fieldRef.current.focus({ preventScroll: true })
     fieldRef.current.setPointerCapture(event.pointerId)
     draggingRef.current = true
+    setHeld(true)
     onStart()
     onMove(...pointFromEvent(event))
   }
@@ -1336,6 +1362,7 @@ function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onS
   }
 
   function endDrag() {
+    setHeld(false)
     if (!draggingRef.current) return
     draggingRef.current = false
     onCommit()
@@ -1368,7 +1395,7 @@ function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onS
   return (
     <div
       ref={fieldRef}
-      className={`blend-field pad pad-${shape}`}
+      className={`blend-field pad pad-${shape}${held ? ' pad-held' : ''}`}
       role="slider"
       tabIndex="0"
       aria-label={label}
@@ -1427,17 +1454,22 @@ function axisCaption(info, forward, back) {
   return `${info.label} ${forward}`
 }
 
-// The presets, by how many families they use. Each says what its axes are
+// The presets, by the control they give. Each says what its axes are
 // with the fonts in use; one the fonts cannot fill says why.
 function PresetMenu({ mode, picks, current, onChoose }) {
   const families = slotFamilies(mode, picks)
   const name = (id) => fontMap.get(id)?.family ?? id
-  const groups = [1, 2, 3, 4].map((count) => ({ count, items: availablePresets.filter((preset) => preset.fonts === count) }))
+  // By the control they give: the slider's presets together (one family's
+  // weight or italic, or two families), then the triangle's, the pad's ...
+  const titles = { 2: '2 fonts · slider', 3: '3 fonts · triangle', 4: '4 fonts · pad', 8: '8 fonts · cube' }
+  const groups = modes
+    .map((count) => ({ count, items: availablePresets.filter((preset) => preset.mode === count).sort((a, b) => (count === 2 ? b.fonts - a.fonts : a.fonts - b.fonts)) }))
+    .filter((group) => group.items.length)
   return (
     <div className="menu preset-menu" id="preset-menu" role="dialog" aria-label="Axis presets">
       {groups.map((group) => (
         <section key={group.count}>
-          <h2>{group.count === 1 ? `1 font${families[0] ? ` · ${name(families[0])}` : ''}` : `${group.count} fonts`}</h2>
+          <h2>{titles[group.count]}</h2>
           <div className="preset-list">
             {group.items.map((preset) => {
               // Only what this preset can say from the families in use;
@@ -1459,6 +1491,7 @@ function PresetMenu({ mode, picks, current, onChoose }) {
                   <span className="preset-text">
                     <strong>{preset.label}</strong>
                     <small>
+                      {preset.fonts === 1 && families[0] && !unavailable ? `${name(families[0])}: ` : ''}
                       {unavailable ?? preset.detail}
                       {check.slanted?.length ? ' · synthetic slant' : ''}
                     </small>
@@ -1475,12 +1508,127 @@ function PresetMenu({ mode, picks, current, onChoose }) {
   )
 }
 
+// The looks: cards with a thumbnail (the app's own drawing of the look, on
+// the look's colours), each opening a whole state.
+function LookGallery({ current, onChoose }) {
+  return (
+    <div className="menu look-menu" id="look-menu" role="dialog" aria-label="Looks">
+      <h2>Looks</h2>
+      <div className="look-grid">
+        {looks.map((look) => {
+          const params = new URLSearchParams(look.query)
+          return (
+            <button
+              key={look.id}
+              type="button"
+              className={`look-card${current === look.id ? ' active' : ''}`}
+              aria-pressed={current === look.id}
+              title={`${look.label}: ${look.note}`}
+              onClick={() => onChoose(look)}
+            >
+              <span className="look-thumb" style={{ background: `#${params.get('bg')}` }}>
+                <img src={lookThumb(look)} alt="" loading="lazy" decoding="async" draggable="false" />
+              </span>
+              <strong>{look.label}</strong>
+              <small>{look.note}</small>
+            </button>
+          )
+        })}
+      </div>
+      <p className="menu-hint">A look sets the fonts, colours, text and position. Back returns to what you had.</p>
+    </div>
+  )
+}
+
 function ActionButton({ copied, icon, copiedIcon = <Check size={15} />, children, ...props }) {
   return (
     <button className="action-button" type="button" {...props}>
       {copied ? copiedIcon : icon}
       <span>{copied ? 'Copied' : children}</span>
     </button>
+  )
+}
+
+// Playing the blend: the puck travels a path, [x, y] by [x, y]. Two fonts: the
+// slider from end to end. Three and four (and the front face of eight): round
+// the corners and back to the first. "Loop" starts over at the end of the
+// path (which, round the corners, is where it began); "alternate" turns back.
+const playPaths = {
+  2: [[0], [100]],
+  3: [[0, 0], [100, 0], [0, 100], [0, 0]],
+  4: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]],
+  8: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]]
+}
+// Milliseconds for one stretch of the path (end to end, corner to corner).
+const playStretch = 2600
+const playStyles = ['loop', 'alternate']
+const playSpeeds = [{ value: 1, label: '1×' }, { value: 2, label: '2×' }, { value: 0.5, label: '½×' }]
+
+// The point at u (0..1) of a path, every stretch taking as long.
+function pathPoint(path, u) {
+  const at = Math.min(Math.max(u, 0), 1) * (path.length - 1)
+  const index = Math.min(Math.floor(at), path.length - 2)
+  const t = at - index
+  return path[index].map((value, k) => value + (path[index + 1][k] - value) * t)
+}
+
+// The u of the point of a path nearest to a position: where playing starts.
+function pathNearest(path, position) {
+  const here = [position.x, position.y]
+  let best = 0
+  let bestDistance = Infinity
+  for (let step = 0; step <= 400; step += 1) {
+    const point = pathPoint(path, step / 400)
+    const distance = point.reduce((sum, value, k) => sum + (value - here[k]) ** 2, 0)
+    if (distance < bestDistance - 1e-9) {
+      best = step / 400
+      bestDistance = distance
+    }
+  }
+  return best
+}
+
+function readPlayPreference() {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem('fontico-play') ?? '{}')
+    return {
+      style: playStyles.includes(stored.style) ? stored.style : 'loop',
+      speed: playSpeeds.some((speed) => speed.value === stored.speed) ? stored.speed : 1
+    }
+  } catch {
+    return { style: 'loop', speed: 1 }
+  }
+}
+
+// Play / pause, loop or alternate, and the speed.
+function PlayControls({ playing, style, speed, onToggle, onStyle, onSpeed }) {
+  const speedLabel = playSpeeds.find((option) => option.value === speed)?.label ?? '1×'
+  return (
+    <div className="play" role="group" aria-label="Animate the blend">
+      <button
+        type="button"
+        className={`play-toggle${playing ? ' active' : ''}`}
+        aria-label={playing ? 'Pause' : 'Play'}
+        aria-pressed={playing}
+        title={playing ? 'Pause' : style === 'loop' ? 'Play: loop' : 'Play: back and forth'}
+        onClick={onToggle}
+      >
+        {playing ? <Pause size={15} /> : <Play size={15} />}
+      </button>
+      <button
+        type="button"
+        className="play-style"
+        aria-label={`Playback: ${style === 'loop' ? 'loop' : 'alternate'}. Switch to ${style === 'loop' ? 'alternate' : 'loop'}`}
+        title={style === 'loop' ? 'Loop: starts over at the end. Click for back and forth' : 'Alternate: back and forth. Click for loop'}
+        data-style={style}
+        onClick={onStyle}
+      >
+        {style === 'loop' ? <Repeat size={14} /> : <ArrowLeftRight size={14} />}
+      </button>
+      <button type="button" className="play-speed" aria-label={`Speed ${speedLabel}. Change`} title="Speed" onClick={onSpeed}>
+        {speedLabel}
+      </button>
+    </div>
   )
 }
 
@@ -1545,13 +1693,13 @@ function GridGlyphs({ glyphs }) {
           key={`plain-${glyph.index}-${index}`}
           className="plain-glyph"
           d={layer.d}
-          transform={`translate(${glyph.x} 0)`}
+          transform={`translate(${glyph.x} ${glyph.y ?? 0})`}
           fill="currentColor"
           fillRule="nonzero"
           opacity={layer.opacity}
         />
       ))
-    : [<path key={`blend-${glyph.index}`} d={glyph.d} transform={`translate(${glyph.x} 0)`} fill="currentColor" fillRule="nonzero" />]
+    : [<path key={`blend-${glyph.index}`} d={glyph.d} transform={`translate(${glyph.x} ${glyph.y ?? 0})`} fill="currentColor" fillRule="nonzero" />]
   ))
 }
 
@@ -1561,6 +1709,11 @@ function App() {
   const [mode, setMode] = useState(initial.mode)
   const [picks, setPicks] = useState(initial.picks)
   const [customText, setCustomText] = useState(initial.customText)
+  // Two fonts can have a text of their own at the B end: off unless the link
+  // has one. `textTarget`: the field the text presets fill (1 or 2).
+  const [customText2, setCustomText2] = useState(initial.customText2)
+  const [textTwoOn, setTextTwoOn] = useState(Boolean(initial.customText2))
+  const [textTarget, setTextTarget] = useState(1)
   // Where the blend is: x is the slider / axis 1 / share of B, y is axis 2 /
   // share of C. `live` follows the pointer; `position` is what the URL holds.
   const [position, setPosition] = useState(initial.position)
@@ -1582,6 +1735,8 @@ function App() {
   const [failed, setFailed] = useState({})
   const [presetsOpen, setPresetsOpen] = useState(false)
   const presetsRef = useRef(null)
+  const [looksOpen, setLooksOpen] = useState(false)
+  const looksRef = useRef(null)
   // File keys that are being asked for again after they failed to load.
   const [retries, setRetries] = useState({})
   const [poolTick, bumpPool] = usePoolTick()
@@ -1600,6 +1755,12 @@ function App() {
   const exportTaskRef = useRef(null)
   const liveRef = useRef(initial.position)
   const isScrubbingRef = useRef(false)
+  // Playing moves `live` only, frame by frame; the URL (and the history)
+  // hears of it when it stops.
+  const [playing, setPlaying] = useState(false)
+  const [playPreference, setPlayPreference] = useState(readPlayPreference)
+  const modeRef = useRef(initial.mode)
+  modeRef.current = mode
   const stateRef = useRef(null)
   stateRef.current = { palette, picks, constraints, position }
 
@@ -1608,8 +1769,29 @@ function App() {
   const activeFontB = fontMap.get(familyOf(picks.B)) ?? fontMap.get(defaultState.picks.B)
   const previewPalette = textPalette(palette)
   const morphAmount = live.x
-  const previewText = customText.trim()
-  const compositionText = previewText || defaultPreviewText
+  const compositionText = decodeCustomText(customText) || defaultPreviewText
+  // The room the preview has (width / height), which decides where a long
+  // text breaks; the element changes with the mode.
+  const [previewElement, setPreviewElement] = useState(null)
+  const [previewAspect, setPreviewAspect] = useState(1.6)
+  useEffect(() => {
+    if (!previewElement || !window.ResizeObserver) return undefined
+    const measure = () => {
+      const box = previewElement.getBoundingClientRect()
+      if (box.width > 0 && box.height > 0) setPreviewAspect(Math.round((box.width / box.height) * 10) / 10)
+    }
+    const observer = new ResizeObserver(measure)
+    observer.observe(previewElement)
+    measure()
+    return () => observer.disconnect()
+  }, [previewElement])
+  // The lines of the text: per line the indices of its characters.
+  const textRows = useMemo(() => wrapText([...compositionText], previewAspect), [compositionText, previewAspect])
+  // The text of the B end, when it has its own (two fonts only; left empty,
+  // or the same as the first, there is one text as ever).
+  const secondText = mode === 2 && textTwoOn ? decodeCustomText(customText2) : ''
+  const dual = Boolean(secondText) && secondText !== compositionText
+  const textRows2 = useMemo(() => (dual ? wrapText([...secondText], previewAspect) : textRows), [dual, secondText, textRows, previewAspect])
   const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
   // Everything the engine is given besides the fonts and the text.
   const morphOptions = useMemo(() => ({ align: alignOptions }), [alignOptions])
@@ -1632,8 +1814,9 @@ function App() {
   const activeFocus = overlayOn
     ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
     : null
-  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
+  const stateForUrl = { palette, mode, picks, customText, customText2: textTwoOn ? customText2 : '', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
   const query = encodeState(stateForUrl)
+  const currentLook = looks.find((look) => lookQueries[look.id] === query)?.id ?? null
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
   const css = [
     `--composition-bg: ${toHex(previewPalette.background)};`,
@@ -1745,26 +1928,42 @@ function App() {
     lastHistoryPushRef.current = now
   }, [query])
 
+  // Puts a whole decoded state on screen (a step through history, a look).
+  function showState(next) {
+    setPlaying(false)
+    lastHistoryPushRef.current = 0
+    isScrubbingRef.current = false
+    liveRef.current = next.position
+    setPalette(next.palette)
+    setMode(next.mode)
+    setPicks(next.picks)
+    setCustomText(next.customText)
+    setCustomText2((current) => next.customText2 || (next.mode === 2 ? '' : current))
+    setTextTwoOn(Boolean(next.customText2))
+    setTextTarget(1)
+    setPosition(next.position)
+    setLive(next.position)
+    setSkeletonOverlay(next.skeletonOverlay)
+    setFocusSlot(next.focusSlot)
+    setHoverSlot(null)
+    setSkeletonAlign(next.skeletonAlign)
+    setSkeletonAlignMethod(next.skeletonAlignMethod)
+    setConstraints(next.constraints)
+    setOpenSlot(null)
+  }
+  const showStateRef = useRef(showState)
+  showStateRef.current = showState
+
+  // A look is a link opened in place: one history entry, so Back undoes it.
+  function openLook(look) {
+    setLooksOpen(false)
+    showState(decodeState(stateRef.current, `?${look.query}`))
+  }
+
   useEffect(() => {
     const onPopState = () => {
-      const next = decodeState(stateRef.current)
       skipHistoryPushRef.current = true
-      lastHistoryPushRef.current = 0
-      isScrubbingRef.current = false
-      liveRef.current = next.position
-      setPalette(next.palette)
-      setMode(next.mode)
-      setPicks(next.picks)
-      setCustomText(next.customText)
-      setPosition(next.position)
-      setLive(next.position)
-      setSkeletonOverlay(next.skeletonOverlay)
-      setFocusSlot(next.focusSlot)
-      setHoverSlot(null)
-      setSkeletonAlign(next.skeletonAlign)
-      setSkeletonAlignMethod(next.skeletonAlignMethod)
-      setConstraints(next.constraints)
-      setOpenSlot(null)
+      showStateRef.current(decodeState(stateRef.current))
     }
     window.addEventListener('popstate', onPopState)
     return () => window.removeEventListener('popstate', onPopState)
@@ -1777,10 +1976,36 @@ function App() {
   const memberKeys = members.map((member) => member?.key ?? '').join(' ')
   const allLoaded = members.every(Boolean)
   const drawText = compositionText.replace(/\n/g, ' ')
-  // Each font's own sample: the preview text when it is short, else "Ag".
-  const sampleText = drawText.length <= 14 ? drawText : 'Ag'
+  const drawText2 = dual ? secondText.replace(/\n/g, ' ') : drawText
+  // The text a font sets: with two texts the second font sets the second.
+  const textOf = (index) => (dual && index === 1 ? drawText2 : drawText)
+  const bothTexts = `${drawText}\n${drawText2}`
+  // Each font's own sample: its text when that is short, else "Ag".
+  const sampleTextOf = (index) => (textOf(index).length <= 14 ? textOf(index) : 'Ag')
   // The eight corners of the cube show their names only.
-  const sampleLines = mode === 8 ? [drawText] : [drawText, sampleText]
+  const sampleLinesOf = (index) => (mode === 8 ? [textOf(index)] : [textOf(index), sampleTextOf(index)])
+  // What is morphed, cell by cell: `a` / `b` the place of the character in
+  // either text, `char` what to build masters of (a character, a pair of
+  // different ones, or null). One text: its characters. Two texts: their
+  // drawable characters in order, the first with the first; one a text has
+  // more of grows from (shrinks to) a `ghost` of itself.
+  const cells = useMemo(() => {
+    if (!dual) return [...drawText].map((char, index) => ({ a: index, b: index, char: char.trim() ? char : null, ghost: null }))
+    const drawable = (text) => [...text].map((char, index) => ({ char, index })).filter((entry) => entry.char.trim())
+    const from = drawable(drawText)
+    const to = drawable(drawText2)
+    return Array.from({ length: Math.max(from.length, to.length) }, (_, order) => {
+      const a = from[order] ?? null
+      const b = to[order] ?? null
+      return {
+        a: a ? a.index : null,
+        b: b ? b.index : null,
+        char: a && b ? (a.char === b.char ? a.char : [a.char, b.char]) : null,
+        ghost: a && b ? null : a ? 'a' : 'b'
+      }
+    })
+  }, [dual, drawText, drawText2])
+  const cellName = (char) => (Array.isArray(char) ? char.join('\n') : char)
   // What changes the outlines: the alignment options.
   const plainOptions = morphOptions
   // The overlay data is a by-product of the pairing; it is only asked for
@@ -1788,12 +2013,12 @@ function App() {
   const glyphOptions = useMemo(() => ({ ...morphOptions, debug: overlayOn }), [morphOptions, overlayOn])
 
   useEffect(() => {
-    for (const member of members) {
-      if (!member) continue
+    members.forEach((member, index) => {
+      if (!member) return
       ensureInPool(member)
-      for (const line of new Set(sampleLines)) pool.text(member.key, line).then(bumpPool, bumpPool)
-    }
-  }, [memberKeys, drawText, sampleLines.join('\n')])
+      for (const line of new Set(sampleLinesOf(index))) pool.text(member.key, line).then(bumpPool, bumpPool)
+    })
+  }, [memberKeys, bothTexts, mode])
 
   // One build per character, in the workers. Characters that were built before
   // (for these fonts and alignment options) are there at once, so typing only
@@ -1808,9 +2033,12 @@ function App() {
     const request = () => {
       members.forEach(ensureInPool)
       const names = []
-      for (const char of new Set([...drawText])) {
-        if (!char.trim()) continue
+      const asked = new Set()
+      for (const { char } of cells) {
+        if (!char) continue
         const name = glyphKey(keys, char, glyphOptions)
+        if (asked.has(name)) continue
+        asked.add(name)
         names.push(name)
         if (pool.peek(keys, char, glyphOptions) !== undefined) continue
         pool.glyph(keys, char, glyphOptions).then(bumpPool, (error) => {
@@ -1821,54 +2049,54 @@ function App() {
       }
       pool.keep('preview', names)
     }
-    const typing = lastBuildRef.current.fonts === memberKeys && lastBuildRef.current.text !== drawText
-    lastBuildRef.current = { fonts: memberKeys, text: drawText }
+    const typing = lastBuildRef.current.fonts === memberKeys && lastBuildRef.current.text !== bothTexts
+    lastBuildRef.current = { fonts: memberKeys, text: bothTexts }
     if (!typing) {
       request()
       return undefined
     }
     const timer = window.setTimeout(request, 90)
     return () => window.clearTimeout(timer)
-  }, [memberKeys, allLoaded, drawText, glyphOptions])
+  }, [memberKeys, allLoaded, cells, glyphOptions])
 
-  // What is there of the build: per font the glyphs of the text, per
-  // character the masters (null: cannot be built; undefined: not yet).
+  // What is there of the build: per font the glyphs of its text, per cell
+  // the masters (null: cannot be built; undefined: not yet).
   const built = useMemo(() => {
-    const lines = members.map((member) => (member ? pool.peekText(member.key, drawText) ?? null : null))
-    const chars = [...drawText]
+    const lines = members.map((member, index) => (member ? pool.peekText(member.key, textOf(index)) ?? null : null))
     const keys = allLoaded ? members.map((member) => member.key) : null
     let wantedCount = 0
     let readyCount = 0
     const known = new Map()
-    const masters = chars.map((char) => {
-      if (!keys || !char.trim()) return undefined
-      if (!known.has(char)) {
+    const masters = cells.map((cell) => {
+      if (!keys || !cell.char) return undefined
+      const char = cell.char
+      const name = cellName(char)
+      if (!known.has(name)) {
         let glyph = pool.peek(keys, char, glyphOptions)
         // Until the build with the overlay data is in, the plain one draws.
         if (glyph === undefined) glyph = pool.peek(keys, char, plainOptions)
         if (glyph === undefined && failedGlyphsRef.current.has(glyphKey(keys, char, glyphOptions))) glyph = null
-        known.set(char, glyph)
+        known.set(name, glyph)
         wantedCount += 1
         if (glyph !== undefined) readyCount += 1
       }
-      return known.get(char)
+      return known.get(name)
     })
     return { lines, masters, wanted: wantedCount, ready: readyCount, complete: Boolean(keys) && lines.every(Boolean) && readyCount === wantedCount }
-  }, [poolTick, memberKeys, allLoaded, drawText, glyphOptions, plainOptions])
+  }, [poolTick, memberKeys, allLoaded, cells, bothTexts, glyphOptions, plainOptions])
 
   // Two fonts: each font's line set the way the font sets it and fitted to
   // the canvas; a character morphs between its two places.
   const pairItems = useMemo(() => {
     if (mode !== 2 || !built.lines[0] || !built.lines[1]) return null
-    const lineA = layoutLine(built.lines[0])
-    const lineB = layoutLine(built.lines[1])
-    const fitA = fitLine(lineA)
-    const fitB = fitLine(lineB)
+    const fitA = fitRows(built.lines[0], textRows)
+    const fitB = fitRows(built.lines[1], textRows2)
     if (!fitA && !fitB) return null
-    return lineA.glyphs.map((a, index) => {
-      const b = lineB.glyphs[index]
-      const placeA = fitA?.[index] ?? null
-      const placeB = fitB?.[index] ?? null
+    return cells.map((cell, index) => {
+      const a = cell.a === null ? null : built.lines[0][cell.a] ?? null
+      const b = cell.b === null ? null : built.lines[1][cell.b] ?? null
+      const placeA = cell.a === null ? null : fitA?.[cell.a] ?? null
+      const placeB = cell.b === null ? null : fitB?.[cell.b] ?? null
       const glyph = built.masters[index]
       const usable = glyph && glyph.contours.length && placeA && placeB
       return {
@@ -1876,11 +2104,12 @@ function App() {
         b,
         placeA,
         placeB,
+        ghost: cell.ghost,
         placed: usable ? placePairMasters(glyph, placeA, placeB) : null,
         debug: usable && glyph.debug ? placePairing(glyph.debug.pairings[1], placeA, placeB) : null
       }
     })
-  }, [mode, built])
+  }, [mode, built, cells, textRows, textRows2])
   const pairView = useMemo(() => {
     if (!pairItems) return null
     try {
@@ -1900,8 +2129,10 @@ function App() {
     const present = built.lines.map((line, index) => (line ? index : -1)).filter((index) => index >= 0)
     if (!present.length) return null
     const whole = present.length === built.lines.length && mode !== 2
-    return { present, lines: present.map((index) => built.lines[index]), masters: whole ? built.masters : null, whole }
-  }, [mode, pairItems, built])
+    // Of two texts, the font that is there draws its own.
+    const rows = dual && present[0] === 1 ? textRows2 : textRows
+    return { present, lines: present.map((index) => built.lines[index]), masters: whole ? built.masters : null, whole, rows }
+  }, [mode, pairItems, built, dual, textRows, textRows2])
   const multiView = useMemo(() => {
     if (!gridSource) return null
     try {
@@ -1911,7 +2142,7 @@ function App() {
         const sum = own.reduce((total, value) => total + value, 0)
         weights = own.map((value) => (sum > 0.001 ? value / sum : 1 / own.length))
       }
-      const frame = gridFrame(gridSource.lines, gridSource.masters, weights)
+      const frame = gridFrame(gridSource.lines, gridSource.masters, weights, gridSource.rows)
       if (!frame.glyphs.length) return null
       // The view box hugs the ink, as it does for the two-font morph, so the
       // text is drawn at the same size in every mode.
@@ -1939,7 +2170,7 @@ function App() {
     [mode, overlayOn, pairItems]
   )
   const overlayUnit = pairView?.bounds
-    ? Math.max(pairView.bounds.y2 - pairView.bounds.y1, 1) / 260
+    ? Math.max(pairView.bounds.y2 - pairView.bounds.y1, 1) / Math.max(textRows.length, textRows2.length, 1) / 260
     : 1
   const hasPreview = Boolean(pairView ?? multiView)
   // 'ready': every character is the real morph (or known not to have one);
@@ -1949,8 +2180,8 @@ function App() {
   const buildProgress = allLoaded && built.wanted ? built.ready / built.wanted : 0
   const samples = useMemo(() => Object.fromEntries(activeSlots.map((slot, index) => {
     const member = members[index]
-    return [slot, member && mode !== 8 ? sampleOf(pool.peekText(member.key, sampleText)) : null]
-  })), [poolTick, memberKeys, sampleText, mode])
+    return [slot, member && mode !== 8 ? sampleOf(pool.peekText(member.key, sampleTextOf(index))) : null]
+  })), [poolTick, memberKeys, bothTexts, mode])
   const statusMessage = useMemo(() => {
     if (messages.length) return messages[0]
     if (failedSlots.length) {
@@ -2002,6 +2233,22 @@ function App() {
   }, [presetsOpen])
 
   useEffect(() => {
+    if (!looksOpen) return undefined
+    const onPointerDown = (event) => {
+      if (!looksRef.current?.contains(event.target)) setLooksOpen(false)
+    }
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') setLooksOpen(false)
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [looksOpen])
+
+  useEffect(() => {
     if (!menuOpen) return undefined
     const onPointerDown = (event) => {
       if (!menuRef.current?.contains(event.target)) setMenuOpen(false)
@@ -2017,11 +2264,77 @@ function App() {
     }
   }, [menuOpen])
 
+  useEffect(() => {
+    if (!playing) return undefined
+    const path = playPaths[mode]
+    const closed = path.length > 2
+    const stretches = path.length - 1
+    let u = pathNearest(path, liveRef.current)
+    let direction = 1
+    let last = performance.now()
+    let frame = 0
+    const tick = (now) => {
+      // A frame that was long in coming (a hidden tab) is not caught up on.
+      const elapsed = Math.min(now - last, 80)
+      last = now
+      u += (direction * elapsed * playPreference.speed) / (playStretch * stretches)
+      if (playPreference.style === 'loop') {
+        u = ((u % 1) + 1) % 1
+      } else if (u >= 1) {
+        u = Math.max(0, 2 - u)
+        direction = -1
+      } else if (u <= 0) {
+        u = Math.min(1, -u)
+        direction = 1
+      }
+      const point = pathPoint(path, u)
+      const next = { x: point[0], y: closed ? point[1] : liveRef.current.y, z: liveRef.current.z }
+      liveRef.current = next
+      setLive(next)
+      frame = window.requestAnimationFrame(tick)
+    }
+    frame = window.requestAnimationFrame(tick)
+    return () => window.cancelAnimationFrame(frame)
+  }, [playing, mode, playPreference])
+
+  // Stops playing where the puck is: that place (in whole percents) is the
+  // one history entry of the whole run. `commit: false` when what stops it
+  // sets the position itself (a drag).
+  function stopPlaying({ commit = true } = {}) {
+    if (!playing) return
+    setPlaying(false)
+    const here = liveRef.current
+    const next = normalizePosition(modeRef.current, here.x, here.y, here.z)
+    liveRef.current = next
+    setLive(next)
+    if (commit) setPosition((current) => (samePosition(current, next) ? current : next))
+  }
+
+  function togglePlaying() {
+    if (playing) stopPlaying()
+    else {
+      isScrubbingRef.current = false
+      setPlaying(true)
+    }
+  }
+
+  function changePlayPreference(change) {
+    setPlayPreference((current) => {
+      const next = { ...current, ...change }
+      try {
+        window.localStorage.setItem('fontico-play', JSON.stringify(next))
+      } catch { /* not kept, then */ }
+      return next
+    })
+  }
+
   function samePosition(a, b) {
     return a.x === b.x && a.y === b.y && a.z === b.z
   }
 
   function moveTo(x, y = liveRef.current.y, forMode = mode, z = liveRef.current.z) {
+    // Any move that is not the animation's own ends the animation.
+    if (playing) setPlaying(false)
     const next = normalizePosition(forMode, x, y, z)
     liveRef.current = next
     setLive((current) => (samePosition(current, next) ? current : next))
@@ -2035,6 +2348,7 @@ function App() {
   }
 
   function startScrubbing() {
+    stopPlaying({ commit: false })
     isScrubbingRef.current = true
   }
 
@@ -2112,9 +2426,10 @@ function App() {
     const options = {
       fill: toHex(previewPalette.foreground),
       background: toHex(previewPalette.background),
-      title: mode === 2 ? compositionText.replace('\n', ' / ') : shareLines.join(' / ')
+      title: mode === 2 ? `${drawText}${dual ? ` → ${drawText2}` : ''}` : shareLines.join(' / ')
     }
-    if (pairView) return morphFrameToSvg(pairFrameForSvg(pairView), options)
+    // blendToSvg escapes the title itself.
+    if (pairView) return morphFrameToSvg(pairFrameForSvg(pairView), { ...options, title: escapeXml(options.title) })
     return multiView ? blendToSvg(multiView, options) : ''
   }
 
@@ -2258,13 +2573,16 @@ function App() {
   const preview = (
     <>
       <svg
+        ref={setPreviewElement}
         className="morph-preview"
         viewBox={pairView?.viewBox ?? multiView?.viewBox ?? '0 0 1000 1000'}
         preserveAspectRatio="xMidYMid meet"
         role="img"
         data-morph={morphState}
         aria-busy={morphState === 'building'}
-        aria-label={`${compositionText}: ${shareLines.join(', ')}`}
+        data-lines={textRows.length}
+        data-lines-2={dual ? textRows2.length : undefined}
+        aria-label={`${drawText}${dual ? ` → ${drawText2}` : ''}: ${shareLines.join(', ')}`}
       >
         {pairView ? <PairGlyphs glyphs={pairView.glyphs} /> : multiView ? <GridGlyphs glyphs={multiView.glyphs} /> : null}
         {pairView ? (
@@ -2298,6 +2616,16 @@ function App() {
     </>
   )
   const valueText = shareLines.join(', ')
+  const playControls = (
+    <PlayControls
+      playing={playing}
+      style={playPreference.style}
+      speed={playPreference.speed}
+      onToggle={togglePlaying}
+      onStyle={() => changePlayPreference({ style: playPreference.style === 'loop' ? 'alternate' : 'loop' })}
+      onSpeed={() => changePlayPreference({ speed: playSpeeds[(playSpeeds.findIndex((option) => option.value === playPreference.speed) + 1) % playSpeeds.length].value })}
+    />
+  )
 
   return (
     <main
@@ -2351,7 +2679,22 @@ function App() {
               />
             ) : null}
           </div>
-          <button type="button" className="tool-button" onClick={randomizeFonts} aria-label="Randomize fonts" title="Randomize the fonts (each within its own filters)">
+          <div className="menu-anchor" ref={looksRef}>
+            <button
+              type="button"
+              className={`tool-button look-button${looksOpen ? ' active' : ''}`}
+              aria-label="Looks"
+              title="Looks: ready-made combinations of fonts, colours and text"
+              aria-expanded={looksOpen}
+              aria-controls="look-menu"
+              onClick={() => setLooksOpen((current) => !current)}
+            >
+              <GalleryVerticalEnd size={16} />
+              <span>Looks</span>
+            </button>
+            {looksOpen ? <LookGallery current={currentLook} onChoose={openLook} /> : null}
+          </div>
+          <button type="button" className="tool-button tool-dice" onClick={randomizeFonts} aria-label="Randomize fonts" title="Randomize the fonts (each within its own filters)">
             <Dices size={17} />
           </button>
           <button
@@ -2379,6 +2722,79 @@ function App() {
             {menuOpen ? (
               <div className="menu" id="app-menu" role="dialog" aria-label="Options, export and share">
                 <section>
+                  <h2><label htmlFor="preview-text">Preview text</label></h2>
+                  {mode === 2 && textTwoOn ? <label className="text-end" htmlFor="preview-text">A end · {families.A}</label> : null}
+                  <textarea
+                    id="preview-text"
+                    rows="3"
+                    className={mode === 2 && textTwoOn && textTarget === 1 ? 'text-target' : ''}
+                    value={customText}
+                    maxLength={maxTextLength}
+                    placeholder={defaultPreviewText}
+                    spellCheck="false"
+                    autoCapitalize="off"
+                    autoCorrect="off"
+                    onFocus={() => setTextTarget(1)}
+                    onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
+                  />
+                  {mode === 2 && textTwoOn ? (
+                    <>
+                      <label className="text-end" htmlFor="preview-text-2">B end · {families.B}</label>
+                      <textarea
+                        id="preview-text-2"
+                        rows="3"
+                        className={textTarget === 2 ? 'text-target' : ''}
+                        value={customText2}
+                        maxLength={maxTextLength}
+                        placeholder={`${drawText} (the same as A)`}
+                        spellCheck="false"
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                        onFocus={() => setTextTarget(2)}
+                        onChange={(event) => setCustomText2(normalizeCustomTextInput(event.target.value))}
+                      />
+                    </>
+                  ) : null}
+                  <div className="text-presets" role="group" aria-label={`Preview text presets${mode === 2 && textTwoOn ? ` for the ${textTarget === 2 ? 'B' : 'A'} end` : ''}`}>
+                    {mode === 2 && textTwoOn ? <span className="text-presets-for">Fill {textTarget === 2 ? 'B' : 'A'}:</span> : null}
+                    {textPresets.map((preset) => {
+                      const second = mode === 2 && textTwoOn && textTarget === 2
+                      // The B end has no default of its own: empty, it is A's text.
+                      if (second && !preset.text) return null
+                      const active = decodeCustomText(second ? customText2 : customText) === preset.text
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          className={`chip${active ? ' active' : ''}`}
+                          aria-pressed={active}
+                          title={preset.title ?? (preset.text || 'The default text')}
+                          onClick={() => (second ? setCustomText2(preset.text) : setCustomText(preset.text))}
+                        >
+                          {preset.label}
+                        </button>
+                      )
+                    })}
+                  </div>
+                  {mode === 2 ? (
+                    <button
+                      type="button"
+                      className={`chip text-two${textTwoOn ? ' active' : ''}`}
+                      aria-pressed={textTwoOn}
+                      title="Font A sets one text, font B another; the slider morphs one into the other, character by character"
+                      onClick={() => {
+                        setTextTarget(textTwoOn ? 1 : 2)
+                        setTextTwoOn(!textTwoOn)
+                      }}
+                    >
+                      <ArrowLeftRight size={14} aria-hidden="true" />
+                      Different text at each end
+                    </button>
+                  ) : (
+                    <p className="menu-hint">A different text at each end is for two fonts (the slider).</p>
+                  )}
+                </section>
+                <section>
                   <h2>Randomize</h2>
                   <div className="menu-grid menu-grid-2">
                     <ActionButton icon={<Dices size={15} />} onClick={randomizeEverything} aria-label="Randomize all">Everything</ActionButton>
@@ -2399,17 +2815,6 @@ function App() {
                       Reset
                     </ActionButton>
                   </div>
-                </section>
-                <section>
-                  <h2><label htmlFor="preview-text">Preview text</label></h2>
-                  <input
-                    id="preview-text"
-                    type="text"
-                    value={customText}
-                    maxLength="48"
-                    placeholder={defaultPreviewText}
-                    onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
-                  />
                 </section>
                 <section>
                   <h2>Skeleton alignment</h2>
@@ -2526,6 +2931,7 @@ function App() {
           {mode === 8 ? <div className="slot-pair">{slot('A', 'left', 'up')}{slot('AZ', 'left', 'up')}</div> : slot('A', 'left', 'up')}
           {mode === 2 ? (
             <div className="mix" style={{ '--slider-progress': `${live.x}%` }}>
+              {playControls}
               <input
                 type="range"
                 min="0"
@@ -2533,7 +2939,7 @@ function App() {
                 step="1"
                 aria-label={`Blend from ${families.A} to ${families.B}`}
                 aria-valuetext={valueText}
-                value={live.x}
+                value={Math.round(live.x)}
                 onPointerDown={startScrubbing}
                 onPointerUp={commitPosition}
                 onPointerCancel={commitPosition}
@@ -2545,7 +2951,7 @@ function App() {
                   <button
                     key={step}
                     type="button"
-                    className={live.x === step ? 'active' : ''}
+                    className={Math.round(live.x) === step ? 'active' : ''}
                     onClick={() => {
                       isScrubbingRef.current = false
                       moveTo(step)
@@ -2570,7 +2976,7 @@ function App() {
                     step="1"
                     aria-label={`Third axis: ${axisInfo[2].label}`}
                     aria-valuetext={valueText}
-                    value={live.z}
+                    value={Math.round(live.z)}
                     onPointerDown={startScrubbing}
                     onPointerUp={commitPosition}
                     onPointerCancel={commitPosition}
@@ -2579,7 +2985,8 @@ function App() {
                   />
                 </label>
               ) : null}
-              {mode === 4 || mode === 8 ? <span>{live.x} · {live.y}{mode === 8 ? ` · ${live.z}` : ''}</span> : null}
+              {playControls}
+              {mode === 4 || mode === 8 ? <span className="pad-numbers">{Math.round(live.x)} · {Math.round(live.y)}{mode === 8 ? ` · ${Math.round(live.z)}` : ''}</span> : null}
               <button
                 type="button"
                 aria-label="Center"
