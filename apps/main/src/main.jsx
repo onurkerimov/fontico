@@ -1,4 +1,4 @@
-import React, { Component, useEffect, useMemo, useRef, useState } from 'react'
+import React, { Component, memo, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
   Check,
@@ -7,8 +7,10 @@ import {
   Crosshair,
   Dices,
   Download,
+  Layers,
   Link,
   Palette,
+  RotateCcw,
   Share2,
   Shuffle,
   SlidersHorizontal,
@@ -17,6 +19,8 @@ import {
 } from 'lucide-react'
 import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
 import {
+  blendGlyphMasters,
+  blendSkeletonMasters,
   blendTextMasters,
   buildTextInterpolator,
   buildTextMastersGrid,
@@ -67,7 +71,11 @@ const skeletonAlignMethods = [
   { value: 'stem', label: 'Main stem' },
   { value: 'landmarks', label: 'Landmarks' }
 ]
-const skeletonOverlayColors = { from: '#2f7bff', to: '#ff4d6d', pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
+const skeletonOverlayColors = { pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
+// Each font has one colour wherever it shows: the dot by its name, its
+// spoke of the triangle, and its lines in the overlay.
+const slotColors = { A: '#2f7bff', B: '#ff4d6d', C: '#f59f00', A2: '#12b886', B2: '#a06bff' }
+const pairOverlays = ['anchors', 'structure', 'aligned', 'parts']
 const structurePalette = ['#2f7bff', '#ff8a00', '#12a150', '#ff4d6d', '#8b5cf6', '#00a7b5', '#c9a100', '#d6336c']
 // Font slots: A and B always; C is the third font of the triangle; A2 and B2
 // are the far corners of the four-font pad.
@@ -77,8 +85,17 @@ const slotParams = { A: 'a', B: 'b', C: 'c', A2: 'a2', B2: 'b2' }
 // The slot whose family an extra slot can reuse at another weight ("@700").
 const slotBase = { C: 'A', A2: 'A', B2: 'B' }
 const anyConstraint = { category: 'all', trait: 'any' }
+// The colours of a fresh load (and of "Reset" in the menu): very light grey
+// text on black.
+const defaultPalette = {
+  bg: [0, 0, 0],
+  text: [237, 237, 237],
+  contrast: contrastRatio([0, 0, 0], [237, 237, 237]),
+  bgLuminance: 0,
+  textLuminance: 0
+}
 const defaultState = {
-  palette: createPalette({ minContrast: 6, preferDarkBackground: false }),
+  palette: defaultPalette,
   picks: { A: 'inter', B: 'playfair-display', C: 'space-mono', A2: 'roboto', B2: 'merriweather' },
   customText: '',
   composition: 50,
@@ -318,11 +335,12 @@ function slotShares(mode, x, y) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: bg fg a b mix [text overlay align alignby], then with three fonts
+// URL: bg fg a b mix [text overlay focus align alignby], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
 // fonts=4 a2 b2 mix2. A slot's constraint is written only when it is not the
 // default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
-function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod }) {
+// focus: the font kept singled out in the overlay (a b c a2 b2).
+function encodeState({ palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -332,6 +350,7 @@ function encodeState({ palette, mode, picks, customText, position, constraints, 
   params.set('mix', String(position.x))
   if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
+    if (slotsByMode[mode].includes(focusSlot)) params.set('focus', slotParams[focusSlot])
   }
   if (encodeSkeletonAlign(skeletonAlign)) {
     params.set('align', encodeSkeletonAlign(skeletonAlign))
@@ -427,6 +446,7 @@ function decodeState(previous = null) {
       decodeComposition(params.get('mix2'), mode === 2 ? previous?.position.y ?? 0 : 0)
     ),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
+    focusSlot: slotsByMode[mode].find((slot) => slotParams[slot] === params.get('focus')) ?? null,
     skeletonAlign: decodeSkeletonAlign(params.get('align')),
     skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
     constraints
@@ -649,9 +669,14 @@ function polylinePath(points, closed = false) {
   return closed ? `${body}Z` : body
 }
 
-// Debug overlay for the skeleton-corners mapper: the detected centre line of
-// both fonts and, optionally, the detected corners and matched anchor pairs.
-function SkeletonOverlay({ debug, mode, amount, unit }) {
+const defaultPairColors = { from: slotColors.A, to: slotColors.B }
+
+// Overlay of one pairing of two fonts (per glyph: { from, to, structure,
+// alignment, parts }): the detected centre line of both and, by mode, the
+// corners and matched anchor pairs, the matched strokes and counters, the
+// fitted placement or the stroke parts. `colors` are the two fonts' colours;
+// `focus` ('from' / 'to') singles one of the two centre lines out.
+const SkeletonOverlay = memo(function SkeletonOverlay({ debug, mode, amount, unit, colors = defaultPairColors, focus = null }) {
   const layers = useMemo(() => {
     const glyphs = (debug ?? []).filter(Boolean)
     const centerLine = (side) => glyphs
@@ -786,9 +811,9 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
   if (mode === 'aligned') {
     return (
       <g className="skeleton-overlay" fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
-        <path d={layers.toLine} stroke={skeletonOverlayColors.to} strokeWidth={unit} strokeDasharray={`${unit * 2} ${unit * 3}`} opacity="0.6" />
-        <path d={layers.fromLine} stroke={skeletonOverlayColors.from} strokeWidth={unit * 2.2} />
-        <path d={layers.alignedLine} stroke={skeletonOverlayColors.to} strokeWidth={unit * 2.2} />
+        <path d={layers.toLine} stroke={colors.to} strokeWidth={unit} strokeDasharray={`${unit * 2} ${unit * 3}`} opacity="0.6" />
+        <path d={layers.fromLine} stroke={colors.from} strokeWidth={unit * 2.2} />
+        <path d={layers.alignedLine} stroke={colors.to} strokeWidth={unit * 2.2} />
       </g>
     )
   }
@@ -843,8 +868,12 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
 
   return (
     <g className="skeleton-overlay" fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
-      <path d={layers.fromLine} stroke={skeletonOverlayColors.from} strokeWidth={lineWidth} opacity={0.35 + 0.65 * (1 - t)} />
-      <path d={layers.toLine} stroke={skeletonOverlayColors.to} strokeWidth={lineWidth} opacity={0.35 + 0.65 * t} />
+      <g className="overlay-fade" style={{ opacity: focus === 'to' ? 0.14 : 1 }}>
+        <path d={layers.fromLine} stroke={colors.from} strokeWidth={lineWidth} opacity={focus === 'from' ? 1 : 0.35 + 0.65 * (1 - t)} />
+      </g>
+      <g className="overlay-fade" style={{ opacity: focus === 'from' ? 0.14 : 1 }}>
+        <path d={layers.toLine} stroke={colors.to} strokeWidth={lineWidth} opacity={focus === 'to' ? 1 : 0.35 + 0.65 * t} />
+      </g>
       {mode === 'anchors' ? (
         <>
           {layers.pairs.map((pair, index) => (
@@ -859,8 +888,8 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
               strokeDasharray={pair.from.kind === 'corner' ? undefined : `${unit * 3} ${unit * 3}`}
             />
           ))}
-          {layers.fromFeatures.map((feature, index) => marker(feature, skeletonOverlayColors.from, `from-${index}`))}
-          {layers.toFeatures.map((feature, index) => marker(feature, skeletonOverlayColors.to, `to-${index}`))}
+          {layers.fromFeatures.map((feature, index) => marker(feature, colors.from, `from-${index}`))}
+          {layers.toFeatures.map((feature, index) => marker(feature, colors.to, `to-${index}`))}
           {layers.pairs.map((pair, index) => (
             <circle
               key={`anchor-${index}`}
@@ -874,6 +903,135 @@ function SkeletonOverlay({ debug, mode, amount, unit }) {
           ))}
         </>
       ) : null}
+    </g>
+  )
+})
+
+// Three or four fonts. Everything is in a glyph's own coordinates and moved
+// to where the blend puts that glyph, so only transforms and opacities change
+// while the puck is dragged.
+const gridOverlayUnit = 3.2
+const glyphLists = new WeakMap()
+const fontLines = new WeakMap()
+const masterOutlines = new WeakMap()
+const pairColorCache = new Map()
+
+function asGlyphList(pairing) {
+  if (!glyphLists.has(pairing)) glyphLists.set(pairing, [pairing])
+  return glyphLists.get(pairing)
+}
+
+function fontLine(analysis) {
+  if (!analysis) return ''
+  if (!fontLines.has(analysis)) {
+    fontLines.set(analysis, (analysis.skeleton?.branches ?? []).map((branch) => polylinePath(branch.points, branch.closed)).join(''))
+  }
+  return fontLines.get(analysis)
+}
+
+// The outline of one font as its master draws it.
+function masterOutline(glyph, index) {
+  if (!masterOutlines.has(glyph)) masterOutlines.set(glyph, new Map())
+  const known = masterOutlines.get(glyph)
+  if (!known.has(index)) {
+    let d = ''
+    try {
+      d = blendGlyphMasters(glyph, { weights: glyph.advances.map((_, at) => (at === index ? 1 : 0)) }).d
+    } catch {
+      d = ''
+    }
+    known.set(index, d)
+  }
+  return known.get(index)
+}
+
+function pairColors(from, to) {
+  const key = `${from} ${to}`
+  if (!pairColorCache.has(key)) pairColorCache.set(key, { from, to })
+  return pairColorCache.get(key)
+}
+
+// masters: buildTextMastersGrid(..., { debug: true }); placed: the blended
+// glyphs ({ x, index }); weights and colors: one per font.
+// "Center line" draws the blend's own centre line (the fonts' lines blended
+// by the weights) carved into the ink, and every font's line in its colour,
+// stronger the larger its share. The other modes show one pairing per glyph:
+// the glyph's reference font with the focused font, or else with the font
+// that has the largest share; a bar under the glyph shows which two.
+// focus: index of the font singled out (its name is hovered or its dot is
+// on); "Center line" also draws its outline, and `ghost` keeps the last one
+// mounted so it can fade out.
+function GridOverlay({ masters, placed, weights, colors, mode, focus, ghost, floor }) {
+  if (mode === 'off' || !masters) return null
+  const unit = gridOverlayUnit
+  const ranked = weights.map((_, index) => index).sort((a, b) => weights[b] - weights[a])
+  const pairMode = pairOverlays.includes(mode)
+
+  return (
+    <g className="skeleton-overlay overlay-in" key={mode} fill="none" strokeLinecap="round" strokeLinejoin="round" pointerEvents="none">
+      {placed.map((item) => {
+        const glyph = masters[item.index]
+        const debug = glyph?.debug
+        if (!glyph) return null
+        let layer = null
+        if (debug && !pairMode) {
+          layer = (
+            <>
+              <path d={blendSkeletonMasters(debug.skeleton, weights)} stroke="var(--preview-bg)" strokeWidth={unit * 2.6} />
+              {debug.fonts.map((font, index) => (
+                <g key={index} className="overlay-fade" style={{ opacity: focus === null || focus === index ? 1 : 0.12 }}>
+                  <path
+                    d={fontLine(font)}
+                    stroke={colors[index]}
+                    strokeWidth={unit * (focus === index ? 2.2 : 1.7)}
+                    opacity={focus === index ? 1 : 0.3 + 0.7 * weights[index]}
+                  />
+                </g>
+              ))}
+            </>
+          )
+        } else if (debug) {
+          const reference = debug.reference
+          const usable = (index) => index !== reference && debug.pairings[index]
+          const target = focus !== null && usable(focus) ? focus : ranked.find(usable)
+          if (target !== undefined) {
+            const both = weights[reference] + weights[target]
+            const amount = mode === 'anchors' ? Math.round((both > 0 ? weights[target] / both : 0.5) * 100) : 0
+            const advance = glyph.advances.reduce((sum, value, index) => sum + value * weights[index], 0)
+            layer = (
+              <>
+                <SkeletonOverlay
+                  debug={asGlyphList(debug.pairings[target])}
+                  mode={mode}
+                  amount={amount}
+                  unit={unit}
+                  colors={pairColors(colors[reference], colors[target])}
+                />
+                <g strokeWidth={unit * 2.4} strokeLinecap="butt">
+                  <line x1={advance * 0.25} x2={advance * 0.5} y1={floor} y2={floor} stroke={colors[reference]} />
+                  <line x1={advance * 0.5} x2={advance * 0.75} y1={floor} y2={floor} stroke={colors[target]} strokeDasharray={`${unit * 2.4} ${unit * 1.6}`} />
+                </g>
+              </>
+            )
+          }
+        }
+        return (
+          <g key={item.index} transform={`translate(${item.x} 0)`}>
+            {layer}
+            {ghost !== null && !pairMode ? (
+              <path
+                className="overlay-fade"
+                d={masterOutline(glyph, ghost)}
+                stroke={colors[ghost]}
+                strokeWidth={unit * 1.3}
+                fill={colors[ghost]}
+                fillOpacity="0.12"
+                style={{ opacity: focus === ghost ? 1 : 0 }}
+              />
+            ) : null}
+          </g>
+        )
+      })}
     </g>
   )
 }
@@ -926,7 +1084,7 @@ function searchFonts(query, constraint) {
 // search field with the category / trait filters and the matching fonts.
 function FontSlot({
   slot, family, sample, share, value, constraint, align, drop, loading, weightBase,
-  open, onOpen, onPick, onConstraint, onDice
+  open, onOpen, onPick, onConstraint, onDice, color, pinned, onPin, onHover
 }) {
   const rootRef = useRef(null)
   const inputRef = useRef(null)
@@ -978,7 +1136,19 @@ function FontSlot({
   }
 
   return (
-    <div ref={rootRef} className={`slot slot-${align}${open ? ' slot-open' : ''}`} style={{ '--share': share }}>
+    <div
+      ref={rootRef}
+      className={`slot slot-${align}${open ? ' slot-open' : ''}${color ? ' slot-colored' : ''}`}
+      style={{ '--share': share, '--slot-color': color ?? undefined }}
+      onPointerEnter={(event) => {
+        if (event.pointerType === 'mouse') onHover(true)
+      }}
+      onPointerLeave={() => onHover(false)}
+      onFocus={(event) => {
+        if (event.target.matches?.(':focus-visible') && event.target.tagName === 'BUTTON') onHover(true)
+      }}
+      onBlur={() => onHover(false)}
+    >
       <button type="button" className="slot-sample" tabIndex="-1" aria-hidden="true" onClick={() => onOpen(!open)}>
         {sample ? (
           <svg viewBox={sample.viewBox} preserveAspectRatio={`${align === 'left' ? 'xMin' : align === 'right' ? 'xMax' : 'xMid'}YMid meet`}>
@@ -987,6 +1157,18 @@ function FontSlot({
         ) : <span className="slot-sample-wait">{loading ? '···' : ''}</span>}
       </button>
       <div className="slot-line">
+        {color && !open ? (
+          <button
+            type="button"
+            className={`slot-dot${pinned ? ' active' : ''}`}
+            aria-pressed={pinned}
+            aria-label={`Single out font ${slot} (${family}) in the overlay`}
+            title={pinned ? 'Stop singling this font out' : 'Keep this font singled out in the overlay'}
+            onClick={onPin}
+          >
+            <span aria-hidden="true" />
+          </button>
+        ) : null}
         {open ? (
           <input
             ref={inputRef}
@@ -1111,7 +1293,7 @@ function snapTriangle(x, y) {
 // triangle: three fonts, A bottom-left, B bottom-right, C top; x is the share
 //   of B and y the share of C (x + y <= 100), so the puck sits at
 //   (x + y / 2, y) on screen.
-function PadField({ shape, x, y, shares, label, onMove, onStart, onCommit, children }) {
+function PadField({ shape, x, y, shares, label, colors, onMove, onStart, onCommit, children }) {
   const fieldRef = useRef(null)
   const draggingRef = useRef(false)
   const triangle = shape === 'triangle'
@@ -1193,9 +1375,17 @@ function PadField({ shape, x, y, shares, label, onMove, onStart, onCommit, child
       {triangle ? (
         <svg className="pad-lines" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
           <polygon points="50,0 0,100 100,100" />
-          <line className="pad-spoke" x1={puckX} y1={100 - y} x2="0" y2="100" />
-          <line className="pad-spoke" x1={puckX} y1={100 - y} x2="100" y2="100" />
-          <line className="pad-spoke" x1={puckX} y1={100 - y} x2="50" y2="0" />
+          {[[0, 100], [100, 100], [50, 0]].map(([vx, vy], index) => (
+            <line
+              key={index}
+              className={`pad-spoke${colors ? ' pad-spoke-color' : ''}`}
+              style={colors ? { stroke: colors[index] } : undefined}
+              x1={puckX}
+              y1={100 - y}
+              x2={vx}
+              y2={vy}
+            />
+          ))}
         </svg>
       ) : (
         <>
@@ -1203,6 +1393,9 @@ function PadField({ shape, x, y, shares, label, onMove, onStart, onCommit, child
           <span className="pad-axis pad-axis-y" aria-hidden="true" />
         </>
       )}
+      {!triangle && colors ? colors.map((color, index) => (
+        <span key={index} className={`pad-corner pad-corner-${index}`} style={{ background: color }} aria-hidden="true" />
+      )) : null}
       {children}
       <span className="pad-puck" aria-hidden="true" />
     </div>
@@ -1236,6 +1429,12 @@ function App() {
   const [position, setPosition] = useState(initial.position)
   const [live, setLive] = useState(initial.position)
   const [skeletonOverlay, setSkeletonOverlay] = useState(initial.skeletonOverlay)
+  // The font singled out in the overlay: kept (its dot is on; in the URL) or
+  // for as long as its name is hovered. `shownFocus` lingers so it can fade.
+  const [focusSlot, setFocusSlot] = useState(initial.focusSlot)
+  const [hoverSlot, setHoverSlot] = useState(null)
+  const [shownFocus, setShownFocus] = useState(initial.focusSlot)
+  const lastOverlayRef = useRef(initial.skeletonOverlay === 'off' ? 'skeleton' : initial.skeletonOverlay)
   const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
   const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
   const [constraints, setConstraints] = useState(initial.constraints)
@@ -1292,7 +1491,11 @@ function App() {
   const shares = slotShares(mode, live.x, live.y)
   const committedShares = slotShares(mode, position.x, position.y)
   const shareLines = activeSlots.map((slot) => `${Math.round(committedShares[slot] * 100)}% ${families[slot]}`)
-  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, skeletonAlign, skeletonAlignMethod }
+  const overlayOn = skeletonOverlay !== 'off'
+  const activeFocus = overlayOn
+    ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
+    : null
+  const stateForUrl = { palette, mode, picks, customText, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
   const query = encodeState(stateForUrl)
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
   const css = [
@@ -1370,6 +1573,8 @@ function App() {
       setPosition(next.position)
       setLive(next.position)
       setSkeletonOverlay(next.skeletonOverlay)
+      setFocusSlot(next.focusSlot)
+      setHoverSlot(null)
       setSkeletonAlign(next.skeletonAlign)
       setSkeletonAlignMethod(next.skeletonAlignMethod)
       setConstraints(next.constraints)
@@ -1477,7 +1682,8 @@ function App() {
   const multiMasters = useMemo(() => {
     if (!multiFonts) return null
     try {
-      return buildTextMastersGrid(multiFonts, compositionText.replace(/\n/g, ' '), { align: alignOptions })
+      // debug: what the overlays draw; it is a by-product of the pairing.
+      return buildTextMastersGrid(multiFonts, compositionText.replace(/\n/g, ' '), { align: alignOptions, debug: true })
     } catch {
       return null
     }
@@ -1492,11 +1698,21 @@ function App() {
       // The view box hugs the ink, as it does for the two-font morph, so the
       // text is drawn at the same size in every mode.
       const bounds = glyphBlendBounds(blended)
-      return { ...blended, viewBox: bounds ? viewBoxForBounds(bounds) : `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
+      return { ...blended, floor: (bounds?.y2 ?? 250) + 26, viewBox: bounds ? viewBoxForBounds(bounds) : `-40 -1000 ${Math.round(blended.width + 80)} 1350` }
     } catch {
       return null
     }
   }, [multiMasters, mode, live.x, live.y])
+  useEffect(() => {
+    if (activeFocus) setShownFocus(activeFocus)
+  }, [activeFocus])
+  useEffect(() => {
+    if (skeletonOverlay !== 'off') lastOverlayRef.current = skeletonOverlay
+  }, [skeletonOverlay])
+  const slotWeights = activeSlots.map((slot) => shares[slot])
+  const activeColors = activeSlots.map((slot) => slotColors[slot])
+  const focusIndex = activeFocus ? activeSlots.indexOf(activeFocus) : null
+  const ghostIndex = activeSlots.includes(shownFocus) ? activeSlots.indexOf(shownFocus) : null
   const skeletonDebug = mode === 2 && skeletonOverlay !== 'off'
     ? interpolatorState.interpolator?.debug ?? null
     : null
@@ -1593,6 +1809,10 @@ function App() {
     moveTo(liveRef.current.x, liveRef.current.y, next)
   }
 
+  function toggleOverlay() {
+    setSkeletonOverlay((current) => (current === 'off' ? lastOverlayRef.current : 'off'))
+  }
+
   function pickFont(slot, value) {
     setPicks((current) => ({ ...current, [slot]: value }))
   }
@@ -1604,6 +1824,10 @@ function App() {
 
   function randomizeColors() {
     setPalette(createRandomPalette())
+  }
+
+  function resetColors() {
+    setPalette(defaultPalette)
   }
 
   function randomizeFonts() {
@@ -1765,6 +1989,10 @@ function App() {
       onPick={(value) => pickFont(name, value)}
       onConstraint={(next) => setConstraints((current) => ({ ...current, [name]: next }))}
       onDice={() => randomizeSlot(name)}
+      color={overlayOn ? slotColors[name] : null}
+      pinned={focusSlot === name}
+      onPin={() => setFocusSlot((current) => (current === name ? null : name))}
+      onHover={(on) => setHoverSlot((current) => (on ? name : current === name ? null : current))}
     />
   )
   const preview = (
@@ -1783,7 +2011,27 @@ function App() {
         ) : (
           <GlyphPaths glyphs={morphPaths} maskPrefix="fontico-morph" />
         )}
-        <SkeletonOverlay debug={skeletonDebug} mode={skeletonOverlay} amount={morphAmount} unit={overlayUnit} />
+        {mode === 2 ? (
+          <SkeletonOverlay
+            debug={skeletonDebug}
+            mode={skeletonOverlay}
+            amount={morphAmount}
+            unit={overlayUnit}
+            focus={activeFocus === 'A' ? 'from' : activeFocus === 'B' ? 'to' : null}
+          />
+        ) : multiView ? (
+          <GridOverlay
+            key={skeletonOverlay}
+            masters={multiMasters}
+            placed={multiView.glyphs}
+            weights={slotWeights}
+            colors={activeColors}
+            mode={skeletonOverlay}
+            focus={focusIndex}
+            ghost={ghostIndex}
+            floor={multiView.floor}
+          />
+        ) : null}
       </svg>
       {!hasPreview ? <div className="stage-status">{statusMessage || 'Building interpolation...'}</div> : null}
     </>
@@ -1820,8 +2068,18 @@ function App() {
             ))}
             <span aria-hidden="true">fonts</span>
           </div>
-          <button type="button" className="tool-button" onClick={randomizeEverything} aria-label="Randomize all" title="Randomize colour and all fonts">
+          <button type="button" className="tool-button" onClick={randomizeFonts} aria-label="Randomize fonts" title="Randomize the fonts (each within its own filters)">
             <Dices size={17} />
+          </button>
+          <button
+            type="button"
+            className={`tool-button${overlayOn ? ' active' : ''}`}
+            aria-label="Skeleton overlay"
+            aria-pressed={overlayOn}
+            title={overlayOn ? 'Hide the skeleton overlay' : 'Show the skeleton overlay'}
+            onClick={toggleOverlay}
+          >
+            <Layers size={17} />
           </button>
           <div className="menu-anchor" ref={menuRef}>
             <button
@@ -1839,10 +2097,24 @@ function App() {
               <div className="menu" id="app-menu" role="dialog" aria-label="Options, export and share">
                 <section>
                   <h2>Randomize</h2>
-                  <div className="menu-grid menu-grid-3">
-                    <ActionButton icon={<Dices size={15} />} onClick={randomizeEverything}>All</ActionButton>
-                    <ActionButton icon={<Palette size={15} />} onClick={randomizeColors} aria-label="Randomize color">Colour</ActionButton>
-                    <ActionButton icon={<Shuffle size={15} />} onClick={randomizeFonts} aria-label="Randomize fonts">Fonts</ActionButton>
+                  <div className="menu-grid menu-grid-2">
+                    <ActionButton icon={<Dices size={15} />} onClick={randomizeEverything} aria-label="Randomize all">Everything</ActionButton>
+                    <ActionButton icon={<Shuffle size={15} />} onClick={randomizeFonts} aria-label="Randomize all fonts">Fonts</ActionButton>
+                  </div>
+                </section>
+                <section>
+                  <h2>Colour</h2>
+                  <div className="menu-grid menu-grid-2">
+                    <ActionButton icon={<Palette size={15} />} onClick={randomizeColors} aria-label="Randomize color">Random</ActionButton>
+                    <ActionButton
+                      icon={<RotateCcw size={15} />}
+                      onClick={resetColors}
+                      disabled={toHex(palette.bg) === toHex(defaultPalette.bg) && toHex(palette.text) === toHex(defaultPalette.text)}
+                      aria-label="Reset colours"
+                      title="Back to light grey on black"
+                    >
+                      Reset
+                    </ActionButton>
                   </div>
                 </section>
                 <section>
@@ -1880,13 +2152,20 @@ function App() {
                     </select>
                   </label>
                   <label className="menu-row">
-                    <span>Overlay{mode === 2 ? '' : ' (2 fonts)'}</span>
+                    <span>Overlay</span>
                     <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>
                       {skeletonOverlayOptions.map((option) => (
                         <option key={option.value} value={option.value}>{option.label}</option>
                       ))}
                     </select>
                   </label>
+                  {overlayOn ? (
+                    <p className="menu-hint">
+                      {mode === 2 || !pairOverlays.includes(skeletonOverlay)
+                        ? 'Each font has a colour. Hover a font\'s name, or press its dot, to single it out.'
+                        : 'Each glyph shows the font the others were paired with (solid) and the strongest font (dashed); the bar under it says which. Hover a name or press its dot to choose the font.'}
+                    </p>
+                  ) : null}
                 </section>
                 <section>
                   <h2>Export</h2>
@@ -1944,6 +2223,7 @@ function App() {
             y={live.y}
             label={mode === 3 ? 'Three-font blend' : 'Four-font blend'}
             shares={valueText}
+            colors={overlayOn ? activeColors : null}
             onStart={startScrubbing}
             onMove={(x, y) => moveTo(x, y)}
             onCommit={commitPosition}

@@ -188,6 +188,10 @@ button:disabled {
   gap: 6px;
 }
 
+.menu-grid-2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .menu-grid-3 {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
@@ -970,5 +974,102 @@ button:disabled {
 
   .blend-field {
     min-height: 200px;
+  }
+}
+
+/* Skeleton overlay: each font's colour, and fading */
+
+.skeleton-overlay.overlay-in {
+  animation: overlay-in 220ms ease-out;
+}
+
+.overlay-fade {
+  transition: opacity 180ms ease-out;
+}
+
+@keyframes overlay-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.slot-dot {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 30px;
+  border-radius: 7px;
+  animation: overlay-in 220ms ease-out;
+}
+
+.slot-dot span {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--slot-color);
+  box-shadow: 0 0 0 0 var(--slot-color);
+  transition: box-shadow 140ms, transform 140ms;
+}
+
+.slot-dot:hover span {
+  transform: scale(1.25);
+}
+
+.slot-dot.active span {
+  box-shadow: 0 0 0 2px var(--preview-bg), 0 0 0 4px var(--slot-color);
+}
+
+.pad-lines .pad-spoke-color {
+  stroke-opacity: 0.75;
+}
+
+.pad-corner {
+  position: absolute;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  pointer-events: none;
+  animation: overlay-in 220ms ease-out;
+}
+
+.pad-corner-0 { left: -4px; bottom: -4px; }
+.pad-corner-1 { right: -4px; bottom: -4px; }
+.pad-corner-2 { left: -4px; top: -4px; }
+.pad-corner-3 { right: -4px; top: -4px; }
+
+.menu-hint {
+  margin: 0;
+  font-size: 11px;
+  line-height: 1.45;
+  opacity: 0.65;
+}
+
+@media (pointer: coarse) {
+  .slot-dot {
+    height: 36px;
+  }
+}
+
+/* Narrow: the dot takes the place of the chevron. */
+@media (max-width: 640px) {
+  .slot-colored .slot-name svg {
+    display: none;
+  }
+
+  .slot-dot {
+    width: 20px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .skeleton-overlay.overlay-in,
+  .slot-dot,
+  .pad-corner {
+    animation: none;
+  }
+
+  .overlay-fade {
+    transition: none;
   }
 }
