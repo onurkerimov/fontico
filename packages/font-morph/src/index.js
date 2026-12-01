@@ -17,6 +17,7 @@ import {
   planStructure
 } from './skeleton-corners.js'
 import { decomposeStrokes, matchStrokes, strokeAnchors } from './stroke-match.js'
+import { deepAlignment, deepMatchGlyphs, preferDeep } from './deep-match.js'
 
 
 export const canvasSize = 1000
@@ -857,6 +858,22 @@ function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs, cuts = {}) {
   }
 }
 
+function deepMatchSafe(fromGlyph, toGlyph, contourPairs, curves, forced) {
+  try {
+    return deepMatchGlyphs(fromGlyph, toGlyph, contourPairs, { count: pointCount, curves, foldShare: foldedShare, forced })
+  } catch {
+    return null
+  }
+}
+
+function preferDeepSafe(deep, aligned, other) {
+  try {
+    return preferDeep(deep, aligned, other, foldedShare)
+  } catch {
+    return false
+  }
+}
+
 function pointOnContour(contour, arc) {
   if (!contour) return null
   const count = contour.points.length
@@ -982,11 +999,15 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     const strokes = options.strokes === false
       ? null
       : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)], cuts)
+    // options.matcher = 'deep': pen strokes paired globally (deep-match.js).
+    const deep = options.matcher === 'deep'
+      ? deepMatchSafe(fromContext.analysis, toContext.analysis, [...indexPairs(outerMatches), ...indexPairs(holeMatches)], !options.polyline, forced)
+      : null
 
     return {
       retracting,
       originals: original,
-      context: { from: fromContext, to: toContext, forced },
+      context: deep ? { from: fromContext, to: toContext, forced, deep } : { from: fromContext, to: toContext, forced },
       outerMatches,
       holeMatches,
       structure: {
@@ -994,7 +1015,8 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
         ops: plan.ops,
         retracting,
         branchPairs: [...matchBranches(fromContext.analysis.skeleton, toContext.analysis.skeleton)],
-        strokes
+        strokes,
+        ...(deep ? { deep: { strokes: deep.strokes, pairs: deep.pairs, tried: deep.tried } } : {})
       }
     }
   } catch {
@@ -1231,6 +1253,8 @@ function resampledFallback(from, to) {
 // tests and debugging; the app always uses curves).
 function buildPointInterpolator(from, to, context = null, options = {}) {
   const curved = !options.polyline
+  // The deep matching's alignment, kept as it is when it does not fold.
+  const deep = context?.deep ? deepAlignment(context.deep, context.from?.indexOf.get(from), context.to?.indexOf.get(to)) : null
   let aligned = alignBySkeletonCorners(from, to, context, curved)
 
   // Corner anchors that fold on the way: the best-turn mapping (no anchors,
@@ -1263,6 +1287,9 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
     const slack = aligned?.strokeAnchors ? 0.004 : 0
     if (best && (!aligned || bestShare + slack < own || (Math.abs(bestShare - own) <= 1e-9 && best.folds < aligned.folds))) aligned = best
   }
+  // The deep matching's alignment where this one strays from its pairing of
+  // pen strokes.
+  if (deep && preferDeepSafe(context.deep, deep, aligned)) aligned = deep
   if (!aligned) return resampledFallback(from, to)
 
   return {
