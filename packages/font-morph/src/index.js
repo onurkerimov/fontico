@@ -18,6 +18,7 @@ import {
 } from './skeleton-corners.js'
 import { decomposeStrokes, matchStrokes, strokeAnchors } from './stroke-match.js'
 import { deepAlignment, deepMatchGlyphs, preferDeep } from './deep-match.js'
+import { planContourJoins } from './contour-join.js'
 
 
 export const canvasSize = 1000
@@ -915,6 +916,22 @@ function pointOnContour(contour, arc) {
   return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }
 }
 
+// Outer contours that one glyph draws apart, touching, where the other draws
+// them as one contour are joined through a zero-width bridge
+// (contour-join.js): planned as 'open' ops with `join: true`.
+// options.joins = false turns this off.
+function addContourJoins(plan, from, to, options = {}) {
+  if (options.joins === false) return
+  for (const [side, glyph, other] of [['from', from, to], ['to', to, from]]) {
+    try {
+      const parents = plan.ops.filter((op) => op.side === side && op.type === 'open').map((op) => op.outer)
+      plan.ops.push(...planContourJoins(glyph, other, side, { parents }))
+    } catch {
+      // No joins on this side.
+    }
+  }
+}
+
 // Decides the structure correspondence of two glyphs from their centre lines
 // before any outline points are matched: which counters pair up, which loop
 // opens into an open stroke of the other glyph, and where a counter without a
@@ -929,6 +946,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     alignGlyphs(fromContext.analysis, toContext.analysis, align ?? {})
 
     const plan = planStructure(fromContext.analysis, toContext.analysis)
+    addContourJoins(plan, fromContext.analysis, toContext.analysis, options)
     const original = { from: fromContext.records, to: toContext.records }
     const holeMatches = plan.holePairs.map((pair) => ({
       from: original.from[pair.from].part,
@@ -955,7 +973,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
               op.a = forced.a
               op.b = forced.b
             }
-            const merged = openLoop(outerRecord.contour, holeRecord.contour, op.a, op.b, op.gap)
+            const merged = openLoop(outerRecord.contour, holeRecord.contour, op.a, op.b, op.gap, { join: Boolean(op.join) })
             if (side === 'from') op.cut = merged.cutOrigin
             const drawn = merged.points.map((point) => ({ x: point.dx ?? point.x, y: point.dy ?? point.y }))
             const replacement = {
@@ -967,6 +985,11 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
             records = records.filter((record) => record !== holeRecord).map((record) => (record === outerRecord ? replacement : record))
             changed = true
             op.record = replacement
+            continue
+          }
+          // Outer contours that could not be joined stay apart.
+          if (op.join) {
+            op.type = 'apart'
             continue
           }
           op.type = 'point'
@@ -987,7 +1010,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
       if (changed) {
         // The arms either side of every cut keep their free ends.
         const keepTips = plan.ops
-          .filter((op) => op.side === side && op.type === 'open' && op.record)
+          .filter((op) => op.side === side && op.type === 'open' && op.record && !op.join)
           .map((op) => ({ x: (op.a.x + op.b.x) / 2, y: (op.a.y + op.b.y) / 2, reach: op.gap / 2 + Math.hypot(op.a.x - op.b.x, op.a.y - op.b.y) }))
         const rebuilt = skeletonContextForRecords(records, keepTips.length ? { keepTips } : {})
         if (!rebuilt) return null
@@ -1001,6 +1024,10 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     const forced = []
     for (const op of plan.ops) {
       if (op.type !== 'open' || !op.record) continue
+      if (op.join) {
+        delete op.record
+        continue
+      }
       const own = op.side === 'from' ? fromContext : toContext
       const other = op.side === 'from' ? toContext : fromContext
       const index = own.records.findIndex((record) => record === op.record || record.replaces?.some((old) => op.record.replaces.includes(old)))
