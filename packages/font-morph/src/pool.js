@@ -25,9 +25,8 @@ export class CancelledError extends Error {
 }
 
 // One string per (fonts, options that change the outlines, character): the
-// alignment options, the matcher ('deep' or the default), and the opt-outs
-// of direct correspondence and contour joining (keys of the defaults are
-// unchanged).
+// alignment options and the opt-outs of direct correspondence and contour
+// joining (keys of the defaults are unchanged).
 export function glyphKey(keys, char, options = {}) {
   return `${keys.join('|')}\n${optionsKey(options)}\n${char}`
 }
@@ -36,7 +35,7 @@ function optionsKey(options) {
   const align = options.align ?? {}
   const on = ['xOffset', 'yOffset', 'xScale', 'yScale'].filter((name) => align[name])
   // The method only matters when something is fitted.
-  return `${on.join(',')}${on.length ? `:${align.method ?? 'closest'}` : ''}${options.matcher === 'deep' ? '+deep' : ''}${options.debug ? '+debug' : ''}${options.direct === false ? '-direct' : ''}${options.joins === false ? '-joins' : ''}`
+  return `${on.join(',')}${on.length ? `:${align.method ?? 'closest'}` : ''}${options.debug ? '+debug' : ''}${options.direct === false ? '-direct' : ''}${options.joins === false ? '-joins' : ''}`
 }
 
 // A worker that runs the host on the calling thread, for when real workers
@@ -362,7 +361,7 @@ export function createEnginePool({
         op: 'glyph',
         keys,
         char,
-        options: { align: options.align ?? null, debug: Boolean(options.debug), ...(options.matcher === 'deep' ? { matcher: 'deep' } : {}) }
+        options: { align: options.align ?? null, debug: Boolean(options.debug) }
       })
     })
     job.name = name
@@ -401,7 +400,7 @@ export function createEnginePool({
   let exports = 0
 
   // A variable font of `characters` in the fonts `keys` (two, three, four or
-  // eight). options: what changes the outlines (align, matcher).
+  // eight). options: what changes the outlines (align).
   // font: { familyName, instances, axis | axes }.
   // onProgress(done, total) counts the glyphs as they are there, cached or
   // built. Returns { promise, cancel }.

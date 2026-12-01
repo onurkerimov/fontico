@@ -326,23 +326,6 @@ test('warmed workers get a font as soon as it is added', async () => {
   pool.dispose()
 })
 
-test('the deep matcher is its own glyph, built with its own option', async () => {
-  const { pool, sent } = poolOf(1)
-  await withFonts(pool, ['thin', 'bold'])
-  const keys = ['thin', 'bold']
-  assert.notEqual(glyphKey(keys, 'o', { matcher: 'deep' }), glyphKey(keys, 'o', {}))
-  assert.equal(glyphKey(keys, 'o', { matcher: 'default' }), glyphKey(keys, 'o', {}))
-  const plain = await pool.glyph(keys, 'o')
-  const deep = await pool.glyph(keys, 'o', { matcher: 'deep' })
-  assert.equal(sent('glyph').length, 2)
-  assert.equal(sent('glyph')[0].options.matcher, undefined)
-  assert.equal(sent('glyph')[1].options.matcher, 'deep')
-  assert.deepEqual(deep, buildGlyph([library.thin, library.bold], 'o', { matcher: 'deep' }))
-  assert.deepEqual(plain, buildGlyph([library.thin, library.bold], 'o'))
-  assert.equal(pool.peek(keys, 'o', { matcher: 'deep' }), deep)
-  pool.dispose()
-})
-
 test('a slanted font is made in the worker from its file, and is another font', async () => {
   const { pool, sent } = poolOf(1)
   await withFonts(pool, ['thin', 'bold'])

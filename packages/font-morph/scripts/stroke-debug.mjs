@@ -5,7 +5,7 @@
 // on both sides) and the morph at 25 / 50 / 75.
 //
 //   node scripts/stroke-debug.mjs --ids roboto,merriweather --char a --out file.png [--fonts DIR]
-//                                 [--align xo-yo-xs-ys] [--matcher deep]
+//                                 [--align xo-yo-xs-ys]
 
 import fs from 'node:fs'
 import os from 'node:os'
@@ -26,7 +26,7 @@ const fonts = ids.map((id) => {
 const texts = fonts.map((font) => textPath(font, char))
 const alignCodes = { xo: 'xOffset', yo: 'yOffset', xs: 'xScale', ys: 'yScale' }
 const align = args.align ? Object.fromEntries(args.align.split('-').map((code) => [alignCodes[code], true])) : null
-const options = { ...(args.strokes === 'off' ? { strokes: false } : {}), ...(align ? { align } : {}), ...(args.matcher ? { matcher: args.matcher } : {}) }
+const options = { ...(args.strokes === 'off' ? { strokes: false } : {}), ...(align ? { align } : {}) }
 const morph = buildTextInterpolator(texts[0], texts[1], options)
 const debug = morph.debug[0]
 const strokes = debug?.structure?.strokes
@@ -44,20 +44,6 @@ function glyphPanel(analysis, side) {
     }
   }
   for (const branch of analysis.skeleton?.branches ?? []) parts.push(`<path d="${poly(branch.points)}" fill="none" stroke="#bbb" stroke-width="2"/>`)
-  // Deep matching: pen strokes in the colour of their pair, retracting ones red
-  // and dashed; numbers at the start of each stroke.
-  const deep = debug?.structure?.deep
-  if (deep) {
-    deep.strokes[side].forEach((stroke) => {
-      const pairIndex = deep.pairs.findIndex((pair) => (side === 'from' ? pair.from : pair.to) === stroke.id && !pair.secondary)
-      const secondary = deep.pairs.find((pair) => (side === 'from' ? pair.from : pair.to) === stroke.id && pair.secondary)
-      const color = pairIndex >= 0 ? palette[pairIndex % palette.length] : secondary ? '#888' : '#e00'
-      parts.push(`<path d="${poly(stroke.points)}" fill="none" stroke="${color}" stroke-width="7" opacity="0.75" ${pairIndex < 0 ? 'stroke-dasharray="10 6"' : ''}/>`)
-      const head = stroke.points[0]
-      parts.push(`<circle cx="${head.x}" cy="${head.y}" r="7" fill="${color}"/><text x="${head.x + 8}" y="${head.y - 6}" font-size="22" font-family="Helvetica">${pairIndex >= 0 ? pairIndex : 'x'}</text>`)
-    })
-    return parts.join('')
-  }
   if (strokes) {
     strokes.runs[side].forEach((run) => {
       const key = side === 'from' ? `${run.branch}-${run.otherBranch}` : `${run.otherBranch}-${run.branch}`
@@ -79,7 +65,7 @@ const frames = [0.25, 0.5, 0.75].map((t) => morph.interpolate(t * 100).glyphs[0]
 const width = panel * 5
 const height = panel + 30
 const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`, '<rect width="100%" height="100%" fill="#fff"/>',
-  `<text x="8" y="20" font-family="Helvetica" font-size="15">${ids.join(' → ')} "${char}" anchors ${strokes?.anchors ?? 'none'} ${args.strokes === 'off' ? '(strokes off)' : ''} ${args.matcher ? `matcher ${args.matcher}` : ''}</text>`]
+  `<text x="8" y="20" font-family="Helvetica" font-size="15">${ids.join(' → ')} "${char}" anchors ${strokes?.anchors ?? 'none'} ${args.strokes === 'off' ? '(strokes off)' : ''}</text>`]
 const fit = `translate(0 30) scale(${panel / 1000})`
 svg.push(`<g transform="${fit}">${debug ? glyphPanel(debug.from, 'from') : ''}</g>`)
 svg.push(`<g transform="translate(${panel} 30) scale(${panel / 1000})">${debug ? glyphPanel(debug.to, 'to') : ''}</g>`)
