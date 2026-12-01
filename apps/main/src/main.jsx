@@ -66,7 +66,6 @@ const skeletonAlignOptions = [
 const noSkeletonAlign = { xOffset: false, yOffset: false, xScale: false, yScale: false }
 const skeletonAlignMethods = [
   { value: 'closest', label: 'Closest points' },
-  { value: 'stem', label: 'Main stem' },
   { value: 'landmarks', label: 'Landmarks' }
 ]
 const skeletonOverlayColors = { pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
@@ -92,6 +91,9 @@ const defaultPalette = {
   bgLuminance: 0,
   textLuminance: 0
 }
+// What is previewed when the link carries no text (a fresh load, or the text
+// field left empty).
+const defaultPreviewText = 'Kerimov'
 const defaultState = {
   palette: defaultPalette,
   picks: { A: 'inter', B: 'playfair-display', C: 'space-mono', A2: 'roboto', B2: 'merriweather' },
@@ -395,24 +397,6 @@ function decodeState(previous = null) {
 
 function safeFileName(value) {
   return value.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')
-}
-
-function coreFamilyWord(family) {
-  const genericWords = new Set(['display', 'sans', 'serif', 'mono', 'slab', 'text', 'pro', 'one'])
-  return family
-    .split(/\s+/)
-    .map((word) => word.replace(/[^a-z0-9]/gi, ''))
-    .find((word) => word && !genericWords.has(word.toLowerCase())) ?? family.replace(/[^a-z0-9]/gi, '')
-}
-
-function makeJointFontName(fontA, fontB) {
-  const a = coreFamilyWord(fontA.family)
-  const b = coreFamilyWord(fontB.family)
-  const prefix = a.slice(0, Math.max(3, Math.ceil(a.length * 0.65)))
-  const suffix = b.slice(Math.floor(b.length * 0.5))
-  const name = `${prefix}${suffix}`.slice(0, 18)
-
-  return name.charAt(0).toUpperCase() + name.slice(1)
 }
 
 async function copyText(value, onDone) {
@@ -1430,9 +1414,8 @@ function App() {
   const activeFontB = fontMap.get(picks.B) ?? fontMap.get(defaultState.picks.B)
   const previewPalette = textPalette(palette)
   const morphAmount = live.x
-  const jointFontName = useMemo(() => makeJointFontName(activeFontA, activeFontB), [activeFontA, activeFontB])
   const previewText = customText.trim()
-  const compositionText = previewText || jointFontName
+  const compositionText = previewText || defaultPreviewText
   const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
 
   const loadedA = loaded.A?.id === picks.A ? loaded.A : null
@@ -2109,7 +2092,7 @@ function App() {
                     type="text"
                     value={customText}
                     maxLength="48"
-                    placeholder={jointFontName}
+                    placeholder={defaultPreviewText}
                     onChange={(event) => setCustomText(normalizeCustomTextInput(event.target.value))}
                   />
                 </section>

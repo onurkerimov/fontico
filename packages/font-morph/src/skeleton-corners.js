@@ -1029,35 +1029,6 @@ function placementFromPairs(pairs, start, base, options, frame, size) {
   return fit
 }
 
-// The dominant upright stroke of a glyph, sampled from top to bottom: the
-// tallest stretch of centre line that runs within about 15 degrees of upright.
-// It may be only part of a branch (the stem of an "r" whose arm continues it).
-function mainStem(skeleton) {
-  let best = null
-  const reach = 6
-  for (const branch of skeleton.branches) {
-    const points = branch.points
-    let start = -1
-    for (let index = 0; index + reach <= points.length; index += 1) {
-      const last = index + reach < points.length
-      const dx = last ? points[index + reach].x - points[index].x : 1
-      const dy = last ? points[index + reach].y - points[index].y : 0
-      const upright = Math.abs(dy) > Math.abs(dx) * 3.7
-      if (upright && start < 0) start = index
-      if (!upright && start >= 0) {
-        const end = index + reach - 1
-        const extent = Math.abs(points[Math.min(end, points.length - 1)].y - points[start].y)
-        if (!best || extent > best.extent) best = { points: points.slice(start, end + 1), extent }
-        start = -1
-      }
-    }
-  }
-  if (!best || best.points.length < 9) return null
-  // Top to bottom, whichever way the branch happens to run.
-  const run = best.points[0].y <= best.points[best.points.length - 1].y ? best.points : [...best.points].reverse()
-  return Array.from({ length: 9 }, (_, index) => run[Math.round(((run.length - 1) * index) / 8)])
-}
-
 // Pairs of structural landmarks: stroke ends, junctions and counter centres,
 // each matched to the nearest landmark of its kind in the default placement.
 function landmarkPairs(fromGlyph, toGlyph, base) {
@@ -1104,10 +1075,10 @@ function landmarkPairs(fromGlyph, toGlyph, base) {
 
 // options.method picks what the enabled parameters are fitted on:
 //   'closest'   (default) every centre-line point, trimmed closest-point fit
-//   'stem'      the dominant upright stroke of either glyph, top to bottom
 //   'landmarks' matched stroke ends, junctions and counter centres
 //   'iterative' the anchors the matching itself finds, refitted a few rounds
 //               (done in alignGlyphs; here it starts from 'closest')
+// Any other value is 'closest'.
 export function fitAlignment(fromGlyph, toGlyph, options = {}) {
   const a = fromGlyph.frame
   const b = toGlyph.baseFrame ?? toGlyph.frame
@@ -1120,13 +1091,8 @@ export function fitAlignment(fromGlyph, toGlyph, options = {}) {
   const enabled = Boolean(options.xOffset || options.yOffset || options.xScale || options.yScale)
   if (!enabled || !fromGlyph.skeleton || !toGlyph.skeleton) return { ...base, fitted: false }
 
-  if (options.method === 'stem' || options.method === 'landmarks') {
-    let pairs = []
-    if (options.method === 'stem') {
-      const target = mainStem(fromGlyph.skeleton)
-      const source = mainStem(toGlyph.skeleton)
-      if (target && source) pairs = source.map((point, index) => ({ source: point, target: target[index] }))
-    } else pairs = landmarkPairs(fromGlyph, toGlyph, base)
+  if (options.method === 'landmarks') {
+    const pairs = landmarkPairs(fromGlyph, toGlyph, base)
     if (pairs.length < 2) return { ...base, fitted: false, method: options.method }
     const fit = placementFromPairs(pairs, base, base, options, b, fromGlyph.size || 1)
     if (![fit.kx, fit.ky, fit.ox, fit.oy].every(Number.isFinite)) return { ...base, fitted: false }

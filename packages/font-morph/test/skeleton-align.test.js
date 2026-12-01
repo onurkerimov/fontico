@@ -152,13 +152,18 @@ test('alignment methods fit the enabled parameters on different evidence', () =>
   const from = analyzeGlyph([{ points: tee, hole: false }])
   const base = fitAlignment(from, analyzeGlyph([{ points: flagged, hole: false }]), {})
 
-  // Main stem: the upright strokes are laid on each other, so the x offset is
-  // exact whatever else the glyphs have (the true mapping is x * 2 - 600).
-  const stem = fitAlignment(from, analyzeGlyph([{ points: flagged, hole: false }]), { xOffset: true, method: 'stem' })
-  assert.equal(stem.fitted, true)
-  assert.equal(stem.kx, base.kx, 'scale stays where it was')
-  assert.ok(Math.abs(stem.kx * 550 + stem.ox - 500) < 12, `stem lands at x=${stem.kx * 550 + stem.ox}`)
-  assert.ok(Math.abs(base.kx * 550 + base.ox - 500) > 20, 'which the box-based placement misses')
+  // Closest points (the default): only the enabled parameter moves.
+  const closest = fitAlignment(from, analyzeGlyph([{ points: flagged, hole: false }]), { xOffset: true })
+  assert.equal(closest.fitted, true)
+  assert.equal(closest.kx, base.kx, 'scale stays where it was')
+  assert.equal(closest.ky, base.ky)
+  assert.equal(closest.oy, base.oy)
+
+  // A method the engine does not know (the removed "stem" of old links
+  // included) is the default one.
+  for (const method of ['stem', 'no-such-method']) {
+    assert.deepEqual(fitAlignment(from, analyzeGlyph([{ points: flagged, hole: false }]), { ...all, method }), fitAlignment(from, analyzeGlyph([{ points: flagged, hole: false }]), all))
+  }
 
   // Landmarks: stroke ends and junctions, matched to their nearest partner.
   const landmarks = fitAlignment(from, analyzeGlyph([{ points: flagged, hole: false }]), { ...all, method: 'landmarks' })
@@ -166,18 +171,10 @@ test('alignment methods fit the enabled parameters on different evidence', () =>
   assert.ok(landmarks.pairs >= 2)
   for (const value of [landmarks.kx, landmarks.ky, landmarks.ox, landmarks.oy]) assert.ok(Number.isFinite(value))
 
-  // A glyph without an upright stroke leaves the placement alone.
-  const ring = Array.from({ length: 48 }, (_, index) => ({
-    x: 500 + Math.cos((index / 48) * Math.PI * 2) * 300,
-    y: 500 + Math.sin((index / 48) * Math.PI * 2) * 300
-  }))
-  const dot = analyzeGlyph([{ points: ring, hole: false }])
-  assert.equal(fitAlignment(dot, analyzeGlyph([{ points: ring, hole: false }]), { ...all, method: 'stem' }).fitted, false)
-
   // Every method works end to end and leaves the end shapes alone.
   const a = textPath(fontFor([tee]), 'T')
   const b = textPath(fontFor([flagged]), 'T')
-  for (const method of ['closest', 'stem', 'landmarks', 'iterative']) {
+  for (const method of ['closest', 'landmarks', 'iterative']) {
     const interpolator = buildTextInterpolator(a, b, 'union', 'skeleton-curves', { align: { ...all, method } })
     for (const amount of [0, 50, 100]) {
       assert.ok(!/NaN|Infinity/.test(morphFramePaths(interpolator.interpolate(amount))[0].fillPath))

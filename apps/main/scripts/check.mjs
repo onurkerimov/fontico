@@ -147,6 +147,30 @@ for (const [name, query] of [
   await context.close()
 }
 
+// ---- The preview text of a link without one, and links from before
+{
+  const label = (page) => page.locator('svg.morph-preview').getAttribute('aria-label')
+  const { page, context, errors } = await open('a=inter&b=playfair-display&mix=50')
+  await waitFor(page, 'ready')
+  check('a fresh load previews "Kerimov"', (await label(page)).startsWith('Kerimov:'), await label(page))
+  check('and leaves the text out of the URL', new URL(page.url()).searchParams.get('text') === null)
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=50&text=Hello`)
+  await waitFor(page, 'ready')
+  check('a link with a text keeps it', (await label(page)).startsWith('Hello:'), await label(page))
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  await page.locator('#preview-text').fill('')
+  await waitFor(page, 'ready')
+  check('an emptied text field previews "Kerimov" again', (await label(page)).startsWith('Kerimov:'), await label(page))
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=50&align=xo-ys&alignby=stem`)
+  await waitFor(page, 'ready')
+  await page.getByRole('button', { name: 'Options, export and share' }).click()
+  const methods = await page.locator('.menu-row select').first().locator('option').allTextContents()
+  check('there is no "Main stem" method', !methods.some((name) => /stem/i.test(name)), methods.join(', '))
+  check('an old alignby=stem link uses the default method', await page.locator('.menu-row select').first().inputValue() === 'closest' && new URL(page.url()).searchParams.get('alignby') === null)
+  check('no page errors', errors.length === 0, errors.join('; '))
+  await context.close()
+}
+
 // ---- History: every change is an entry, quick ones are folded, Back restores
 {
   const { page, context, errors } = await open('a=inter&b=playfair-display&mix=50')
