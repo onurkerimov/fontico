@@ -38,21 +38,21 @@ const rows = texts.flatMap((part) => matchers.map((matcher) => ({ part, matcher 
 const cell = Number(args.cell ?? (texts.every((part) => part.length <= 2) ? 260 : 400))
 const label = 150
 const width = label + cell * steps.length
-const height = 40 + cell * rows.length
+const height = 64 + cell * rows.length
 const svg = [`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">`, '<rect width="100%" height="100%" fill="#fff"/>',
   `<text x="8" y="24" font-family="Helvetica" font-size="18">${ids.join(' → ')} "${text}" ${args.align ? `align ${args.align}` : ''}</text>`]
-steps.forEach((step, column) => svg.push(`<text x="${label + column * cell + cell / 2}" y="24" font-family="Helvetica" font-size="16" text-anchor="middle">${step}</text>`))
+steps.forEach((step, column) => svg.push(`<text x="${label + column * cell + cell / 2}" y="54" font-family="Helvetica" font-size="16" text-anchor="middle">${step}</text>`))
 const timings = {}
 rows.forEach(({ part, matcher }, row) => {
   const paths = fonts.map((font) => textPath(font, part))
   const start = performance.now()
   const morph = buildTextInterpolator(paths[0], paths[1], { ...(align ? { align } : {}), ...(matcher === 'default' ? {} : { matcher }) })
   timings[matcher] = (timings[matcher] ?? 0) + performance.now() - start
-  svg.push(`<text x="8" y="${40 + row * cell + cell / 2}" font-family="Helvetica" font-size="18">${texts.length > 1 ? `${part} ` : ''}${matcher}</text>`)
+  svg.push(`<text x="8" y="${64 + row * cell + cell / 2}" font-family="Helvetica" font-size="18">${texts.length > 1 ? `${part} ` : ''}${matcher}</text>`)
   steps.forEach((step, column) => {
     const frame = morph.interpolate(step)
     const d = frame.glyphs.map((glyph) => `${glyph.fills.join(' ')} ${glyph.holes.join(' ')}`).join(' ')
-    svg.push(`<g transform="translate(${label + column * cell} ${40 + row * cell}) scale(${cell / 1000})"><rect width="1000" height="1000" fill="none" stroke="#ddd"/><path d="${d}" fill="#000" fill-rule="nonzero"/></g>`)
+    svg.push(`<g transform="translate(${label + column * cell} ${64 + row * cell}) scale(${cell / 1000})"><rect width="1000" height="1000" fill="none" stroke="#ddd"/><path d="${d}" fill="#000" fill-rule="nonzero"/></g>`)
   })
 })
 svg.push('</svg>')

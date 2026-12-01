@@ -804,8 +804,13 @@ function contourAnchors(fromGlyph, fromIndex, toGlyph, toIndex, state) {
 }
 
 function alignWith(fromGlyph, fromIndex, toGlyph, toIndex, anchors, { count, curves }) {
-  const from = fromGlyph.contours[fromIndex]
-  const to = toGlyph.contours[toIndex]
+  // The warp between two anchors maps the spans in proportion: what collapses
+  // was decided by the warp of the outlines, so no stretch between sharp
+  // vertices is collapsed again as a detour inside a span (that leaves pieces
+  // of no length on one outline that the merge of several pairings cannot
+  // place).
+  const from = { ...fromGlyph.contours[fromIndex], sharp: [], detours: [] }
+  const to = { ...toGlyph.contours[toIndex], sharp: [], detours: [] }
   const resampled = resampleByAnchors(from, to, anchors, count)
   if (resampled.fromPoints.length < 3) return null
   const points = [...resampled.fromPoints, ...resampled.toPoints]
@@ -828,8 +833,8 @@ function alignWith(fromGlyph, fromIndex, toGlyph, toIndex, anchors, { count, cur
     cost,
     curves: curved,
     foldedCurves,
-    fromShape: from,
-    toShape: to,
+    fromShape: fromGlyph.contours[fromIndex],
+    toShape: toGlyph.contours[toIndex],
     anchors: anchors.length,
     strokeAnchors: anchors.length,
     deep: true,
