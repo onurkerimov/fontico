@@ -650,22 +650,41 @@ function nearlySamePoint(a, b) {
 }
 
 function selfIntersectionCount(points) {
+  const total = points.length
+  // The box of every edge. Edges whose boxes are apart cannot cross (the same
+  // test segmentsIntersect starts with), which settles nearly every pair.
+  const minX = new Float64Array(total)
+  const maxX = new Float64Array(total)
+  const minY = new Float64Array(total)
+  const maxY = new Float64Array(total)
+  for (let index = 0; index < total; index += 1) {
+    const start = points[index]
+    const end = points[(index + 1) % total]
+    minX[index] = Math.min(start.x, end.x)
+    maxX[index] = Math.max(start.x, end.x)
+    minY[index] = Math.min(start.y, end.y)
+    maxY[index] = Math.max(start.y, end.y)
+  }
   let count = 0
 
-  for (let aIndex = 0; aIndex < points.length; aIndex += 1) {
-    const aStart = points[aIndex]
-    const aEnd = points[(aIndex + 1) % points.length]
+  for (let aIndex = 0; aIndex < total; aIndex += 1) {
+    const aMinX = minX[aIndex]
+    const aMaxX = maxX[aIndex] + 1e-6
+    const aMinY = minY[aIndex]
+    const aMaxY = maxY[aIndex] + 1e-6
 
-    for (let bIndex = aIndex + 1; bIndex < points.length; bIndex += 1) {
+    for (let bIndex = aIndex + 1; bIndex < total; bIndex += 1) {
+      if (aMaxX < minX[bIndex] || maxX[bIndex] + 1e-6 < aMinX || aMaxY < minY[bIndex] || maxY[bIndex] + 1e-6 < aMinY) continue
       const adjacent = (
-        bIndex === aIndex ||
-        bIndex === (aIndex + 1) % points.length ||
-        aIndex === (bIndex + 1) % points.length
+        bIndex === (aIndex + 1) % total ||
+        aIndex === (bIndex + 1) % total
       )
       if (adjacent) continue
 
+      const aStart = points[aIndex]
+      const aEnd = points[(aIndex + 1) % total]
       const bStart = points[bIndex]
-      const bEnd = points[(bIndex + 1) % points.length]
+      const bEnd = points[(bIndex + 1) % total]
       if (
         nearlySamePoint(aStart, bStart) ||
         nearlySamePoint(aStart, bEnd) ||
@@ -782,8 +801,77 @@ function skeletonContextForRecords(records, overrides = {}) {
   }
 }
 
-function skeletonContextForGlyph(glyph) {
-  return skeletonContextForRecords(flattenGlyphParts(glyph))
+// The analysis of a glyph does not depend on what it is paired with, but the
+// pairing writes into it (the frame it is compared in, retracting corners,
+// stroke anchors). So a fresh analysis of a normalized glyph is kept aside and
+// each pairing works on a copy of it. Copying costs a share of analysing, so
+// the copy is only taken the second time a glyph is asked for: a glyph that is
+// paired once is analysed once as before, the reference of three pairings (or
+// a glyph whose partner font changes) is analysed twice and copied from then on.
+const pristineContexts = new WeakMap()
+
+function skeletonContextForGlyph(glyph, remember = true) {
+  if (!remember || typeof structuredClone !== 'function') return skeletonContextForRecords(flattenGlyphParts(glyph))
+  const known = pristineContexts.get(glyph)
+  if (known === null) return null
+  if (known && known !== 'seen') {
+    analysisCacheStats.hits += 1
+    // One copy of the contours and the analysis together: they share points.
+    const copy = structuredClone(known.data)
+    const records = known.parts.map((entry, index) => ({ part: entry.part, hole: entry.hole, contour: copy.contours[index] }))
+    return { records, analysis: copy.analysis, indexOf: new Map(records.map((record, index) => [record.part, index])) }
+  }
+  analysisCacheStats.misses += 1
+  const context = skeletonContextForRecords(flattenGlyphParts(glyph))
+  if (!context) {
+    pristineContexts.set(glyph, null)
+    return null
+  }
+  if (known !== 'seen') {
+    pristineContexts.set(glyph, 'seen')
+    return context
+  }
+  try {
+    pristineContexts.set(glyph, {
+      parts: context.records.map((record) => ({ part: record.part, hole: record.hole })),
+      data: structuredClone({ contours: context.records.map((record) => record.contour), analysis: context.analysis })
+    })
+  } catch {
+    // Not copyable: analysed afresh every time, as before.
+    pristineContexts.set(glyph, undefined)
+  }
+  return context
+}
+
+// How often an analysis was reused (tests and profiling).
+export const analysisCacheStats = { hits: 0, misses: 0 }
+
+// Normalized glyphs by their path data, most recently used last. The glyph
+// object is what the analysis above is remembered for, so the same outline
+// (the same character of the same font, at the same size) is resolved and
+// analysed once however many font sets it takes part in.
+const normalizedGlyphs = new Map()
+let normalizedGlyphLimit = 1200
+
+function normalizedGlyph(pathData) {
+  let glyph = normalizedGlyphs.get(pathData)
+  if (glyph) {
+    normalizedGlyphs.delete(pathData)
+    normalizedGlyphs.set(pathData, glyph)
+    return glyph
+  }
+  glyph = normalizeGlyph(pathData)
+  normalizedGlyphs.set(pathData, glyph)
+  if (normalizedGlyphs.size > normalizedGlyphLimit) normalizedGlyphs.delete(normalizedGlyphs.keys().next().value)
+  return glyph
+}
+
+// Forgets the remembered glyphs and analyses, or sets how many are kept.
+export function clearGlyphCache({ limit } = {}) {
+  normalizedGlyphs.clear()
+  if (Number.isInteger(limit) && limit >= 0) normalizedGlyphLimit = limit
+  analysisCacheStats.hits = 0
+  analysisCacheStats.misses = 0
 }
 
 // Stand-in part for a contour that only exists as analysed points (an outer
@@ -805,7 +893,7 @@ function partFromPoints(points) {
 // outline anchors it yields on the first glyph for alignContours, keeps the
 // corners of retracting tails out of the corner matching, and returns what
 // the overlays draw. Never throws; returns null when there is nothing to add.
-function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs, cuts = {}) {
+function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs, cuts = {}, withParts = true) {
   try {
     const match = matchStrokes(fromGlyph, toGlyph, holePairs, cuts)
     if (!match) return null
@@ -842,7 +930,8 @@ function pairStrokes(fromGlyph, toGlyph, holePairs, contourPairs, cuts = {}) {
     }))
     return {
       anchors: anchors.length,
-      parts: { from: partsFor(fromGlyph), to: partsFor(toGlyph) },
+      // Only the overlays draw the parts; a build without them skips the work.
+      parts: withParts ? { from: partsFor(fromGlyph), to: partsFor(toGlyph) } : { from: [], to: [] },
       runs: { from: runsFor(match.from), to: runsFor(match.to) },
       tails: { from: tailsFor(match.tails.from), to: tailsFor(match.tails.to) },
       anchorPoints: anchors.map((anchor) => ({
@@ -981,7 +1070,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
     }
     const strokes = options.strokes === false
       ? null
-      : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)], cuts)
+      : pairStrokes(fromContext.analysis, toContext.analysis, indexPairs(holeMatches), [...indexPairs(outerMatches), ...indexPairs(holeMatches)], cuts, options.strokeParts !== false)
 
     return {
       retracting,
@@ -1089,8 +1178,8 @@ function curveFoldCount(curves) {
 // usable centre line / anchors so the caller can fall back to another mapper.
 function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = false, strokes = true) {
   try {
-    const fromContext = context?.from?.indexOf.has(from) ? context.from : skeletonContextForGlyph({ outers: [from], holes: [] })
-    const toContext = context?.to?.indexOf.has(to) ? context.to : skeletonContextForGlyph({ outers: [to], holes: [] })
+    const fromContext = context?.from?.indexOf.has(from) ? context.from : skeletonContextForGlyph({ outers: [from], holes: [] }, false)
+    const toContext = context?.to?.indexOf.has(to) ? context.to : skeletonContextForGlyph({ outers: [to], holes: [] }, false)
     if (!fromContext || !toContext) return null
 
     const fromIndex = fromContext.indexOf.get(from)
@@ -1184,7 +1273,7 @@ function resampleClosed(points, count) {
 // evenly, running the same way round, at the turn that moves them least.
 function resampledFallback(from, to) {
   try {
-    const points = (part) => skeletonContextForGlyph({ outers: [part], holes: [] })?.analysis.contours[0]?.points ?? []
+    const points = (part) => skeletonContextForGlyph({ outers: [part], holes: [] }, false)?.analysis.contours[0]?.points ?? []
     let a = points(from)
     let b = points(to)
     if (a.length < 3 || b.length < 3) throw new Error('degenerate contour')
@@ -1374,7 +1463,7 @@ export function buildTextInterpolator(from, to, ...rest) {
 
     if (!fromGlyph || !toGlyph) throw new Error('No glyph available for interpolation')
 
-    return buildCompoundGlyphInterpolator(normalizeGlyph(fromGlyph.d), normalizeGlyph(toGlyph.d), options)
+    return buildCompoundGlyphInterpolator(normalizedGlyph(fromGlyph.d), normalizedGlyph(toGlyph.d), options)
   })
   const average = (values) => {
     const numeric = values.filter((value) => typeof value === 'number')
@@ -1465,7 +1554,7 @@ export function buildGlyphMasters(fontA, fontB, char, options = {}) {
   if (!sides[0].d && !sides[1].d) return { advances, contours: [] }
   if (!sides[0].d || !sides[1].d) return null
   try {
-    const built = buildCompoundGlyphInterpolator(normalizeGlyph(sides[0].d), normalizeGlyph(sides[1].d), options)
+    const built = buildCompoundGlyphInterpolator(normalizedGlyph(sides[0].d), normalizedGlyph(sides[1].d), { ...options, strokeParts: Boolean(options.debug) })
     if (built.masters.some((masters) => !masters)) return null
     const result = { advances, contours: built.masters.map((masters) => ({ masters })) }
     if (options.debug) result.debug = gridDebug([built], [0, 1])
@@ -1571,7 +1660,8 @@ export function buildGlyphMastersGrid(fonts, char, options = {}) {
   if (sides.every((side) => !side.d)) return { advances, contours: [] }
   if (sides.some((side) => !side.d)) return null
   try {
-    const glyphs = sides.map((side) => normalizeGlyph(side.d))
+    const glyphs = sides.map((side) => normalizedGlyph(side.d))
+    options = { ...options, strokeParts: Boolean(options.debug) }
     const order = gridReferenceOrder(glyphs, options.gridReference)
     if (order[0] !== 0) {
       // Built with another font as the reference, then put back in the

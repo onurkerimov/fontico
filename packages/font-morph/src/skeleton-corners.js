@@ -425,44 +425,59 @@ function chamferDistance(grid, width, height) {
   return distance
 }
 
+// For every pattern of the eight neighbours (bit k set: neighbour k is ink,
+// N first, clockwise) whether a Zhang-Suen pass removes the pixel:
+// bit 0 for the first sub-pass, bit 1 for the second.
+const THIN_REMOVES = (() => {
+  const table = new Uint8Array(256)
+  for (let mask = 0; mask < 256; mask += 1) {
+    const p = Array.from({ length: 8 }, (_, k) => (mask >> k) & 1)
+    const count = p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7]
+    if (count < 2 || count > 6) continue
+    let transitions = 0
+    for (let k = 0; k < 8; k += 1) if (!p[k] && p[(k + 1) % 8]) transitions += 1
+    if (transitions !== 1) continue
+    // p[0]=N p[2]=E p[4]=S p[6]=W
+    if (!((p[0] && p[2] && p[4]) || (p[2] && p[4] && p[6]))) table[mask] |= 1
+    if (!((p[0] && p[2] && p[6]) || (p[0] && p[4] && p[6]))) table[mask] |= 2
+  }
+  return table
+})()
+
 function thin(source, width, height) {
   const image = Uint8Array.from(source)
-  let active = []
-  for (let index = 0; index < image.length; index += 1) if (image[index]) active.push(index)
+  let active = new Int32Array(image.length)
+  let activeCount = 0
+  for (let index = 0; index < image.length; index += 1) if (image[index]) active[activeCount++] = index
   const neighborOffsets = NEIGHBOR_DX.map((dx, k) => NEIGHBOR_DY[k] * width + dx)
+  const [o0, o1, o2, o3, o4, o5, o6, o7] = neighborOffsets
+  const remove = new Int32Array(activeCount)
   let changed = true
 
   while (changed) {
     changed = false
     for (let step = 0; step < 2; step += 1) {
-      const remove = []
-      for (const index of active) {
-        const p = neighborOffsets.map((offset) => image[index + offset])
-        const count = p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7]
-        if (count < 2 || count > 6) continue
-        let transitions = 0
-        for (let k = 0; k < 8; k += 1) if (!p[k] && p[(k + 1) % 8]) transitions += 1
-        if (transitions !== 1) continue
-        // p[0]=N p[2]=E p[4]=S p[6]=W
-        if (step === 0) {
-          if (p[0] && p[2] && p[4]) continue
-          if (p[2] && p[4] && p[6]) continue
-        } else {
-          if (p[0] && p[2] && p[6]) continue
-          if (p[0] && p[4] && p[6]) continue
-        }
-        remove.push(index)
+      const bit = step + 1
+      let removeCount = 0
+      for (let at = 0; at < activeCount; at += 1) {
+        const index = active[at]
+        const mask = image[index + o0] | (image[index + o1] << 1) | (image[index + o2] << 2) | (image[index + o3] << 3) |
+          (image[index + o4] << 4) | (image[index + o5] << 5) | (image[index + o6] << 6) | (image[index + o7] << 7)
+        if (THIN_REMOVES[mask] & bit) remove[removeCount++] = index
       }
-      if (remove.length) {
+      if (removeCount) {
         changed = true
-        for (const index of remove) image[index] = 0
-        active = active.filter((index) => image[index])
+        for (let at = 0; at < removeCount; at += 1) image[remove[at]] = 0
+        let kept = 0
+        for (let at = 0; at < activeCount; at += 1) if (image[active[at]]) active[kept++] = active[at]
+        activeCount = kept
       }
     }
   }
 
   // Remove staircase pixels so every chain pixel has exactly two neighbours.
-  for (const index of active) {
+  for (let at = 0; at < activeCount; at += 1) {
+    const index = active[at]
     if (!image[index]) continue
     const p = neighborOffsets.map((offset) => image[index + offset])
     const count = p[0] + p[1] + p[2] + p[3] + p[4] + p[5] + p[6] + p[7]
@@ -1167,18 +1182,67 @@ export function fitAlignment(fromGlyph, toGlyph, options = {}) {
   // How badly the two centre lines overlap under a candidate placement: the
   // closest-point distance both ways, ignoring the worst quarter of each (the
   // strokes only one glyph has).
-  const overlap = (candidate) => {
-    const moved = source.map((point) => ({ x: candidate.kx * point.x + candidate.ox, y: candidate.ky * point.y + candidate.oy }))
-    const trimmed = (points, cloud) => {
-      const distances = points.map((point) => Math.sqrt(nearest(point, cloud).distance)).sort((x, y) => x - y)
-      const kept = Math.max(1, Math.floor(distances.length * 0.75))
-      let sum = 0
-      for (let index = 0; index < kept; index += 1) sum += distances[index]
-      return sum / kept
+  const sourceCount = source.length
+  const targetCount = target.length
+  const targetX = Float64Array.from(target, (point) => point.x)
+  const targetY = Float64Array.from(target, (point) => point.y)
+  const movedDistances = new Float64Array(sourceCount)
+  const targetDistances = new Float64Array(targetCount)
+  // Squared x and y distance of every moved source point to every target
+  // point. The search moves one axis at a time, so the other axis' table
+  // stays as it is from one candidate to the next.
+  const squaresX = new Float64Array(sourceCount * targetCount)
+  const squaresY = new Float64Array(sourceCount * targetCount)
+  const tableOf = { x: [NaN, NaN], y: [NaN, NaN] }
+  const fillSquares = (table, key, axis, coordinates, scale, offset) => {
+    if (key[0] === scale && key[1] === offset) return
+    key[0] = scale
+    key[1] = offset
+    for (let index = 0; index < sourceCount; index += 1) {
+      const moved = scale * source[index][axis] + offset
+      const row = index * targetCount
+      for (let other = 0; other < targetCount; other += 1) table[row + other] = (coordinates[other] - moved) ** 2
     }
+  }
+  // Mean of the closest three quarters of the distances.
+  const trimmedMean = (distances, count) => {
+    distances.sort()
+    const kept = Math.max(1, Math.floor(count * 0.75))
+    let sum = 0
+    for (let index = 0; index < kept; index += 1) sum += distances[index]
+    return sum / kept
+  }
+  // The search asks for the same placement again whenever a pass leaves an
+  // axis as it was.
+  const overlapKnown = new Map()
+  const overlap = (candidate) => {
+    const key = `${candidate.kx} ${candidate.ky} ${candidate.ox} ${candidate.oy}`
+    let cost = overlapKnown.get(key)
+    if (cost === undefined) {
+      cost = overlapOf(candidate)
+      overlapKnown.set(key, cost)
+    }
+    return cost
+  }
+  const overlapOf = (candidate) => {
+    fillSquares(squaresX, tableOf.x, 'x', targetX, candidate.kx, candidate.ox)
+    fillSquares(squaresY, tableOf.y, 'y', targetY, candidate.ky, candidate.oy)
+    // Nearest target of every moved point, and nearest moved point of every target.
+    targetDistances.fill(Infinity)
+    for (let index = 0; index < sourceCount; index += 1) {
+      const row = index * targetCount
+      let nearestTarget = Infinity
+      for (let other = 0; other < targetCount; other += 1) {
+        const distance = squaresX[row + other] + squaresY[row + other]
+        if (distance < nearestTarget) nearestTarget = distance
+        if (distance < targetDistances[other]) targetDistances[other] = distance
+      }
+      movedDistances[index] = Math.sqrt(nearestTarget)
+    }
+    for (let other = 0; other < targetCount; other += 1) targetDistances[other] = Math.sqrt(targetDistances[other])
     // Leaving the default placement has to pay for itself.
     const stretch = Math.abs(Math.log(candidate.kx / base.kx)) + Math.abs(Math.log(candidate.ky / base.ky))
-    return (trimmed(moved, target) + trimmed(target, moved)) * (1 + 0.25 * stretch)
+    return (trimmedMean(movedDistances, sourceCount) + trimmedMean(targetDistances, targetCount)) * (1 + 0.25 * stretch)
   }
   const extent = (points, axis) => {
     const values = points.map((point) => point[axis])
@@ -2025,26 +2089,34 @@ export function spanWarp(from, fromStart, fromLength, to, toStart, toLength, cel
   const identity = { a: [0, 1], b: [0, 1], p: [0, 1] }
   if (!(fromLength > 1e-6) || !(toLength > 1e-6)) return identity
 
+  // Unit direction of every cell of a span; `known` is 0 where a cell has no length.
   const directions = (shape, start, length) => {
-    const result = []
+    const x = new Float64Array(cells)
+    const y = new Float64Array(cells)
+    const known = new Uint8Array(cells)
     let previous = pointAtArc(shape.points, shape.cum, start)
     for (let index = 1; index <= cells; index += 1) {
       const point = pointAtArc(shape.points, shape.cum, start + (length * index) / cells)
       const dx = point.x - previous.x
       const dy = point.y - previous.y
       const size = Math.hypot(dx, dy)
-      result.push(size > 1e-9 ? { x: dx / size, y: dy / size } : null)
+      if (size > 1e-9) {
+        x[index - 1] = dx / size
+        y[index - 1] = dy / size
+        known[index - 1] = 1
+      }
       previous = point
     }
-    return result
+    return { x, y, known }
   }
   const fromDirections = directions(from, fromStart, fromLength)
   const toDirections = directions(to, toStart, toLength)
-  const turn = (i, j) => {
-    const a = fromDirections[i]
-    const b = toDirections[j]
-    return a && b ? 1 - (a.x * b.x + a.y * b.y) : 0.5
-  }
+  const ax = fromDirections.x
+  const ay = fromDirections.y
+  const aKnown = fromDirections.known
+  const bx = toDirections.x
+  const by = toDirections.y
+  const bKnown = toDirections.known
   // Steps: 1 both advance; 2 / 3 one side advances at a different pace (still
   // matched); 4 / 5 a cell of one side is skipped as a detour.
   const skip = 0.3
@@ -2053,26 +2125,47 @@ export function spanWarp(from, fromStart, fromLength, to, toStart, toLength, cel
   const cost = new Float64Array(stride * stride).fill(Infinity)
   const step = new Uint8Array(stride * stride)
   cost[0] = 0
-  const relax = (index, value, kind) => {
-    if (value < cost[index]) {
-      cost[index] = value
-      step[index] = kind
-    }
-  }
 
   for (let i = 0; i <= cells; i += 1) {
     for (let j = 0; j <= cells; j += 1) {
       const here = cost[i * stride + j]
       if (here === Infinity) continue
       const drift = (0.05 * Math.abs(i - j)) / cells
-      if (i < cells && j < cells) relax((i + 1) * stride + j + 1, here + turn(i, j) + drift, 1)
+      if (i < cells && j < cells) {
+        const index = (i + 1) * stride + j + 1
+        const value = here + (aKnown[i] && bKnown[j] ? 1 - (ax[i] * bx[j] + ay[i] * by[j]) : 0.5) + drift
+        if (value < cost[index]) {
+          cost[index] = value
+          step[index] = 1
+        }
+      }
       if (i < cells) {
-        relax((i + 1) * stride + j, here + turn(i, Math.max(0, j - 1)) + pace + drift, 2)
-        relax((i + 1) * stride + j, here + skip + drift, 4)
+        const index = (i + 1) * stride + j
+        const other = j > 0 ? j - 1 : 0
+        let value = here + (aKnown[i] && bKnown[other] ? 1 - (ax[i] * bx[other] + ay[i] * by[other]) : 0.5) + pace + drift
+        if (value < cost[index]) {
+          cost[index] = value
+          step[index] = 2
+        }
+        value = here + skip + drift
+        if (value < cost[index]) {
+          cost[index] = value
+          step[index] = 4
+        }
       }
       if (j < cells) {
-        relax(i * stride + j + 1, here + turn(Math.max(0, i - 1), j) + pace + drift, 3)
-        relax(i * stride + j + 1, here + skip + drift, 5)
+        const index = i * stride + j + 1
+        const other = i > 0 ? i - 1 : 0
+        let value = here + (aKnown[other] && bKnown[j] ? 1 - (ax[other] * bx[j] + ay[other] * by[j]) : 0.5) + pace + drift
+        if (value < cost[index]) {
+          cost[index] = value
+          step[index] = 3
+        }
+        value = here + skip + drift
+        if (value < cost[index]) {
+          cost[index] = value
+          step[index] = 5
+        }
       }
     }
   }
