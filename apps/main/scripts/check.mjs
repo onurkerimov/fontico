@@ -32,6 +32,16 @@ const check = (name, ok, detail = '') => {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` (${detail})` : ''}`)
 }
 
+// Whether this build has the eight-font cube (apps/main/.env turns it off).
+if (!args.cube) {
+  const probe = await browser.newPage()
+  await probe.goto(origin)
+  await probe.waitForSelector('.mode-switch button')
+  args.cube = await probe.getByRole('button', { name: '8 fonts' }).count() ? 'yes' : 'no'
+  await probe.close()
+  console.log(`eight-font cube: ${args.cube}`)
+}
+
 async function open(query, { blocked = () => [] } = {}) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, acceptDownloads: true })
   const page = await context.newPage()
@@ -192,7 +202,10 @@ for (const [name, query] of [
     await waitFor(page, 'ready')
     check('without the cube, an eight-font link opens four fonts', await page.locator('.blend-8').count() === 0 && await page.getByRole('button', { name: '8 fonts' }).count() === 0)
     await page.locator('.preset-button').click()
-    check('and no preset needs eight', await page.locator('.preset-item', { hasText: 'Weight × Italic × Fonts' }).count() === 0)
+    check('and no preset needs eight', await page.locator('.preset-item', { hasText: 'Weight × Italic × Fonts' }).count() === 0 && !/8 fonts|cube/i.test(await page.locator('.preset-menu').textContent()))
+    const fallen = new URL(page.url()).searchParams
+    check('and the link is rewritten for four', fallen.get('fonts') === '4' && fallen.get('az') === null && fallen.get('mix3') === null, page.url())
+    check('with four names and no third axis', await page.locator('.slot-name:visible').count() === 4 && await page.locator('.depth').count() === 0)
   } else {
     await waitFor(page, 'ready')
     check('the eight-font cube builds', await page.locator('svg.morph-preview path:not(.plain-glyph)').count() > 0 && await page.locator('.slot-name:visible').count() === 8)
@@ -331,6 +344,113 @@ for (const [name, query] of [
   await page.goBack()
   await page.waitForTimeout(400)
   check('Back returns to what was there', new URL(page.url()).searchParams.get('text') === 'Before' && new URL(page.url()).searchParams.get('b') === 'lora', page.url())
+  check('no page errors', errors.length === 0, errors.join('; '))
+  await context.close()
+}
+
+// ---- Play, the puck and the slider's presets
+{
+  const { page, context, errors } = await open('a=inter&b=playfair-display&mix=20')
+  await waitFor(page, 'ready')
+  await page.waitForTimeout(800)
+  const length = () => page.evaluate(() => window.history.length)
+  const slider = () => page.locator('.mix input[type="range"]').inputValue().then(Number)
+  const start = await length()
+  const url = page.url()
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const seen = []
+  for (let i = 0; i < 12; i += 1) {
+    await page.waitForTimeout(150)
+    seen.push(await slider())
+  }
+  check('play moves the slider', new Set(seen).size > 6 && seen[0] > 20, seen.join(' '))
+  check('without touching the URL or the history', page.url() === url && await length() === start)
+  const frames = await page.evaluate(() => new Promise((resolve) => {
+    const values = new Set()
+    let count = 0
+    const tick = () => {
+      values.add(document.querySelector('.mix').style.getPropertyValue('--slider-progress'))
+      count += 1
+      if (count < 40) requestAnimationFrame(tick)
+      else resolve(values.size)
+    }
+    requestAnimationFrame(tick)
+  }))
+  check('a new position on nearly every frame', frames >= 30, `${frames} of 40 frames`)
+  await page.getByRole('button', { name: 'Pause', exact: true }).click()
+  await page.waitForTimeout(300)
+  const paused = await slider()
+  check('pause leaves one history entry, at the place it stopped', await length() === start + 1 && Number(new URL(page.url()).searchParams.get('mix')) === paused, `${await length() - start} entries, mix=${new URL(page.url()).searchParams.get('mix')}, slider ${paused}`)
+  await page.waitForTimeout(400)
+  check('and it stays there', await slider() === paused)
+  // Loop starts over; alternate turns back.
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=90`)
+  await waitFor(page, 'ready')
+  await page.locator('.play-speed').click()
+  check('the speed can be changed', (await page.locator('.play-speed').textContent()).trim() === '2×')
+  const run = async () => {
+    const values = []
+    await page.getByRole('button', { name: 'Play', exact: true }).click()
+    for (let i = 0; i < 10; i += 1) {
+      await page.waitForTimeout(100)
+      values.push(await slider())
+    }
+    await page.getByRole('button', { name: 'Pause', exact: true }).click()
+    return values
+  }
+  const looped = await run()
+  check('loop starts again at 0', looped.some((value, index) => index && value < looped[index - 1] - 50), looped.join(' '))
+  await page.goto(`${origin}/?a=inter&b=playfair-display&mix=90`)
+  await waitFor(page, 'ready')
+  await page.locator('.play-style').click()
+  check('the style can be switched to alternate', await page.locator('.play-style').getAttribute('data-style') === 'alternate')
+  const bounced = await run()
+  check('alternate turns back at 100', bounced.every((value, index) => !index || Math.abs(value - bounced[index - 1]) < 40) && Math.max(...bounced) > 93 && bounced[bounced.length - 1] < 90, bounced.join(' '))
+  // Dragging the slider stops it.
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  await page.waitForTimeout(200)
+  const box = await page.locator('.mix input[type="range"]').boundingBox()
+  await page.mouse.click(box.x + box.width * 0.3, box.y + box.height / 2)
+  await page.waitForTimeout(300)
+  check('using the slider stops it', await page.getByRole('button', { name: 'Play', exact: true }).count() === 1 && Math.abs(await slider() - 30) <= 3, `slider ${await slider()}`)
+  // The slider's presets: one family's weight and italic beside Crossfade.
+  await page.locator('.preset-button').click()
+  const first = page.locator('.preset-menu section').first()
+  const labels = await first.locator('.preset-item strong').allTextContents()
+  check('the two-font presets include weight and italic', /2 fonts/i.test(await first.locator('h2').textContent()) && ['Crossfade', 'Weight', 'Weight range', 'Italic', 'Bold Italic'].every((label) => labels.includes(label)), labels.join(', '))
+  await first.locator('.preset-item', { hasText: /^.?Italic/ }).first().click()
+  await page.waitForTimeout(300)
+  const italic = new URL(page.url()).searchParams
+  check('Italic is font A\'s family, upright to italic', italic.get('a') === 'inter' && italic.get('b') === 'inter:i' && italic.get('fonts') === null, `${italic.get('a')} -> ${italic.get('b')}`)
+  // Four fonts: play goes round the corners; the puck is half there until hovered.
+  await page.goto(`${origin}/?a=inter&b=playfair-display&fonts=4&a2=roboto&b2=merriweather&mix=50&mix2=50`)
+  await waitFor(page, 'ready')
+  await page.mouse.move(5, 5)
+  await page.waitForTimeout(300)
+  const puck = () => page.locator('.pad-puck').evaluate((element) => Number(getComputedStyle(element).opacity))
+  check('the puck is half transparent away from the pad', Math.abs(await puck() - 0.5) < 0.05, String(await puck()))
+  const pad = await page.locator('.pad').boundingBox()
+  await page.mouse.move(pad.x + pad.width * 0.25, pad.y + pad.height * 0.25)
+  await page.waitForTimeout(300)
+  check('and opaque over it', await puck() > 0.95, String(await puck()))
+  await page.mouse.move(5, 5)
+  await page.locator('.pad').focus()
+  await page.keyboard.press('ArrowRight')
+  await page.waitForTimeout(300)
+  check('and with keyboard focus', await puck() > 0.95, String(await puck()))
+  await page.getByRole('button', { name: 'Play', exact: true }).click()
+  const corners = new Set()
+  for (let i = 0; i < 30; i += 1) {
+    await page.waitForTimeout(100)
+    const [x, y] = await page.locator('.pad').evaluate((element) => [element.style.getPropertyValue('--pad-x'), element.style.getPropertyValue('--pad-y')].map(parseFloat))
+    corners.add(`${x < 2 || x > 98 ? 'edge' : 'in'}/${y < 2 || y > 98 ? 'edge' : 'in'}`)
+  }
+  check('on the pad, play travels along the edges', corners.size >= 2 && ![...corners].includes('in/in'), [...corners].join(' '))
+  await page.mouse.move(pad.x + pad.width * 0.5, pad.y + pad.height * 0.5)
+  await page.mouse.down()
+  await page.waitForTimeout(100)
+  check('while held the puck is opaque, and playing has stopped', await puck() > 0.95 && await page.getByRole('button', { name: 'Play', exact: true }).count() === 1)
+  await page.mouse.up()
   check('no page errors', errors.length === 0, errors.join('; '))
   await context.close()
 }

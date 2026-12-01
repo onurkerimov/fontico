@@ -435,6 +435,27 @@ button:disabled {
   box-shadow: 0 0 0 3px var(--preview-bg);
   transform: translate(-50%, -50%);
   pointer-events: none;
+  /* Half there until the pad is pointed at, held or focused, so the text
+     under it shows. */
+  opacity: 0.5;
+  transition: opacity 140ms ease-out;
+}
+
+.pad.pad-held .pad-puck,
+.pad:focus-visible .pad-puck {
+  opacity: 1;
+}
+
+@media (hover: hover) {
+  .pad:hover .pad-puck {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pad-puck {
+    transition: none;
+  }
 }
 
 .pad:focus-visible {
@@ -456,7 +477,7 @@ button:disabled {
   white-space: nowrap;
 }
 
-.pad-readout span {
+.pad-readout .pad-numbers {
   opacity: 0.6;
 }
 
@@ -975,7 +996,7 @@ button:disabled {
     margin: 0;
   }
 
-  .pad-readout span {
+  .pad-readout .pad-numbers {
     display: none;
   }
 
@@ -1345,6 +1366,7 @@ button:disabled {
 }
 
 .depth span {
+  opacity: 0.6;
   font-size: 10px;
   font-weight: 700;
   letter-spacing: 0.06em;
@@ -1470,6 +1492,75 @@ button:disabled {
   }
 }
 
+/* Play: animates the blend along the slider or round the pad */
+
+.play {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 1px;
+}
+
+.play button {
+  display: grid;
+  place-items: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.7;
+}
+
+.play button:hover {
+  background: var(--soft);
+  opacity: 1;
+}
+
+.play .play-toggle {
+  width: 32px;
+  height: 32px;
+  border: 1px solid var(--line);
+  opacity: 1;
+}
+
+.play .play-toggle.active {
+  border-color: var(--preview-text);
+  background: var(--preview-text);
+  color: var(--preview-bg);
+}
+
+/* Two fonts: the controls sit left of the slider, the marks under it. */
+.mix {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 12px;
+  align-items: center;
+}
+
+.mix .play {
+  grid-row: 1 / span 2;
+}
+
+.mix input[type="range"],
+.mix .tick-row,
+.mix .mix-axis {
+  grid-column: 2;
+}
+
+@media (pointer: coarse) {
+  .play button {
+    width: 34px;
+    height: 34px;
+  }
+
+  .play .play-toggle {
+    width: 36px;
+    height: 36px;
+  }
+}
+
 /* Phone: everything within the width of the screen. The toolbar keeps its
    five tools beside the 2/3/4/8 switch, and a menu is a panel across the
    screen under the toolbar instead of hanging from its button. */
@@ -1526,15 +1617,28 @@ button:disabled {
     display: none;
   }
 
-  /* Eight fonts: the third axis gets its own row above the bottom fonts. */
+  /* The pads: play, centre (and the cube's third axis) get their own row
+     above the bottom fonts, which then have half the width each. */
+  .blend-3 .blend-row-bottom,
+  .blend-4 .blend-row-bottom,
   .blend-8 .blend-row-bottom {
     flex-wrap: wrap;
+    row-gap: 2px;
   }
 
-  .blend-8 .pad-readout {
+  .pad-readout {
     order: -1;
     flex: 1 0 100%;
     justify-content: center;
+  }
+
+  .blend-3 .slot,
+  .blend-4 .slot {
+    max-width: calc(50% - 6px);
+  }
+
+  .mix {
+    column-gap: 8px;
   }
 
   .blend-8 .depth {

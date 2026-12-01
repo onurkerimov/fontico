@@ -1,6 +1,7 @@
 import React, { Component, memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import {
+  ArrowLeftRight,
   Check,
   ChevronDown,
   Copy,
@@ -12,7 +13,10 @@ import {
   Layers,
   Link,
   Palette,
+  Pause,
+  Play,
   RefreshCw,
+  Repeat,
   RotateCcw,
   Share2,
   Shuffle,
@@ -1321,6 +1325,8 @@ function snapTriangle(x, y) {
 function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onStart, onCommit, children }) {
   const fieldRef = useRef(null)
   const draggingRef = useRef(false)
+  // While the pad is held (a finger has no hover) the puck is fully there.
+  const [held, setHeld] = useState(false)
   const triangle = shape === 'triangle'
   const puckX = triangle ? x + y / 2 : x
 
@@ -1341,6 +1347,7 @@ function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onS
     fieldRef.current.focus({ preventScroll: true })
     fieldRef.current.setPointerCapture(event.pointerId)
     draggingRef.current = true
+    setHeld(true)
     onStart()
     onMove(...pointFromEvent(event))
   }
@@ -1351,6 +1358,7 @@ function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onS
   }
 
   function endDrag() {
+    setHeld(false)
     if (!draggingRef.current) return
     draggingRef.current = false
     onCommit()
@@ -1383,7 +1391,7 @@ function PadField({ shape, x, y, shares, label, colors, axes = null, onMove, onS
   return (
     <div
       ref={fieldRef}
-      className={`blend-field pad pad-${shape}`}
+      className={`blend-field pad pad-${shape}${held ? ' pad-held' : ''}`}
       role="slider"
       tabIndex="0"
       aria-label={label}
@@ -1442,17 +1450,22 @@ function axisCaption(info, forward, back) {
   return `${info.label} ${forward}`
 }
 
-// The presets, by how many families they use. Each says what its axes are
+// The presets, by the control they give. Each says what its axes are
 // with the fonts in use; one the fonts cannot fill says why.
 function PresetMenu({ mode, picks, current, onChoose }) {
   const families = slotFamilies(mode, picks)
   const name = (id) => fontMap.get(id)?.family ?? id
-  const groups = [1, 2, 3, 4].map((count) => ({ count, items: availablePresets.filter((preset) => preset.fonts === count) }))
+  // By the control they give: the slider's presets together (one family's
+  // weight or italic, or two families), then the triangle's, the pad's ...
+  const titles = { 2: '2 fonts · slider', 3: '3 fonts · triangle', 4: '4 fonts · pad', 8: '8 fonts · cube' }
+  const groups = modes
+    .map((count) => ({ count, items: availablePresets.filter((preset) => preset.mode === count).sort((a, b) => (count === 2 ? b.fonts - a.fonts : a.fonts - b.fonts)) }))
+    .filter((group) => group.items.length)
   return (
     <div className="menu preset-menu" id="preset-menu" role="dialog" aria-label="Axis presets">
       {groups.map((group) => (
         <section key={group.count}>
-          <h2>{group.count === 1 ? `1 font${families[0] ? ` · ${name(families[0])}` : ''}` : `${group.count} fonts`}</h2>
+          <h2>{titles[group.count]}</h2>
           <div className="preset-list">
             {group.items.map((preset) => {
               // Only what this preset can say from the families in use;
@@ -1474,6 +1487,7 @@ function PresetMenu({ mode, picks, current, onChoose }) {
                   <span className="preset-text">
                     <strong>{preset.label}</strong>
                     <small>
+                      {preset.fonts === 1 && families[0] && !unavailable ? `${name(families[0])}: ` : ''}
                       {unavailable ?? preset.detail}
                       {check.slanted?.length ? ' · synthetic slant' : ''}
                     </small>
@@ -1528,6 +1542,89 @@ function ActionButton({ copied, icon, copiedIcon = <Check size={15} />, children
       {copied ? copiedIcon : icon}
       <span>{copied ? 'Copied' : children}</span>
     </button>
+  )
+}
+
+// Playing the blend: the puck travels a path, [x, y] by [x, y]. Two fonts: the
+// slider from end to end. Three and four (and the front face of eight): round
+// the corners and back to the first. "Loop" starts over at the end of the
+// path (which, round the corners, is where it began); "alternate" turns back.
+const playPaths = {
+  2: [[0], [100]],
+  3: [[0, 0], [100, 0], [0, 100], [0, 0]],
+  4: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]],
+  8: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]]
+}
+// Milliseconds for one stretch of the path (end to end, corner to corner).
+const playStretch = 2600
+const playStyles = ['loop', 'alternate']
+const playSpeeds = [{ value: 1, label: '1×' }, { value: 2, label: '2×' }, { value: 0.5, label: '½×' }]
+
+// The point at u (0..1) of a path, every stretch taking as long.
+function pathPoint(path, u) {
+  const at = Math.min(Math.max(u, 0), 1) * (path.length - 1)
+  const index = Math.min(Math.floor(at), path.length - 2)
+  const t = at - index
+  return path[index].map((value, k) => value + (path[index + 1][k] - value) * t)
+}
+
+// The u of the point of a path nearest to a position: where playing starts.
+function pathNearest(path, position) {
+  const here = [position.x, position.y]
+  let best = 0
+  let bestDistance = Infinity
+  for (let step = 0; step <= 400; step += 1) {
+    const point = pathPoint(path, step / 400)
+    const distance = point.reduce((sum, value, k) => sum + (value - here[k]) ** 2, 0)
+    if (distance < bestDistance - 1e-9) {
+      best = step / 400
+      bestDistance = distance
+    }
+  }
+  return best
+}
+
+function readPlayPreference() {
+  try {
+    const stored = JSON.parse(window.localStorage.getItem('fontico-play') ?? '{}')
+    return {
+      style: playStyles.includes(stored.style) ? stored.style : 'loop',
+      speed: playSpeeds.some((speed) => speed.value === stored.speed) ? stored.speed : 1
+    }
+  } catch {
+    return { style: 'loop', speed: 1 }
+  }
+}
+
+// Play / pause, loop or alternate, and the speed.
+function PlayControls({ playing, style, speed, onToggle, onStyle, onSpeed }) {
+  const speedLabel = playSpeeds.find((option) => option.value === speed)?.label ?? '1×'
+  return (
+    <div className="play" role="group" aria-label="Animate the blend">
+      <button
+        type="button"
+        className={`play-toggle${playing ? ' active' : ''}`}
+        aria-label={playing ? 'Pause' : 'Play'}
+        aria-pressed={playing}
+        title={playing ? 'Pause' : style === 'loop' ? 'Play: loop' : 'Play: back and forth'}
+        onClick={onToggle}
+      >
+        {playing ? <Pause size={15} /> : <Play size={15} />}
+      </button>
+      <button
+        type="button"
+        className="play-style"
+        aria-label={`Playback: ${style === 'loop' ? 'loop' : 'alternate'}. Switch to ${style === 'loop' ? 'alternate' : 'loop'}`}
+        title={style === 'loop' ? 'Loop: starts over at the end. Click for back and forth' : 'Alternate: back and forth. Click for loop'}
+        data-style={style}
+        onClick={onStyle}
+      >
+        {style === 'loop' ? <Repeat size={14} /> : <ArrowLeftRight size={14} />}
+      </button>
+      <button type="button" className="play-speed" aria-label={`Speed ${speedLabel}. Change`} title="Speed" onClick={onSpeed}>
+        {speedLabel}
+      </button>
+    </div>
   )
 }
 
@@ -1649,6 +1746,12 @@ function App() {
   const exportTaskRef = useRef(null)
   const liveRef = useRef(initial.position)
   const isScrubbingRef = useRef(false)
+  // Playing moves `live` only, frame by frame; the URL (and the history)
+  // hears of it when it stops.
+  const [playing, setPlaying] = useState(false)
+  const [playPreference, setPlayPreference] = useState(readPlayPreference)
+  const modeRef = useRef(initial.mode)
+  modeRef.current = mode
   const stateRef = useRef(null)
   stateRef.current = { palette, picks, constraints, position }
 
@@ -1813,6 +1916,7 @@ function App() {
 
   // Puts a whole decoded state on screen (a step through history, a look).
   function showState(next) {
+    setPlaying(false)
     lastHistoryPushRef.current = 0
     isScrubbingRef.current = false
     liveRef.current = next.position
@@ -2109,11 +2213,77 @@ function App() {
     }
   }, [menuOpen])
 
+  useEffect(() => {
+    if (!playing) return undefined
+    const path = playPaths[mode]
+    const closed = path.length > 2
+    const stretches = path.length - 1
+    let u = pathNearest(path, liveRef.current)
+    let direction = 1
+    let last = performance.now()
+    let frame = 0
+    const tick = (now) => {
+      // A frame that was long in coming (a hidden tab) is not caught up on.
+      const elapsed = Math.min(now - last, 80)
+      last = now
+      u += (direction * elapsed * playPreference.speed) / (playStretch * stretches)
+      if (playPreference.style === 'loop') {
+        u = ((u % 1) + 1) % 1
+      } else if (u >= 1) {
+        u = Math.max(0, 2 - u)
+        direction = -1
+      } else if (u <= 0) {
+        u = Math.min(1, -u)
+        direction = 1
+      }
+      const point = pathPoint(path, u)
+      const next = { x: point[0], y: closed ? point[1] : liveRef.current.y, z: liveRef.current.z }
+      liveRef.current = next
+      setLive(next)
+      frame = window.requestAnimationFrame(tick)
+    }
+    frame = window.requestAnimationFrame(tick)
+    return () => window.cancelAnimationFrame(frame)
+  }, [playing, mode, playPreference])
+
+  // Stops playing where the puck is: that place (in whole percents) is the
+  // one history entry of the whole run. `commit: false` when what stops it
+  // sets the position itself (a drag).
+  function stopPlaying({ commit = true } = {}) {
+    if (!playing) return
+    setPlaying(false)
+    const here = liveRef.current
+    const next = normalizePosition(modeRef.current, here.x, here.y, here.z)
+    liveRef.current = next
+    setLive(next)
+    if (commit) setPosition((current) => (samePosition(current, next) ? current : next))
+  }
+
+  function togglePlaying() {
+    if (playing) stopPlaying()
+    else {
+      isScrubbingRef.current = false
+      setPlaying(true)
+    }
+  }
+
+  function changePlayPreference(change) {
+    setPlayPreference((current) => {
+      const next = { ...current, ...change }
+      try {
+        window.localStorage.setItem('fontico-play', JSON.stringify(next))
+      } catch { /* not kept, then */ }
+      return next
+    })
+  }
+
   function samePosition(a, b) {
     return a.x === b.x && a.y === b.y && a.z === b.z
   }
 
   function moveTo(x, y = liveRef.current.y, forMode = mode, z = liveRef.current.z) {
+    // Any move that is not the animation's own ends the animation.
+    if (playing) setPlaying(false)
     const next = normalizePosition(forMode, x, y, z)
     liveRef.current = next
     setLive((current) => (samePosition(current, next) ? current : next))
@@ -2127,6 +2297,7 @@ function App() {
   }
 
   function startScrubbing() {
+    stopPlaying({ commit: false })
     isScrubbingRef.current = true
   }
 
@@ -2393,6 +2564,16 @@ function App() {
     </>
   )
   const valueText = shareLines.join(', ')
+  const playControls = (
+    <PlayControls
+      playing={playing}
+      style={playPreference.style}
+      speed={playPreference.speed}
+      onToggle={togglePlaying}
+      onStyle={() => changePlayPreference({ style: playPreference.style === 'loop' ? 'alternate' : 'loop' })}
+      onSpeed={() => changePlayPreference({ speed: playSpeeds[(playSpeeds.findIndex((option) => option.value === playPreference.speed) + 1) % playSpeeds.length].value })}
+    />
+  )
 
   return (
     <main
@@ -2656,6 +2837,7 @@ function App() {
           {mode === 8 ? <div className="slot-pair">{slot('A', 'left', 'up')}{slot('AZ', 'left', 'up')}</div> : slot('A', 'left', 'up')}
           {mode === 2 ? (
             <div className="mix" style={{ '--slider-progress': `${live.x}%` }}>
+              {playControls}
               <input
                 type="range"
                 min="0"
@@ -2663,7 +2845,7 @@ function App() {
                 step="1"
                 aria-label={`Blend from ${families.A} to ${families.B}`}
                 aria-valuetext={valueText}
-                value={live.x}
+                value={Math.round(live.x)}
                 onPointerDown={startScrubbing}
                 onPointerUp={commitPosition}
                 onPointerCancel={commitPosition}
@@ -2675,7 +2857,7 @@ function App() {
                   <button
                     key={step}
                     type="button"
-                    className={live.x === step ? 'active' : ''}
+                    className={Math.round(live.x) === step ? 'active' : ''}
                     onClick={() => {
                       isScrubbingRef.current = false
                       moveTo(step)
@@ -2700,7 +2882,7 @@ function App() {
                     step="1"
                     aria-label={`Third axis: ${axisInfo[2].label}`}
                     aria-valuetext={valueText}
-                    value={live.z}
+                    value={Math.round(live.z)}
                     onPointerDown={startScrubbing}
                     onPointerUp={commitPosition}
                     onPointerCancel={commitPosition}
@@ -2709,7 +2891,8 @@ function App() {
                   />
                 </label>
               ) : null}
-              {mode === 4 || mode === 8 ? <span>{live.x} · {live.y}{mode === 8 ? ` · ${live.z}` : ''}</span> : null}
+              {playControls}
+              {mode === 4 || mode === 8 ? <span className="pad-numbers">{Math.round(live.x)} · {Math.round(live.y)}{mode === 8 ? ` · ${Math.round(live.z)}` : ''}</span> : null}
               <button
                 type="button"
                 aria-label="Center"
