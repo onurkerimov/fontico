@@ -385,25 +385,27 @@ function pairTextLines(textA, rowsA, textB, rowsB) {
   short.forEach((line, i) => {
     const to = given[i].map((entry) => entry.index)
     if (!to.length) return
-    const p = line.length
-    const q = to.length
-    // Character k of the line spans [k / p, (k + 1) / p]; given character j
-    // spans [j / q, (j + 1) / q]. Every overlap is a pair of slices.
-    let k = 0
-    let j = 0
-    while (k < p && j < q) {
-      const from = Math.max(k / p, j / q)
-      const end = Math.min((k + 1) / p, (j + 1) / q)
-      if (end - from > 1e-9) {
-        const sliceShort = [(from - k / p) * p, (end - k / p) * p]
-        const sliceLong = [(from - j / q) * q, (end - j / q) * q]
-        cells.push(swap
-          ? { a: to[j], b: line[k], sliceA: sliceLong, sliceB: sliceShort }
-          : { a: line[k], b: to[j], sliceA: sliceShort, sliceB: sliceLong })
-      }
-      if ((k + 1) / p <= (j + 1) / q + 1e-12) k += 1
-      else j += 1
-    }
+    // The side with fewer characters is cut: each of its characters breaks
+    // into as many equal slices as the whole characters of the other side it
+    // becomes (neighbours, in order). The side with more is never cut.
+    const fewer = line.length <= to.length ? line : to
+    const more = fewer === line ? to : line
+    const owner = more.map((_, j) => Math.floor((j * fewer.length) / more.length))
+    const counts = fewer.map((_, k) => owner.filter((value) => value === k).length)
+    const seen = fewer.map(() => 0)
+    more.forEach((index, j) => {
+      const k = owner[j]
+      const piece = seen[k]
+      seen[k] += 1
+      const slice = [piece / counts[k], (piece + 1) / counts[k]]
+      const whole = [0, 1]
+      const [shortIndex, shortSlice, longIndex, longSlice] = fewer === line
+        ? [line[k], slice, index, whole]
+        : [index, whole, fewer[k], slice]
+      cells.push(swap
+        ? { a: longIndex, b: shortIndex, sliceA: longSlice, sliceB: shortSlice }
+        : { a: shortIndex, b: longIndex, sliceA: shortSlice, sliceB: longSlice })
+    })
   })
   return cells
 }
