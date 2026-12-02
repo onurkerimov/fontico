@@ -334,7 +334,8 @@ function rerolledPicks(mode, picks, constraints, only = null) {
 // last with last, the lines between at even steps (3 lines over 5: 1, 3, 5).
 // A line of the longer text between two matched ones gives each of its
 // characters to the line above or the one below, more to the nearer one, in
-// an order that looks random but is the same every time.
+// an order that looks random but is the same every time; a character so
+// given joins that line about where it stands across the page.
 // Each line of the shorter text then morphs into all that it was given: both
 // are laid along one span, and where a character of one overlaps a character
 // of the other, a vertical slice of each morphs into the other. Several
@@ -364,20 +365,25 @@ function pairTextLines(textA, rowsA, textB, rowsB) {
     }
     return (h >>> 0) / 4294967296
   }
-  // What each line of the shorter text morphs into: characters of the longer.
+  // What each line of the shorter text morphs into: characters of the longer,
+  // each with where it stands along its own line (0..1).
   const given = short.map(() => [])
   long.forEach((line, l) => {
-    if (m === 1) return line.forEach((index) => given[0].push(index))
+    const place = (k) => (k + 0.5) / line.length
+    if (m === 1) return line.forEach((index, k) => given[0].push({ index, at: place(k) }))
     const matched = spots.indexOf(l)
-    if (matched >= 0) return line.forEach((index) => given[matched].push(index))
+    if (matched >= 0) return line.forEach((index, k) => given[matched].push({ index, at: place(k) }))
     let i = 0
     while (spots[i + 1] < l) i += 1
     const w = (l - spots[i]) / (spots[i + 1] - spots[i])
-    line.forEach((index, k) => given[noise(l, k, n, m) < 1 - w ? i : i + 1].push(index))
+    line.forEach((index, k) => given[noise(l, k, n, m) < 1 - w ? i : i + 1].push({ index, at: place(k) }))
   })
+  // In the order they stand across the page, so a character from a line
+  // between joins the line it goes to about where it is, not at an end.
+  given.forEach((list) => list.sort((p, q) => p.at - q.at))
   const cells = []
   short.forEach((line, i) => {
-    const to = given[i]
+    const to = given[i].map((entry) => entry.index)
     if (!to.length) return
     const p = line.length
     const q = to.length
