@@ -332,11 +332,16 @@ function rerolledPicks(mode, picks, constraints, only = null) {
 // character. rowsA / rowsB: each text's wrapped lines (character indices).
 // The text with fewer lines is spread over the other's: first line with first,
 // last with last, the lines between at even steps (3 lines over 5: 1, 3, 5).
-// A matched pair of lines morphs whole: its characters are paired by where
-// they stand along the line, so a shorter line's characters split into
-// several or several merge into one. A line of the longer text between two
-// matched ones takes its left part from the line above and its right part
-// from the one below, more of the nearer one. Returns [a, b] index pairs.
+// A line of the longer text between two matched ones gives each of its
+// characters to the line above or the one below, more to the nearer one, in
+// an order that looks random but is the same every time.
+// Each line of the shorter text then morphs into all that it was given: both
+// are laid along one span, and where a character of one overlaps a character
+// of the other, a vertical slice of each morphs into the other. Several
+// characters so make up one between them (and one breaks up into several);
+// every part of every character goes somewhere. Returns
+// [{ a, b, sliceA, sliceB }] with a / b character indices and the slices as
+// [from, to] fractions of the character's ink width.
 function pairTextLines(textA, rowsA, textB, rowsB) {
   const drawable = (text, rows) => rows.map((row) => row.filter((index) => text[index]?.trim())).filter((row) => row.length)
   const linesA = drawable(textA, rowsA)
@@ -345,31 +350,63 @@ function pairTextLines(textA, rowsA, textB, rowsB) {
   const swap = linesA.length > linesB.length
   const short = swap ? linesB : linesA
   const long = swap ? linesA : linesB
-  const pairs = []
-  const add = (s, l) => pairs.push(swap ? [l, s] : [s, l])
-  // Positions along a line, 0..1, of its k-th of n characters.
-  const at = (k, n) => (k + 0.5) / n
-  const pick = (line, f) => line[Math.min(line.length - 1, Math.floor(f * line.length))]
-  const matchWhole = (from, to) => {
-    const count = Math.max(from.length, to.length)
-    for (let k = 0; k < count; k += 1) add(pick(from, at(k, count)), pick(to, at(k, count)))
-  }
   const m = short.length
   const n = long.length
   const spots = short.map((_, i) => (m === 1 ? 0 : Math.round((i * (n - 1)) / (m - 1))))
+  // A number in 0..1 that looks random but only depends on its arguments.
+  const noise = (...values) => {
+    let h = 2166136261
+    for (const value of values) {
+      h ^= value + 0x9e3779b9
+      h = Math.imul(h ^ (h >>> 15), 2246822507)
+      h = Math.imul(h ^ (h >>> 13), 3266489909)
+      h ^= h >>> 16
+    }
+    return (h >>> 0) / 4294967296
+  }
+  // What each line of the shorter text morphs into: characters of the longer.
+  const given = short.map(() => [])
   long.forEach((line, l) => {
-    if (m === 1) return matchWhole(short[0], line)
+    if (m === 1) return line.forEach((index) => given[0].push(index))
     const matched = spots.indexOf(l)
-    if (matched >= 0) return matchWhole(short[matched], line)
+    if (matched >= 0) return line.forEach((index) => given[matched].push(index))
     let i = 0
     while (spots[i + 1] < l) i += 1
     const w = (l - spots[i]) / (spots[i + 1] - spots[i])
-    line.forEach((index, k) => {
-      const f = at(k, line.length)
-      add(pick(f < 1 - w ? short[i] : short[i + 1], f), index)
-    })
+    line.forEach((index, k) => given[noise(l, k, n, m) < 1 - w ? i : i + 1].push(index))
   })
-  return pairs
+  const cells = []
+  short.forEach((line, i) => {
+    const to = given[i]
+    if (!to.length) return
+    const p = line.length
+    const q = to.length
+    // Character k of the line spans [k / p, (k + 1) / p]; given character j
+    // spans [j / q, (j + 1) / q]. Every overlap is a pair of slices.
+    let k = 0
+    let j = 0
+    while (k < p && j < q) {
+      const from = Math.max(k / p, j / q)
+      const end = Math.min((k + 1) / p, (j + 1) / q)
+      if (end - from > 1e-9) {
+        const sliceShort = [(from - k / p) * p, (end - k / p) * p]
+        const sliceLong = [(from - j / q) * q, (end - j / q) * q]
+        cells.push(swap
+          ? { a: to[j], b: line[k], sliceA: sliceLong, sliceB: sliceShort }
+          : { a: line[k], b: to[j], sliceA: sliceShort, sliceB: sliceLong })
+      }
+      if ((k + 1) / p <= (j + 1) / q + 1e-12) k += 1
+      else j += 1
+    }
+  })
+  return cells
+}
+
+// A character, or a vertical slice of it, as the engine reads it
+// (glyphSpec in the engine: `${char}\u0001u0:u1`).
+function sliceSpec(char, [from, to]) {
+  if (from <= 0.0005 && to >= 0.9995) return char
+  return `${char}\u0001${from.toFixed(3)}:${to.toFixed(3)}`
 }
 
 function encodeSkeletonAlign(align) {
@@ -2034,12 +2071,11 @@ function App() {
   // pairTextLines; every character of either text has a partner.
   const cells = useMemo(() => {
     if (!dual) return [...drawText].map((char, index) => ({ a: index, b: index, char: char.trim() ? char : null, ghost: null }))
-    return pairTextLines(drawText, textRows, drawText2, textRows2).map(([a, b]) => ({
-      a,
-      b,
-      char: drawText[a] === drawText2[b] ? drawText[a] : [drawText[a], drawText2[b]],
-      ghost: null
-    }))
+    return pairTextLines(drawText, textRows, drawText2, textRows2).map(({ a, b, sliceA, sliceB }) => {
+      const from = sliceSpec(drawText[a], sliceA)
+      const to = sliceSpec(drawText2[b], sliceB)
+      return { a, b, char: from === to ? from : [from, to], ghost: null }
+    })
   }, [dual, drawText, drawText2, textRows, textRows2])
   const cellName = (char) => (Array.isArray(char) ? char.join('\n') : char)
   // What changes the outlines: the alignment options.

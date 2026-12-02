@@ -1695,14 +1695,15 @@ const charFor = (char, index) => (Array.isArray(char) ? char[index] ?? char[0] :
 function buildGlyphMastersOnce(fontA, fontB, chars, options = {}) {
   const unitsPerEm = options.unitsPerEm ?? 1000
   const sides = [fontA, fontB].map((font, which) => {
-    const char = charFor(chars, which)
+    const { char, slice } = parseGlyphSpec(charFor(chars, which))
     const glyph = font.charToGlyph(char)
     if (!glyph || (glyph.index === 0 && char.trim())) return null
     const scale = unitsPerEm / font.unitsPerEm
     const commands = glyph.getPath(0, 0, font.unitsPerEm).commands
+    const d = commands.length ? pathDataFromCommands(commands, scale, 0, 0) : ''
     return {
       advance: (glyph.advanceWidth ?? font.unitsPerEm / 2) * scale,
-      d: commands.length ? pathDataFromCommands(commands, scale, 0, 0) : ''
+      d: slice && d ? sliceOutline(d, slice[0], slice[1]) : d
     }
   })
   if (sides.some((side) => !side)) return null
@@ -1731,6 +1732,48 @@ function buildGlyphMastersOnce(fontA, fontB, chars, options = {}) {
   }
 }
 
+// A glyph spec: a character, or a vertical slice of it, `${char}${mark}u0:u1`
+// with u0..u1 the part (0..1) of the glyph's ink width it keeps. Slices let
+// several characters of one text make up one of another between them (two
+// texts of different lengths, see the app): each becomes a piece of it.
+export const glyphSliceMark = '\u0001'
+
+export function glyphSpec(char, from = 0, to = 1) {
+  if (from <= 0.0005 && to >= 0.9995) return char
+  return `${char}${glyphSliceMark}${from.toFixed(3)}:${to.toFixed(3)}`
+}
+
+function parseGlyphSpec(spec) {
+  const [char, range] = String(spec).split(glyphSliceMark)
+  if (range === undefined) return { char, slice: null }
+  const [from, to] = range.split(':').map(Number)
+  return { char, slice: [from, to] }
+}
+
+// The part of an outline between two fractions of its ink width (a vertical
+// band, a hair wider so neighbouring slices meet without a seam); a speck in
+// the middle of the band where the band holds no ink.
+function sliceOutline(d, from, to) {
+  const scope = new paper.PaperScope()
+  scope.setup(new scope.Size(canvasSize, canvasSize))
+  try {
+    const item = new scope.CompoundPath(d)
+    const bounds = item.bounds
+    const x0 = bounds.left + from * bounds.width - (from > 0 ? 0.6 : 2)
+    const x1 = bounds.left + to * bounds.width + (to < 1 ? 0.6 : 2)
+    const band = new scope.Path.Rectangle(new scope.Rectangle(x0, bounds.top - 10, x1 - x0, bounds.height + 20))
+    const cut = item.intersect(band, { insert: false })
+    if (cut && Math.abs(cut.area) > 1 && cut.pathData) return cut.pathData
+    const x = (x0 + x1) / 2
+    const y = bounds.center.y
+    return `M${x - 1} ${y - 1}L${x + 1} ${y - 1}L${x + 1} ${y + 1}L${x - 1} ${y + 1}Z`
+  } catch {
+    return d
+  } finally {
+    scope.project.remove()
+  }
+}
+
 // charB: the character the second font draws when it is not the first font's
 // (`char` in fontA morphs into `charB` in fontB). Left out, or the same
 // character, it is the one-character build, unchanged.
@@ -1738,6 +1781,8 @@ export function buildGlyphMasters(fontA, fontB, charA, options = {}, charB = cha
   const char = charB === charA ? charA : [charA, charB]
   const result = buildGlyphMastersOnce(fontA, fontB, char, options)
   if (!result?.contours.length) return result
+  // A slice is not its font's glyph: nothing to compare its corners with.
+  if (`${charA}${charB}`.includes(glyphSliceMark)) return result
   const paths = ownOutlines([fontA, fontB], char, options.unitsPerEm ?? 1000)
   if (faithfulCorners(result, paths)) return result
   // Paired the other way round (the second glyph as the reference).
