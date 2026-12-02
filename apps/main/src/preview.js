@@ -247,7 +247,7 @@ export function pairFrame(items, t) {
     if (!hasA && !hasB) return
     if (item.ghost && hasA !== hasB) {
       // A character only one of two texts has: whole at its own end, and
-      // shrinking about its middle to a speck (then nothing) at the other.
+      // shrinking about its middle and fading to nothing at the other.
       const own = hasA ? item.a : item.b
       const place = hasA ? item.placeA : item.placeB
       const share = hasA ? 1 - t : t
@@ -257,7 +257,7 @@ export function pairFrame(items, t) {
       const cy = own.bounds ? (own.bounds.y1 + own.bounds.y2) / 2 : 0
       const shrunk = { s: place.s * size, ox: place.ox + place.s * cx * (1 - size), oy: place.oy + place.s * cy * (1 - size) }
       const box = placedBox(own.bounds, shrunk)
-      glyphs.push({ id, layers: [{ d: own.d, place: shrunk, transform: placeTransform(shrunk), opacity: 1, box }], bounds: box })
+      glyphs.push({ id, layers: [{ d: own.d, place: shrunk, transform: placeTransform(shrunk), opacity: Math.min(1, share * 1.25), box }], bounds: box })
       return
     }
     if (item.placed && t > 0 && t < 1) {

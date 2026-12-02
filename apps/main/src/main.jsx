@@ -394,13 +394,35 @@ function pairTextLines(textA, rowsA, textB, rowsB, pairing = 'order') {
   })
   // In the order they stand across the page, so a character from a line
   // between joins the line it goes to about where it is, not at an end.
-  given.forEach((list) => list.sort((p, q) => (pairing === 'place' ? p.x - q.x : p.at - q.at)))
+  given.forEach((list) => list.sort((p, q) => (pairing === 'order' ? p.at - q.at : p.x - q.x)))
   const cells = []
   short.forEach((line, i) => {
     const to = given[i].map((entry) => entry.index)
     if (!to.length) return
     const toX = given[i].map((entry) => entry.x)
     const lineX = line.map((index) => shortPlaces.get(index) ?? 0)
+    if (pairing === 'whole') {
+      // No character is cut: each of the side with fewer takes the nearest
+      // free one of the other side (in order); the rest shrink and fade.
+      const fewerIsLine = line.length <= to.length
+      const fewerX = fewerIsLine ? lineX : toX
+      const moreX = fewerIsLine ? toX : lineX
+      const partner = nearestInOrder(fewerX, moreX)
+      const taken = new Set(partner)
+      partner.forEach((j, k) => {
+        const shortIndex = fewerIsLine ? line[k] : line[j]
+        const longIndex = fewerIsLine ? to[j] : to[k]
+        cells.push(swap ? { a: longIndex, b: shortIndex, sliceA: [0, 1], sliceB: [0, 1] } : { a: shortIndex, b: longIndex, sliceA: [0, 1], sliceB: [0, 1] })
+      })
+      ;(fewerIsLine ? to : line).forEach((index, j) => {
+        if (taken.has(j)) return
+        // A character of the longer text's lines when the line has fewer
+        // than it was given, else one of the line itself.
+        const inA = fewerIsLine ? swap : !swap
+        cells.push(inA ? { a: index, b: null, ghost: 'a' } : { a: null, b: index, ghost: 'b' })
+      })
+      return
+    }
     // The side with fewer characters is cut: each of its characters breaks
     // into as many equal slices as the whole characters of the other side it
     // becomes (neighbours, in order). The side with more is never cut.
@@ -426,6 +448,29 @@ function pairTextLines(textA, rowsA, textB, rowsB, pairing = 'order') {
     })
   })
   return cells
+}
+
+// How the letters of two texts pair (pairTextLines).
+const textPairings = [
+  { value: 'order', label: 'In order', title: 'Letters share out along each line in order; the side with fewer letters breaks into slices' },
+  { value: 'place', label: 'In place', title: 'Letters go to the nearest letters across the page, so they move little sideways; the side with fewer letters breaks into slices' },
+  { value: 'whole', label: 'Whole', title: 'No letter is cut: letters pair one to one with the nearest, and the rest shrink and fade away' }
+]
+
+// For pairTextLines' "whole" pairing: for each of the fewer places
+// (ascending), the index of a distinct one of the more places, in order, as
+// near as it can be while leaving enough for the ones after it.
+function nearestInOrder(fewerX, moreX) {
+  const partner = []
+  let from = 0
+  fewerX.forEach((x, k) => {
+    const last = moreX.length - (fewerX.length - k)
+    let best = from
+    for (let j = from + 1; j <= last; j += 1) if (Math.abs(moreX[j] - x) < Math.abs(moreX[best] - x)) best = j
+    partner.push(best)
+    from = best + 1
+  })
+  return partner
 }
 
 // For pairTextLines' "place" pairing: which of the fewer characters (their
@@ -523,7 +568,8 @@ function slotShares(mode, x, y, z = 0) {
 // focus: the font kept singled out in the overlay (a b c a2 b2).
 // text2: with two fonts, another text for the B end (the slider then morphs
 // text into text2, character by character). pairing=place: its letters pair
-// by where they stand rather than in order (see pairTextLines).
+// by where they stand rather than in order; pairing=whole: no letter is cut,
+// the ones without a partner shrink and fade (see pairTextLines).
 function encodeState({ palette, mode, picks, customText, customText2 = '', textPairing = 'order', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
@@ -532,7 +578,7 @@ function encodeState({ palette, mode, picks, customText, customText2 = '', textP
   params.set('b', picks.B)
   if (decodeCustomText(customText)) params.set('text', decodeCustomText(customText))
   if (mode === 2 && decodeCustomText(customText2)) params.set('text2', decodeCustomText(customText2))
-  if (mode === 2 && decodeCustomText(customText2) && textPairing === 'place') params.set('pairing', 'place')
+  if (mode === 2 && decodeCustomText(customText2) && textPairing !== 'order') params.set('pairing', textPairing)
   params.set('mix', String(position.x))
   if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
@@ -639,7 +685,7 @@ function decodeState(previous = null, search = window.location.search) {
     picks,
     customText: decodeCustomText(params.get('text')),
     customText2: mode === 2 ? decodeCustomText(params.get('text2')) : '',
-    textPairing: params.get('pairing') === 'place' ? 'place' : 'order',
+    textPairing: ['place', 'whole'].includes(params.get('pairing')) ? params.get('pairing') : 'order',
     position: normalizePosition(
       mode,
       decodeComposition(params.get('mix'), defaultState.composition),
@@ -2141,7 +2187,8 @@ function App() {
   // pairTextLines; every character of either text has a partner.
   const cells = useMemo(() => {
     if (!dual) return [...drawText].map((char, index) => ({ a: index, b: index, char: char.trim() ? char : null, ghost: null }))
-    return pairTextLines(drawText, textRows, drawText2, textRows2, textPairing).map(({ a, b, sliceA, sliceB }) => {
+    return pairTextLines(drawText, textRows, drawText2, textRows2, textPairing).map(({ a, b, sliceA, sliceB, ghost }) => {
+      if (ghost) return { a, b, char: null, ghost }
       const from = sliceSpec(drawText[a], sliceA)
       const to = sliceSpec(drawText2[b], sliceB)
       return { a, b, char: from === to ? from : [from, to], ghost: null }
@@ -2936,15 +2983,22 @@ function App() {
                     <p className="menu-hint">A different text at each end is for two fonts (the slider).</p>
                   )}
                   {mode === 2 && textTwoOn ? (
-                    <button
-                      type="button"
-                      className={`chip text-two${textPairing === 'place' ? ' active' : ''}`}
-                      aria-pressed={textPairing === 'place'}
-                      title="Letters pair with the nearest letters across the page, so they move little sideways; off, they pair in order along the line"
-                      onClick={() => setTextPairing(textPairing === 'place' ? 'order' : 'place')}
-                    >
-                      Keep letters in place
-                    </button>
+                    <div className="text-presets" role="radiogroup" aria-label="How the letters of the two texts pair">
+                      <span className="text-presets-for">Letters:</span>
+                      {textPairings.map((option) => (
+                        <button
+                          key={option.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={textPairing === option.value}
+                          className={`chip${textPairing === option.value ? ' active' : ''}`}
+                          title={option.title}
+                          onClick={() => setTextPairing(option.value)}
+                        >
+                          {option.label}
+                        </button>
+                      ))}
+                    </div>
                   ) : null}
                 </section>
                 <section>
