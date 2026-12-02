@@ -1791,15 +1791,95 @@ export function buildGlyphMasters(fontA, fontB, charA, options = {}, charB = cha
 }
 
 export function buildGlyphMastersGrid(fonts, char, options = {}) {
-  const result = buildGlyphMastersGridOnce(fonts, char, options)
+  let result = buildGlyphMastersGridOnce(fonts, char, options)
   if (!result?.contours.length || Number.isInteger(options.gridReference)) return result
   const paths = ownOutlines(fonts, char, options.unitsPerEm ?? 1000)
-  if (faithfulCorners(result, paths)) return result
-  for (let reference = 0; reference < fonts.length; reference += 1) {
-    const other = buildGlyphMastersGridOnce(fonts, char, { ...options, gridReference: reference })
-    if (other && faithfulCorners(other, paths)) return other
+  if (!faithfulCorners(result, paths)) {
+    let fixed = null
+    for (let reference = 0; reference < fonts.length && !fixed; reference += 1) {
+      const other = buildGlyphMastersGridOnce(fonts, char, { ...options, gridReference: reference })
+      if (other && faithfulCorners(other, paths)) fixed = other
+    }
+    if (!fixed) return result
+    result = fixed
+  }
+  // Some of the fonts are point-compatible (styles of one family) and some
+  // are not: the compatible ones are paired point for point and the others
+  // by their structure, and the edges between two fonts that were paired
+  // differently can fold (Arsenal SC's r with its italic, whose r has a
+  // point more, against regular, bold and bold italic). The grid built with
+  // a font outside the group as the reference, everything paired by its
+  // structure, is kept instead when it folds less in between.
+  const unitsPerEm = options.unitsPerEm ?? 1000
+  const raw = fonts.map((font) => pathDataFromCommands(font.charToGlyph(parseGlyphSpec(char).char).getPath(0, 0, font.unitsPerEm).commands, unitsPerEm / font.unitsPerEm, 0, 0))
+  const group = compatibleGroups(raw, options)[0]
+  if (group.length > 1 && group.length < fonts.length) {
+    let best = result
+    const ownScore = gridFolds(result)
+    let bestScore = ownScore
+    // Only a grid that clearly goes wrong is replaced, and only by one that
+    // clearly does better.
+    if (ownScore > 2) fonts.forEach((_, outsider) => {
+      if (group.includes(outsider)) return
+      const other = buildGlyphMastersGridOnce(fonts, char, { ...options, gridReference: outsider })
+      if (!other?.contours.length || !faithfulCorners(other, paths)) return
+      const score = gridFolds(other)
+      if (score < bestScore - 1e-9) {
+        best = other
+        bestScore = score
+      }
+    })
+    if (bestScore < ownScore * 0.5) result = best
   }
   return result
+}
+
+// How badly a grid's in-between outlines go wrong, at the middle of every
+// pair of masters and at their centre: edges crossing in the outline beyond
+// what the corners have (folds, counted heavily), and ink area away from the
+// weighted mean of the corners' (lumps and bites).
+function gridFolds(glyph) {
+  const count = glyph.advances.length
+  const samples = [Array.from({ length: count }, () => 1 / count)]
+  for (let i = 0; i < count; i += 1) {
+    for (let j = i + 1; j < count; j += 1) samples.push(Array.from({ length: count }, (_, k) => (k === i || k === j ? 0.5 : 0)))
+  }
+  const outline = (weights) => glyph.contours.map((contour) => {
+    const points = []
+    contour.masters[0].forEach((_, index) => {
+      const piece = contour.masters[0][index].map((_, k) => contour.masters.reduce((value, pieces, master) => value + weights[master] * pieces[index][k], 0))
+      points.push({ x: piece[0], y: piece[1] })
+      for (const t of [0.25, 0.5, 0.75]) {
+        const [x, y] = cubicAt(piece, t)
+        points.push({ x, y })
+      }
+    })
+    return points
+  })
+  const measure = (weights) => {
+    const rings = outline(weights)
+    let crossings = 0
+    let area = 0
+    for (const points of rings) {
+      if (points.length > 3) crossings += selfIntersectionCount(points)
+      let sum = 0
+      for (let k = 0; k < points.length; k += 1) {
+        const a = points[k]
+        const b = points[(k + 1) % points.length]
+        sum += a.x * b.y - b.x * a.y
+      }
+      area += sum / 2
+    }
+    return { crossings, area: Math.abs(area) }
+  }
+  const corners = Array.from({ length: count }, (_, i) => measure(Array.from({ length: count }, (_, k) => (k === i ? 1 : 0))))
+  const cornerCrossings = Math.max(...corners.map((corner) => corner.crossings))
+  return samples.reduce((sum, weights) => {
+    const { crossings, area } = measure(weights)
+    const expected = weights.reduce((value, weight, index) => value + weight * corners[index].area, 0)
+    const drift = expected > 0 ? Math.abs(area - expected) / expected : 0
+    return sum + Math.max(0, crossings - cornerCrossings) + drift * 20
+  }, 0)
 }
 
 // Every font's own outline of the character as polygons (1000-unit em, y
