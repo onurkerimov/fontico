@@ -328,6 +328,50 @@ function rerolledPicks(mode, picks, constraints, only = null) {
   return next
 }
 
+// Two texts of the slider, morphed line by line instead of character by
+// character. rowsA / rowsB: each text's wrapped lines (character indices).
+// The text with fewer lines is spread over the other's: first line with first,
+// last with last, the lines between at even steps (3 lines over 5: 1, 3, 5).
+// A matched pair of lines morphs whole: its characters are paired by where
+// they stand along the line, so a shorter line's characters split into
+// several or several merge into one. A line of the longer text between two
+// matched ones takes its left part from the line above and its right part
+// from the one below, more of the nearer one. Returns [a, b] index pairs.
+function pairTextLines(textA, rowsA, textB, rowsB) {
+  const drawable = (text, rows) => rows.map((row) => row.filter((index) => text[index]?.trim())).filter((row) => row.length)
+  const linesA = drawable(textA, rowsA)
+  const linesB = drawable(textB, rowsB)
+  if (!linesA.length || !linesB.length) return []
+  const swap = linesA.length > linesB.length
+  const short = swap ? linesB : linesA
+  const long = swap ? linesA : linesB
+  const pairs = []
+  const add = (s, l) => pairs.push(swap ? [l, s] : [s, l])
+  // Positions along a line, 0..1, of its k-th of n characters.
+  const at = (k, n) => (k + 0.5) / n
+  const pick = (line, f) => line[Math.min(line.length - 1, Math.floor(f * line.length))]
+  const matchWhole = (from, to) => {
+    const count = Math.max(from.length, to.length)
+    for (let k = 0; k < count; k += 1) add(pick(from, at(k, count)), pick(to, at(k, count)))
+  }
+  const m = short.length
+  const n = long.length
+  const spots = short.map((_, i) => (m === 1 ? 0 : Math.round((i * (n - 1)) / (m - 1))))
+  long.forEach((line, l) => {
+    if (m === 1) return matchWhole(short[0], line)
+    const matched = spots.indexOf(l)
+    if (matched >= 0) return matchWhole(short[matched], line)
+    let i = 0
+    while (spots[i + 1] < l) i += 1
+    const w = (l - spots[i]) / (spots[i + 1] - spots[i])
+    line.forEach((index, k) => {
+      const f = at(k, line.length)
+      add(pick(f < 1 - w ? short[i] : short[i + 1], f), index)
+    })
+  })
+  return pairs
+}
+
 function encodeSkeletonAlign(align) {
   return skeletonAlignOptions.filter((option) => align?.[option.value]).map((option) => option.code).join('-')
 }
@@ -1986,25 +2030,17 @@ function App() {
   const sampleLinesOf = (index) => (mode === 8 ? [textOf(index)] : [textOf(index), sampleTextOf(index)])
   // What is morphed, cell by cell: `a` / `b` the place of the character in
   // either text, `char` what to build masters of (a character, a pair of
-  // different ones, or null). One text: its characters. Two texts: their
-  // drawable characters in order, the first with the first; one a text has
-  // more of grows from (shrinks to) a `ghost` of itself.
+  // different ones, or null). One text: its characters. Two texts: see
+  // pairTextLines; every character of either text has a partner.
   const cells = useMemo(() => {
     if (!dual) return [...drawText].map((char, index) => ({ a: index, b: index, char: char.trim() ? char : null, ghost: null }))
-    const drawable = (text) => [...text].map((char, index) => ({ char, index })).filter((entry) => entry.char.trim())
-    const from = drawable(drawText)
-    const to = drawable(drawText2)
-    return Array.from({ length: Math.max(from.length, to.length) }, (_, order) => {
-      const a = from[order] ?? null
-      const b = to[order] ?? null
-      return {
-        a: a ? a.index : null,
-        b: b ? b.index : null,
-        char: a && b ? (a.char === b.char ? a.char : [a.char, b.char]) : null,
-        ghost: a && b ? null : a ? 'a' : 'b'
-      }
-    })
-  }, [dual, drawText, drawText2])
+    return pairTextLines(drawText, textRows, drawText2, textRows2).map(([a, b]) => ({
+      a,
+      b,
+      char: drawText[a] === drawText2[b] ? drawText[a] : [drawText[a], drawText2[b]],
+      ghost: null
+    }))
+  }, [dual, drawText, drawText2, textRows, textRows2])
   const cellName = (char) => (Array.isArray(char) ? char.join('\n') : char)
   // What changes the outlines: the alignment options.
   const plainOptions = morphOptions
