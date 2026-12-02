@@ -403,7 +403,7 @@ function pairTextLines(textA, rowsA, textB, rowsB, pairing = 'order') {
     const lineX = line.map((index) => shortPlaces.get(index) ?? 0)
     if (pairing === 'whole') {
       // No character is cut: each of the side with fewer takes the nearest
-      // free one of the other side (in order); the rest shrink and fade.
+      // free one of the other side (in order); the rest shrink to nothing.
       const fewerIsLine = line.length <= to.length
       const fewerX = fewerIsLine ? lineX : toX
       const moreX = fewerIsLine ? toX : lineX
@@ -454,7 +454,7 @@ function pairTextLines(textA, rowsA, textB, rowsB, pairing = 'order') {
 const textPairings = [
   { value: 'order', label: 'In order', title: 'Letters share out along each line in order; the side with fewer letters breaks into slices' },
   { value: 'place', label: 'In place', title: 'Letters go to the nearest letters across the page, so they move little sideways; the side with fewer letters breaks into slices' },
-  { value: 'whole', label: 'Whole', title: 'No letter is cut: letters pair one to one with the nearest, and the rest shrink and fade away' }
+  { value: 'whole', label: 'Whole', title: 'No letter is cut: letters pair one to one with the nearest, and the rest shrink away to nothing' }
 ]
 
 // For pairTextLines' "whole" pairing: for each of the fewer places
@@ -569,7 +569,7 @@ function slotShares(mode, x, y, z = 0) {
 // text2: with two fonts, another text for the B end (the slider then morphs
 // text into text2, character by character). pairing=place: its letters pair
 // by where they stand rather than in order; pairing=whole: no letter is cut,
-// the ones without a partner shrink and fade (see pairTextLines).
+// the ones without a partner shrink to nothing (see pairTextLines).
 function encodeState({ palette, mode, picks, customText, customText2 = '', textPairing = 'order', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))

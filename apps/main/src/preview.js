@@ -227,8 +227,6 @@ const boxOrNull = (box) => (box.x1 <= box.x2 && box.y1 <= box.y2 ? box : null)
 
 // The size (of its own) a character without a partner has shrunk to just
 // before it is gone.
-export const ghostSize = 0.02
-
 // The two-font preview at t (0..1). items: per character
 // { a, b, placeA, placeB, placed, ghost } with a / b the glyph of either font
 // (text outlines), their places, and `placed` the masters (placePairMasters)
@@ -247,17 +245,17 @@ export function pairFrame(items, t) {
     if (!hasA && !hasB) return
     if (item.ghost && hasA !== hasB) {
       // A character only one of two texts has: whole at its own end, and
-      // shrinking about its middle and fading to nothing at the other.
+      // shrinking about its middle to nothing at the other (fully opaque).
       const own = hasA ? item.a : item.b
       const place = hasA ? item.placeA : item.placeB
       const share = hasA ? 1 - t : t
       if (share <= 0) return
-      const size = Math.max(share, ghostSize)
+      const size = share
       const cx = own.bounds ? (own.bounds.x1 + own.bounds.x2) / 2 : 0
       const cy = own.bounds ? (own.bounds.y1 + own.bounds.y2) / 2 : 0
       const shrunk = { s: place.s * size, ox: place.ox + place.s * cx * (1 - size), oy: place.oy + place.s * cy * (1 - size) }
       const box = placedBox(own.bounds, shrunk)
-      glyphs.push({ id, layers: [{ d: own.d, place: shrunk, transform: placeTransform(shrunk), opacity: Math.min(1, share * 1.25), box }], bounds: box })
+      glyphs.push({ id, layers: [{ d: own.d, place: shrunk, transform: placeTransform(shrunk), opacity: 1, box }], bounds: box })
       return
     }
     if (item.placed && t > 0 && t < 1) {
