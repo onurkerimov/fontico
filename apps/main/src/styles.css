@@ -1782,3 +1782,16 @@ button:disabled {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 }
+
+/* The dice sits at the outer edge of a corner's line (left for left corners,
+   right for right ones), so it stays put however long the family name is
+   while it is clicked again and again. The colour dot stays outermost. */
+.slot-left .slot-dice,
+.slot-right .slot-dice {
+  order: -1;
+}
+
+.slot-left .slot-dot,
+.slot-right .slot-dot {
+  order: -2;
+}
