@@ -343,14 +343,27 @@ function rerolledPicks(mode, picks, constraints, only = null) {
 // every part of every character goes somewhere. Returns
 // [{ a, b, sliceA, sliceB }] with a / b character indices and the slices as
 // [from, to] fractions of the character's ink width.
-function pairTextLines(textA, rowsA, textB, rowsB) {
+function pairTextLines(textA, rowsA, textB, rowsB, pairing = 'order') {
   const drawable = (text, rows) => rows.map((row) => row.filter((index) => text[index]?.trim())).filter((row) => row.length)
   const linesA = drawable(textA, rowsA)
   const linesB = drawable(textB, rowsB)
+  // Where a character stands across the preview, about: each text's lines
+  // are centred and the text is scaled to fit, so its place from the middle
+  // of its line (spaces included) over the text's longest line.
+  const placesOf = (rows) => {
+    const widest = Math.max(1, ...rows.map((row) => row.length))
+    const places = new Map()
+    rows.forEach((row) => row.forEach((index, order) => places.set(index, (order + 0.5 - row.length / 2) / widest)))
+    return places
+  }
+  const placesA = placesOf(rowsA)
+  const placesB = placesOf(rowsB)
   if (!linesA.length || !linesB.length) return []
   const swap = linesA.length > linesB.length
   const short = swap ? linesB : linesA
   const long = swap ? linesA : linesB
+  const shortPlaces = swap ? placesB : placesA
+  const longPlaces = swap ? placesA : placesB
   const m = short.length
   const n = long.length
   const spots = short.map((_, i) => (m === 1 ? 0 : Math.round((i * (n - 1)) / (m - 1))))
@@ -370,27 +383,32 @@ function pairTextLines(textA, rowsA, textB, rowsB) {
   const given = short.map(() => [])
   long.forEach((line, l) => {
     const place = (k) => (k + 0.5) / line.length
-    if (m === 1) return line.forEach((index, k) => given[0].push({ index, at: place(k) }))
+    const entry = (index, k) => ({ index, at: place(k), x: longPlaces.get(index) ?? 0 })
+    if (m === 1) return line.forEach((index, k) => given[0].push(entry(index, k)))
     const matched = spots.indexOf(l)
-    if (matched >= 0) return line.forEach((index, k) => given[matched].push({ index, at: place(k) }))
+    if (matched >= 0) return line.forEach((index, k) => given[matched].push(entry(index, k)))
     let i = 0
     while (spots[i + 1] < l) i += 1
     const w = (l - spots[i]) / (spots[i + 1] - spots[i])
-    line.forEach((index, k) => given[noise(l, k, n, m) < 1 - w ? i : i + 1].push({ index, at: place(k) }))
+    line.forEach((index, k) => given[noise(l, k, n, m) < 1 - w ? i : i + 1].push(entry(index, k)))
   })
   // In the order they stand across the page, so a character from a line
   // between joins the line it goes to about where it is, not at an end.
-  given.forEach((list) => list.sort((p, q) => p.at - q.at))
+  given.forEach((list) => list.sort((p, q) => (pairing === 'place' ? p.x - q.x : p.at - q.at)))
   const cells = []
   short.forEach((line, i) => {
     const to = given[i].map((entry) => entry.index)
     if (!to.length) return
+    const toX = given[i].map((entry) => entry.x)
+    const lineX = line.map((index) => shortPlaces.get(index) ?? 0)
     // The side with fewer characters is cut: each of its characters breaks
     // into as many equal slices as the whole characters of the other side it
     // becomes (neighbours, in order). The side with more is never cut.
     const fewer = line.length <= to.length ? line : to
     const more = fewer === line ? to : line
-    const owner = more.map((_, j) => Math.floor((j * fewer.length) / more.length))
+    const owner = pairing === 'place'
+      ? ownersByPlace(fewer === line ? lineX : toX, fewer === line ? toX : lineX)
+      : more.map((_, j) => Math.floor((j * fewer.length) / more.length))
     const counts = fewer.map((_, k) => owner.filter((value) => value === k).length)
     const seen = fewer.map(() => 0)
     more.forEach((index, j) => {
@@ -408,6 +426,45 @@ function pairTextLines(textA, rowsA, textB, rowsB) {
     })
   })
   return cells
+}
+
+// For pairTextLines' "place" pairing: which of the fewer characters (their
+// places, ascending) each of the more characters (theirs, ascending) goes
+// to: the nearest, then every one of the fewer is given at least one by
+// moving characters over from a neighbour that has more than one. Owners
+// stay in order, so the slices of a character stay in order too.
+function ownersByPlace(fewerX, moreX) {
+  const owner = moreX.map((x) => {
+    let best = 0
+    for (let k = 1; k < fewerX.length; k += 1) if (Math.abs(fewerX[k] - x) < Math.abs(fewerX[best] - x)) best = k
+    return best
+  })
+  const count = () => fewerX.map((_, k) => owner.filter((value) => value === k).length)
+  for (let guard = 0; guard < fewerX.length * moreX.length; guard += 1) {
+    const counts = count()
+    const empty = counts.findIndex((value) => value === 0)
+    if (empty < 0) break
+    // The nearest group on either side that can spare one gives up the
+    // character next to the gap.
+    let left = empty - 1
+    while (left >= 0 && counts[left] < 2) left -= 1
+    let right = empty + 1
+    while (right < fewerX.length && counts[right] < 2) right += 1
+    const useLeft = left >= 0 && (right >= fewerX.length || empty - left <= right - empty)
+    if (useLeft) {
+      // Shift one character rightwards through each group from left to empty.
+      for (let k = left; k < empty; k += 1) {
+        const last = owner.lastIndexOf(k)
+        owner[last] = k + 1
+      }
+    } else {
+      for (let k = right; k > empty; k -= 1) {
+        const first = owner.indexOf(k)
+        owner[first] = k - 1
+      }
+    }
+  }
+  return owner
 }
 
 // A character, or a vertical slice of it, as the engine reads it
@@ -465,8 +522,9 @@ function slotShares(mode, x, y, z = 0) {
 // default: <slot>c = category, <slot>t = trait (ac at bc bt cc ct a2c ...).
 // focus: the font kept singled out in the overlay (a b c a2 b2).
 // text2: with two fonts, another text for the B end (the slider then morphs
-// text into text2, character by character).
-function encodeState({ palette, mode, picks, customText, customText2 = '', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
+// text into text2, character by character). pairing=place: its letters pair
+// by where they stand rather than in order (see pairTextLines).
+function encodeState({ palette, mode, picks, customText, customText2 = '', textPairing = 'order', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
   params.set('bg', toHex(palette.bg).slice(1))
   params.set('fg', toHex(palette.text).slice(1))
@@ -474,6 +532,7 @@ function encodeState({ palette, mode, picks, customText, customText2 = '', posit
   params.set('b', picks.B)
   if (decodeCustomText(customText)) params.set('text', decodeCustomText(customText))
   if (mode === 2 && decodeCustomText(customText2)) params.set('text2', decodeCustomText(customText2))
+  if (mode === 2 && decodeCustomText(customText2) && textPairing === 'place') params.set('pairing', 'place')
   params.set('mix', String(position.x))
   if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
@@ -580,6 +639,7 @@ function decodeState(previous = null, search = window.location.search) {
     picks,
     customText: decodeCustomText(params.get('text')),
     customText2: mode === 2 ? decodeCustomText(params.get('text2')) : '',
+    textPairing: params.get('pairing') === 'place' ? 'place' : 'order',
     position: normalizePosition(
       mode,
       decodeComposition(params.get('mix'), defaultState.composition),
@@ -1802,6 +1862,7 @@ function App() {
   // has one. `textTarget`: the field the text presets fill (1 or 2).
   const [customText2, setCustomText2] = useState(initial.customText2)
   const [textTwoOn, setTextTwoOn] = useState(Boolean(initial.customText2))
+  const [textPairing, setTextPairing] = useState(initial.textPairing ?? 'order')
   const [textTarget, setTextTarget] = useState(1)
   // Where the blend is: x is the slider / axis 1 / share of B, y is axis 2 /
   // share of C. `live` follows the pointer; `position` is what the URL holds.
@@ -1903,7 +1964,7 @@ function App() {
   const activeFocus = overlayOn
     ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
     : null
-  const stateForUrl = { palette, mode, picks, customText, customText2: textTwoOn ? customText2 : '', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
+  const stateForUrl = { palette, mode, picks, customText, customText2: textTwoOn ? customText2 : '', textPairing, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
   const query = encodeState(stateForUrl)
   const currentLook = looks.find((look) => lookQueries[look.id] === query)?.id ?? null
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
@@ -2029,6 +2090,7 @@ function App() {
     setCustomText(next.customText)
     setCustomText2((current) => next.customText2 || (next.mode === 2 ? '' : current))
     setTextTwoOn(Boolean(next.customText2))
+    setTextPairing(next.textPairing ?? 'order')
     setTextTarget(1)
     setPosition(next.position)
     setLive(next.position)
@@ -2079,12 +2141,12 @@ function App() {
   // pairTextLines; every character of either text has a partner.
   const cells = useMemo(() => {
     if (!dual) return [...drawText].map((char, index) => ({ a: index, b: index, char: char.trim() ? char : null, ghost: null }))
-    return pairTextLines(drawText, textRows, drawText2, textRows2).map(({ a, b, sliceA, sliceB }) => {
+    return pairTextLines(drawText, textRows, drawText2, textRows2, textPairing).map(({ a, b, sliceA, sliceB }) => {
       const from = sliceSpec(drawText[a], sliceA)
       const to = sliceSpec(drawText2[b], sliceB)
       return { a, b, char: from === to ? from : [from, to], ghost: null }
     })
-  }, [dual, drawText, drawText2, textRows, textRows2])
+  }, [dual, drawText, drawText2, textRows, textRows2, textPairing])
   const cellName = (char) => (Array.isArray(char) ? char.join('\n') : char)
   // What changes the outlines: the alignment options.
   const plainOptions = morphOptions
@@ -2873,6 +2935,17 @@ function App() {
                   ) : (
                     <p className="menu-hint">A different text at each end is for two fonts (the slider).</p>
                   )}
+                  {mode === 2 && textTwoOn ? (
+                    <button
+                      type="button"
+                      className={`chip text-two${textPairing === 'place' ? ' active' : ''}`}
+                      aria-pressed={textPairing === 'place'}
+                      title="Letters pair with the nearest letters across the page, so they move little sideways; off, they pair in order along the line"
+                      onClick={() => setTextPairing(textPairing === 'place' ? 'order' : 'place')}
+                    >
+                      Keep letters in place
+                    </button>
+                  ) : null}
                 </section>
                 <section>
                   <h2>Randomize</h2>
