@@ -4,8 +4,8 @@ import {
   ArrowLeftRight,
   Check,
   ChevronDown,
+  Circle,
   Copy,
-  Crosshair,
   Dices,
   Grid2x2,
   Download,
@@ -22,6 +22,8 @@ import {
   Shuffle,
   SlidersHorizontal,
   Sparkles,
+  Square,
+  Triangle,
   X
 } from 'lucide-react'
 import { createPalette, contrastRatio, toHex, toRgbCss } from '@kerimov/palette'
@@ -130,6 +132,9 @@ const defaultPalette = {
 // What is previewed when the link carries no text (a fresh load, or the text
 // field left empty).
 const defaultPreviewText = 'Kerimov'
+// Where the puck rests on the pads: the middle of the square, the triangle's
+// centroid.
+const padCenter = { square: [50, 50], triangle: [33, 33] }
 const defaultState = {
   palette: defaultPalette,
   picks: {
@@ -653,7 +658,10 @@ function decodeState(previous = null, search = window.location.search) {
   const params = new URLSearchParams(search)
   const bg = decodeHexColor(params.get('bg'))
   const text = decodeHexColor(params.get('fg'))
-  const wantedMode = Number(params.get('fonts'))
+  // A fresh load (no fonts in the address) opens as the triangle; links
+  // without fonts= are the slider's.
+  const fresh = !params.has('a')
+  const wantedMode = fresh ? 3 : Number(params.get('fonts'))
   // The cube, when this build leaves it out, opens as its front face.
   const mode = wantedMode === 8 ? (cubeEnabled ? 8 : 4) : [3, 4].includes(wantedMode) ? wantedMode : 2
   const picks = {}
@@ -688,8 +696,8 @@ function decodeState(previous = null, search = window.location.search) {
     textPairing: ['place', 'whole'].includes(params.get('pairing')) ? params.get('pairing') : 'order',
     position: normalizePosition(
       mode,
-      decodeComposition(params.get('mix'), defaultState.composition),
-      decodeComposition(params.get('mix2'), mode === 2 ? previous?.position.y ?? 0 : 0),
+      decodeComposition(params.get('mix'), fresh ? padCenter.triangle[0] : defaultState.composition),
+      decodeComposition(params.get('mix2'), fresh ? padCenter.triangle[1] : mode === 2 ? previous?.position.y ?? 0 : 0),
       decodeComposition(params.get('mix3'), mode === 8 ? 0 : previous?.position.z ?? 0)
     ),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
@@ -1502,7 +1510,6 @@ function FontSlot({
 const padSnapPoints = [0, 25, 50, 75, 100]
 // Triangle snap points as [x, y]: the vertices, edge midpoints and centroid.
 const triangleSnapPoints = [[0, 0], [100, 0], [0, 100], [50, 0], [0, 50], [50, 50], [33, 33]]
-const padCenter = { square: [50, 50], triangle: [33, 33] }
 
 function snapPadValue(value) {
   const near = padSnapPoints.find((point) => Math.abs(point - value) <= 2)
@@ -1745,18 +1752,46 @@ function ActionButton({ copied, icon, copiedIcon = <Check size={15} />, children
 }
 
 // Playing the blend: the puck travels a path, [x, y] by [x, y]. Two fonts: the
-// slider from end to end. Three and four (and the front face of eight): round
-// the corners and back to the first. "Loop" starts over at the end of the
-// path (which, round the corners, is where it began); "alternate" turns back.
-const playPaths = {
-  2: [[0], [100]],
+// slider from end to end, and "loop" starts over at the end while
+// "alternate" turns back. Three and four (and the front face of eight) always
+// go round: on a circle in the pad (the triangle's incircle, the square's
+// inscribed one), or along the sides, corner to corner.
+const sidePaths = {
   3: [[0, 0], [100, 0], [0, 100], [0, 0]],
   4: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]],
   8: [[0, 0], [100, 0], [100, 100], [0, 100], [0, 0]]
 }
-// Milliseconds for one stretch of the path (end to end, corner to corner).
+// The circles as seen on the pad (y up), counterclockwise from the bottom
+// like the sides (A, B, then C or B2). `aspect` is the pad's width over its
+// height on screen. The triangle (corners at (0, 0), (100, 0) and (50, 100),
+// its point (x, y) drawn at (x + y / 2, y)) gets its incircle, round on
+// screen whatever the pad's proportions. A pad that is not square has no
+// circle touching all four sides: it gets the oval that does, so every
+// corner font has its turn.
+const circleSteps = 120
+function circlePath(mode, aspect = 1) {
+  const triangle = mode === 3
+  // In units of the pad's height: the triangle is aspect wide and 1 high.
+  const radius = triangle ? aspect / (aspect + 2 * Math.hypot(aspect / 2, 1)) : 0.5
+  return Array.from({ length: circleSteps + 1 }, (_, step) => {
+    const angle = -Math.PI / 2 + (2 * Math.PI * step) / circleSteps
+    if (!triangle) return [50 + 50 * Math.cos(angle), 50 + 50 * Math.sin(angle)]
+    const x = ((aspect / 2 + radius * Math.cos(angle)) / aspect) * 100
+    const y = (radius + radius * Math.sin(angle)) * 100
+    return [x - y / 2, y]
+  })
+}
+// Milliseconds for one stretch (end to end, corner to corner); a circle
+// takes as long as the sides.
 const playStretch = 2600
+function playRoute(mode, shape, aspect) {
+  if (mode === 2) return { path: [[0], [100]], duration: playStretch, round: false }
+  const sides = sidePaths[mode]
+  const duration = playStretch * (sides.length - 1)
+  return { path: shape === 'sides' ? sides : circlePath(mode, aspect), duration, round: true }
+}
 const playStyles = ['loop', 'alternate']
+const playShapes = ['circle', 'sides']
 const playSpeeds = [{ value: 1, label: '1×' }, { value: 2, label: '2×' }, { value: 0.5, label: '½×' }]
 
 // The point at u (0..1) of a path, every stretch taking as long.
@@ -1788,15 +1823,19 @@ function readPlayPreference() {
     const stored = JSON.parse(window.localStorage.getItem('fontico-play') ?? '{}')
     return {
       style: playStyles.includes(stored.style) ? stored.style : 'loop',
+      shape: playShapes.includes(stored.shape) ? stored.shape : 'circle',
       speed: playSpeeds.some((speed) => speed.value === stored.speed) ? stored.speed : 1
     }
   } catch {
-    return { style: 'loop', speed: 1 }
+    return { style: 'loop', shape: 'circle', speed: 1 }
   }
 }
 
-// Play / pause, loop or alternate, and the speed.
-function PlayControls({ playing, style, speed, onToggle, onStyle, onSpeed }) {
+// Play / pause, the speed and, on the slider, loop or alternate; on the pads,
+// round a circle or along the sides.
+function PlayControls({ playing, mode, style, shape, speed, onToggle, onStyle, onShape, onSpeed }) {
+  const slider = mode === 2
+  const SidesIcon = mode === 3 ? Triangle : Square
   const speedLabel = playSpeeds.find((option) => option.value === speed)?.label ?? '1×'
   return (
     <div className="play" role="group" aria-label="Animate the blend">
@@ -1805,21 +1844,34 @@ function PlayControls({ playing, style, speed, onToggle, onStyle, onSpeed }) {
         className={`play-toggle${playing ? ' active' : ''}`}
         aria-label={playing ? 'Pause' : 'Play'}
         aria-pressed={playing}
-        title={playing ? 'Pause' : style === 'loop' ? 'Play: loop' : 'Play: back and forth'}
+        title={playing ? 'Pause' : !slider ? (shape === 'circle' ? 'Play: round a circle' : 'Play: along the sides') : style === 'loop' ? 'Play: loop' : 'Play: back and forth'}
         onClick={onToggle}
       >
         {playing ? <Pause size={15} /> : <Play size={15} />}
       </button>
-      <button
-        type="button"
-        className="play-style"
-        aria-label={`Playback: ${style === 'loop' ? 'loop' : 'alternate'}. Switch to ${style === 'loop' ? 'alternate' : 'loop'}`}
-        title={style === 'loop' ? 'Loop: starts over at the end. Click for back and forth' : 'Alternate: back and forth. Click for loop'}
-        data-style={style}
-        onClick={onStyle}
-      >
-        {style === 'loop' ? <Repeat size={14} /> : <ArrowLeftRight size={14} />}
-      </button>
+      {slider ? (
+        <button
+          type="button"
+          className="play-style"
+          aria-label={`Playback: ${style === 'loop' ? 'loop' : 'alternate'}. Switch to ${style === 'loop' ? 'alternate' : 'loop'}`}
+          title={style === 'loop' ? 'Loop: starts over at the end. Click for back and forth' : 'Alternate: back and forth. Click for loop'}
+          data-style={style}
+          onClick={onStyle}
+        >
+          {style === 'loop' ? <Repeat size={14} /> : <ArrowLeftRight size={14} />}
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="play-style"
+          aria-label={`Path: ${shape === 'circle' ? 'circle' : 'sides'}. Switch to ${shape === 'circle' ? 'sides' : 'circle'}`}
+          title={shape === 'circle' ? 'Circle: round the middle. Click for the sides' : 'Sides: corner to corner. Click for a circle'}
+          data-style={shape}
+          onClick={onShape}
+        >
+          {shape === 'circle' ? <Circle size={14} /> : <SidesIcon size={14} />}
+        </button>
+      )}
       <button type="button" className="play-speed" aria-label={`Speed ${speedLabel}. Change`} title="Speed" onClick={onSpeed}>
         {speedLabel}
       </button>
@@ -2455,9 +2507,9 @@ function App() {
 
   useEffect(() => {
     if (!playing) return undefined
-    const path = playPaths[mode]
-    const closed = path.length > 2
-    const stretches = path.length - 1
+    const pad = document.querySelector('.blend-field.pad')?.getBoundingClientRect()
+    const aspect = pad?.width && pad.height ? pad.width / pad.height : 1
+    const { path, duration, round } = playRoute(mode, playPreference.shape, aspect)
     let u = pathNearest(path, liveRef.current)
     let direction = 1
     let last = performance.now()
@@ -2466,8 +2518,8 @@ function App() {
       // A frame that was long in coming (a hidden tab) is not caught up on.
       const elapsed = Math.min(now - last, 80)
       last = now
-      u += (direction * elapsed * playPreference.speed) / (playStretch * stretches)
-      if (playPreference.style === 'loop') {
+      u += (direction * elapsed * playPreference.speed) / duration
+      if (round || playPreference.style === 'loop') {
         u = ((u % 1) + 1) % 1
       } else if (u >= 1) {
         u = Math.max(0, 2 - u)
@@ -2477,7 +2529,7 @@ function App() {
         direction = 1
       }
       const point = pathPoint(path, u)
-      const next = { x: point[0], y: closed ? point[1] : liveRef.current.y, z: liveRef.current.z }
+      const next = { x: point[0], y: round ? point[1] : liveRef.current.y, z: liveRef.current.z }
       liveRef.current = next
       setLive(next)
       frame = window.requestAnimationFrame(tick)
@@ -2602,6 +2654,8 @@ function App() {
   function randomizeFonts() {
     setPicks(withRerollBudget(picks, rerolledPicks(mode, picks, constraints)))
     isScrubbingRef.current = false
+    // While playing, the animation goes on with the new fonts.
+    if (playing) return
     if (mode === 8) moveTo(50, 50, mode, 50)
     else moveTo(...(mode === 3 ? padCenter.triangle : mode === 4 ? padCenter.square : [defaultState.composition]))
   }
@@ -2808,10 +2862,13 @@ function App() {
   const playControls = (
     <PlayControls
       playing={playing}
+      mode={mode}
       style={playPreference.style}
+      shape={playPreference.shape}
       speed={playPreference.speed}
       onToggle={togglePlaying}
       onStyle={() => changePlayPreference({ style: playPreference.style === 'loop' ? 'alternate' : 'loop' })}
+      onShape={() => changePlayPreference({ shape: playPreference.shape === 'circle' ? 'sides' : 'circle' })}
       onSpeed={() => changePlayPreference({ speed: playSpeeds[(playSpeeds.findIndex((option) => option.value === playPreference.speed) + 1) % playSpeeds.length].value })}
     />
   )
@@ -3194,18 +3251,6 @@ function App() {
               ) : null}
               {playControls}
               {mode === 4 || mode === 8 ? <span className="pad-numbers">{Math.round(live.x)} · {Math.round(live.y)}{mode === 8 ? ` · ${Math.round(live.z)}` : ''}</span> : null}
-              <button
-                type="button"
-                aria-label="Center"
-                title="Centre (or double-click the field)"
-                onClick={() => {
-                  isScrubbingRef.current = false
-                  if (mode === 8) moveTo(50, 50, mode, 50)
-                  else moveTo(...padCenter[mode === 3 ? 'triangle' : 'square'])
-                }}
-              >
-                <Crosshair size={15} />
-              </button>
             </div>
           )}
           {mode === 8 ? <div className="slot-pair">{slot('B', 'right', 'up')}{slot('BZ', 'right', 'up')}</div> : slot('B', 'right', 'up')}
