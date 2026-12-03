@@ -1,0 +1,17 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "main",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": ["--dir", "apps/main", "exec", "vite", "--port", "5173", "--strictPort"],
+      "port": 5173
+    },
+    {
+      "name": "ui-revamp",
+      "runtimeExecutable": "pnpm",
+      "runtimeArgs": ["--dir", "/Users/onurkerimov/Documents/fontico/.claude/worktrees/ui-revamp/apps/main", "exec", "vite", "--port", "5175", "--strictPort"],
+      "port": 5175
+    }
+  ]
+}
