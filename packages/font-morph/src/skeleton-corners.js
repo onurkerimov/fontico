@@ -2906,7 +2906,11 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     })
     pairs = pairs.filter((_, index) => index !== worst)
   }
-  if (!rotation) {
+  // Without corner pairs the stroke anchors may still pin the contours (a
+  // round stroke end against a serif: see capAnchors in stroke-match.js).
+  const strokeOnly = !rotation && overrides.strokes !== false &&
+    (fromGlyph.strokeAnchors ?? []).filter((anchor) => anchor.fromContour === fromIndex && anchor.toContour === toIndex).length >= 2
+  if (!rotation && !strokeOnly) {
     if (!pairs.length) return null
     if (pairs.length < 2 && !pairs.some((pair) => from.features[pair.from].kind === 'corner')) return null
   }

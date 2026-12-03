@@ -77,7 +77,7 @@ function coveredShare(a, b) {
 // - the glyph has more outer contours than the other one, and stops being
 //   joined once it has as few: dots, accents and the parts of "%", "=" or ":"
 //   stay apart (they are far apart, and the other glyph draws them apart too).
-export function planContourJoins(glyph, other, side, { reach = 0.03, parents = [] } = {}) {
+export function planContourJoins(glyph, other, side, { reach = 0.05, parents = [] } = {}) {
   const usable = (contour) => !contour.hole && contour.points.length >= 3 && contour.total > 0
   const outers = glyph.contours.map((contour, index) => ({ contour, index })).filter(({ contour }) => usable(contour))
   const otherOuters = other.contours.filter(usable)

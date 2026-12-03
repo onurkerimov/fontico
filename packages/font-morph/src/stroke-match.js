@@ -603,6 +603,194 @@ function sideAnchors(fromGlyph, toGlyph, match, spacing) {
   return anchors
 }
 
+// Anchors at the free ends of matched strokes where one glyph ends the stroke
+// without corners (a round cap) and the other with some (a serif, a square
+// end). The corner matching has nothing to pair there, and the outlines
+// lined up by length alone turn round each other: a slab serif grows out of
+// the stem diagonally, lopsided. Instead every corner of the end is laid on
+// the round outline at the same height (distance back from the end of the
+// stroke) on the same side, so a serif grows sideways out of the stem: its
+// top shelf out of one point of the side, its outer edge out of the side
+// below that, its foot out of the cap. The ends' apexes (straight on from the
+// centre line) are paired as well.
+const CAP_DEPTH = 3.2
+const CAP_WIDTH = 5
+const CAP_GAP = 0.006
+
+// Whether a stroke stops at this end: a free end, or one where it only
+// splits into short spurs that end freely (the centre line of a slab serif).
+function endsFreely(glyph, branch, atStart) {
+  if (atStart ? branch.terminalStart : branch.terminalEnd) return true
+  if (branch.closed) return false
+  const point = atStart ? branch.start : branch.end
+  const reach = branch.radius * 1.5 + (glyph.skeleton.cell ?? 0) * 2
+  const distance = (end) => Math.hypot(end.x - point.x, end.y - point.y)
+  const spurs = glyph.skeleton.branches.filter((other) => other !== branch && Math.min(distance(other.start), distance(other.end)) <= reach)
+  // A spur ends freely at its far end.
+  return spurs.length > 0 && spurs.every((spur) => !spur.closed && spur.length <= branch.radius * CAP_WIDTH &&
+    (distance(spur.start) <= distance(spur.end) ? spur.terminalEnd : spur.terminalStart))
+}
+
+function endOf(glyph, list, atStart) {
+  const samples = list.samples
+  const last = samples.length - 1
+  const radius = list.branch.radius
+  // The stroke's own direction a little way back from the end: the centre
+  // line may curl into a flag serif at the very end.
+  const step = samples[1] ? samples[1].s - samples[0].s : 1
+  const back = Math.min(Math.floor(last / 2), Math.round((radius * 2.5) / Math.max(step, 1e-9)))
+  const axis = samples[atStart ? back : last - back]
+  const sign = atStart ? -1 : 1
+  const direction = { x: axis.tangent.x * sign, y: axis.tangent.y * sign }
+  const tip = { point: axis.point }
+  const apex = castRay(glyph, axis.point, direction, radius * 7 + (glyph.size || 1) * 0.05)
+  if (!apex) return null
+  const contour = glyph.contours[apex.contour]
+  // Height: distance back from the apex; lateral: signed distance from the
+  // centre line. Height is measured upright (or level for a stroke within 30 degrees of
+  // level): serifs are horizontal whatever the slant of the stroke they end,
+  // and grow sideways out of it.
+  const upright = Math.abs(direction.y) >= 0.5
+  const level = upright ? { x: 0, y: Math.sign(direction.y) } : { x: Math.sign(direction.x), y: 0 }
+  const lateral = (point) => direction.x * (point.y - tip.point.y) - direction.y * (point.x - tip.point.x)
+  // Corners of this end only: near it, and near its apex along the outline
+  // (a serif of another stroke may lie as near across the gap).
+  const along = (arc) => Math.min(Math.abs(arc - apex.arc), contour.total - Math.abs(arc - apex.arc))
+  // Measured from the end's furthest point that way (on a slanted stroke
+  // the apex straight on lies below the top of its end).
+  const reach = radius * (CAP_WIDTH + CAP_DEPTH)
+  let top = apex.point.x * level.x + apex.point.y * level.y
+  contour.points.forEach((point, index) => {
+    if (along(contour.cum[index]) > reach || Math.abs(lateral(point)) > radius * 1.6) return
+    top = Math.max(top, point.x * level.x + point.y * level.y)
+  })
+  const height = (point) => top - (point.x * level.x + point.y * level.y)
+  const corners = contour.features.filter((feature) => feature.kind === 'corner' &&
+    height(feature.point) <= radius * CAP_DEPTH && Math.abs(lateral(feature.point)) <= radius * CAP_WIDTH &&
+    along(feature.arc) <= radius * (CAP_WIDTH + CAP_DEPTH) * 1.5)
+  return { glyph, contour, contourIndex: apex.contour, apex, radius, height, lateral, corners }
+}
+
+// The point of an end's outline at a height on one side (sign of lateral):
+// the crossing nearest the apex along the outline. null past the end's reach.
+function atHeight(end, target, side) {
+  if (target <= 0) return end.apex.arc
+  const { contour } = end
+  const points = contour.points
+  const count = points.length
+  let best = null
+  for (let index = 0; index < count; index += 1) {
+    const a = points[index]
+    const b = points[(index + 1) % count]
+    const ha = end.height(a)
+    const hb = end.height(b)
+    if ((ha - target) * (hb - target) > 0 || ha === hb) continue
+    const u = (target - ha) / (hb - ha)
+    const point = { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u }
+    const lateral = end.lateral(point)
+    // On the stroke's own sides only (not another stroke the line crosses).
+    if (Math.sign(lateral) !== side || Math.abs(lateral) > end.radius * 1.6) continue
+    const arc = contour.cum[index] + (contour.cum[index + 1] - contour.cum[index]) * u
+    const along = Math.min(Math.abs(arc - end.apex.arc), contour.total - Math.abs(arc - end.apex.arc))
+    if (!best || along < best.along) best = { arc, along }
+  }
+  return best ? best.arc : null
+}
+
+// Signed offset of an arc from another along a contour, in (-total/2, total/2].
+function signedOffset(from, to, total) {
+  let offset = (to - from) % total
+  if (offset > total / 2) offset -= total
+  if (offset <= -total / 2) offset += total
+  return offset
+}
+
+// Pairs for one end of a stroke of each glyph: [{ cornered, round }] arcs,
+// cornered on the end that has corners. null when both ends have corners
+// (the corner matching pairs them).
+// Whether an end is round: no convex corner within `reach` of its apex (a
+// hairline serif lies beyond a few widths of its own thin stroke, so the
+// reach is taken from the wider of the two strokes). The crotch where a
+// stroke leaves another is concave and does not count.
+function isRound(end, reach) {
+  return !end.contour.features.some((feature) => feature.kind === 'corner' && feature.convex &&
+    Math.hypot(feature.point.x - end.apex.point.x, feature.point.y - end.apex.point.y) <= reach)
+}
+
+function capPairs(cornered, round, scale) {
+  if (!cornered.corners.length) return null
+  if (!isRound(round, Math.max(round.radius, cornered.radius * scale) * CAP_WIDTH)) return null
+  const pairs = [{ cornered: cornered.apex.arc, round: round.apex.arc }]
+  const total = round.contour.total
+  const gap = total * CAP_GAP
+  // Each side outwards from the apex, keeping the round side's order with a
+  // little room between neighbours (a shelf collapses to nearly one point).
+  for (const side of [1, -1]) {
+    const list = cornered.corners
+      .map((corner) => ({ corner, offset: signedOffset(cornered.apex.arc, corner.arc, cornered.contour.total) }))
+      .filter(({ corner, offset }) => Math.sign(cornered.lateral(corner.point)) === side && offset !== 0)
+      .sort((a, b) => Math.abs(a.offset) - Math.abs(b.offset))
+    let reached = 0
+    let direction = 0
+    for (const { corner, offset } of list) {
+      const arc = atHeight(round, cornered.height(corner.point) * scale, side)
+      if (arc === null) continue
+      let roundOffset = signedOffset(round.apex.arc, arc, total)
+      // The round side runs the same way round from the apex as the cornered.
+      if (!direction) direction = Math.sign(offset)
+      if (Math.sign(roundOffset) !== direction) roundOffset = 0
+      const magnitude = Math.max(Math.abs(roundOffset), reached + gap)
+      if (magnitude > total * 0.3) break
+      reached = magnitude
+      pairs.push({ cornered: corner.arc, round: round.apex.arc + direction * magnitude })
+    }
+  }
+  return pairs
+}
+
+function capAnchors(fromGlyph, toGlyph, match) {
+  const anchors = []
+  const toListOf = new Map(match.toLists.map((list) => [list.branch.id, list]))
+  const scale = (toGlyph.size || 1) / (fromGlyph.size || 1)
+  for (const { list, runs } of match.from) {
+    const last = list.samples.length - 1
+    const step = list.samples[1] ? list.samples[1].s - list.samples[0].s : 1
+    const near = Math.max(2, Math.round((list.branch.radius * 2.5) / Math.max(step, 1e-9)))
+    for (const atStart of [true, false]) {
+      if (!endsFreely(fromGlyph, list.branch, atStart)) continue
+      const run = runs.find((candidate) => (atStart ? candidate.first <= near : candidate.last >= last - near))
+      if (!run) continue
+      const partner = run.hits[atStart ? 0 : run.hits.length - 1]
+      const other = toListOf.get(run.otherBranch)
+      if (!partner || !other) continue
+      const otherLast = other.samples.length - 1
+      const otherStep = other.samples[1] ? other.samples[1].s - other.samples[0].s : 1
+      const otherNear = Math.max(2, Math.round((other.branch.radius * 2.5) / Math.max(otherStep, 1e-9)))
+      const otherAtStart = partner.index <= otherLast - partner.index
+      if (!endsFreely(toGlyph, other.branch, otherAtStart)) continue
+      if (Math.min(partner.index, otherLast - partner.index) > otherNear) continue
+      const own = endOf(fromGlyph, list, atStart)
+      const theirs = endOf(toGlyph, other, otherAtStart)
+      if (!own || !theirs) continue
+      const fromCornered = own.corners.length >= theirs.corners.length
+      const pairs = fromCornered ? capPairs(own, theirs, scale) : capPairs(theirs, own, 1 / scale)
+      if (!pairs) continue
+      for (const pair of pairs) {
+        anchors.push({
+          fromContour: own.contourIndex,
+          fromArc: fromCornered ? pair.cornered : pair.round,
+          toContour: theirs.contourIndex,
+          toArc: fromCornered ? pair.round : pair.cornered,
+          weight: 1,
+          strong: true,
+          kind: 'cap'
+        })
+      }
+    }
+  }
+  return anchors
+}
+
 // Whether a junction end of a stroke lies on a counter (a sample of another
 // stroke round a counter nearby).
 function onBowl(lists, entry, start) {
@@ -865,7 +1053,7 @@ export function strokeAnchors(fromGlyph, toGlyph, match, contourPairs = []) {
   const backward = new Map(contourPairs.map(([a, b]) => [b, a]))
   if (!match) return { anchors: [], stretches: { from: [], to: [] } }
   const spacing = (fromGlyph.size || 1) / 14
-  const anchors = [...sideAnchors(fromGlyph, toGlyph, match, spacing), ...junctionAnchors(fromGlyph, toGlyph, match)]
+  const anchors = [...sideAnchors(fromGlyph, toGlyph, match, spacing), ...junctionAnchors(fromGlyph, toGlyph, match), ...capAnchors(fromGlyph, toGlyph, match)]
   const stretches = { from: [], to: [] }
   for (const tail of match.tails.from) {
     const made = tailAnchors(fromGlyph, toGlyph, match.fromLists, match.toLists, tail, forward)
