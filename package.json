@@ -4,10 +4,10 @@
   "version": "0.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build",
+    "dev": "pnpm --filter @kerimov/palette-generator dev",
+    "build": "pnpm --filter @kerimov/palette-generator build",
     "lint": "eslint .",
-    "preview": "vite preview"
+    "preview": "pnpm --filter @kerimov/palette-generator preview"
   },
   "dependencies": {
     "lucide-react": "^1.17.0",
