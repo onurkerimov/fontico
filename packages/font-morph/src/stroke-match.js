@@ -909,10 +909,12 @@ function junctionAnchors(fromGlyph, toGlyph, match) {
         const otherNeck = neckOf(otherListsAll, other, otherAtStart)
         if (!ownNeck || !otherNeck) continue
         // Both whole strokes, of a like length (not a serif against a stroke).
+        // Up to three times: a loop cut open where it leaves its neck is one
+        // stroke with the neck, twice the tail of a one-storey "g" and more.
         const ownSize = (ownSide === 'from' ? fromGlyph : toGlyph).size || 1
         const otherSize = (ownSide === 'from' ? toGlyph : fromGlyph).size || 1
         const ratio = (other.branch.length / otherSize) / Math.max(branch.length / ownSize, 1e-9)
-        if (branch.length < ownSize * TAIL_MINIMUM || other.branch.length < otherSize * TAIL_MINIMUM || ratio < 0.5 || ratio > 2) continue
+        if (branch.length < ownSize * TAIL_MINIMUM || other.branch.length < otherSize * TAIL_MINIMUM || ratio < 1 / 3 || ratio > 3) continue
         const ownGap = (atStart ? list.samples[run.first].s : list.samples[last].s - list.samples[run.last].s) + ownNeck.extra
         const otherEdge = atStart ? run.otherFirst : run.otherLast
         const otherGap = (otherAtStart ? other.samples[otherEdge].s : other.samples[otherLast].s - other.samples[otherEdge].s) + otherNeck.extra

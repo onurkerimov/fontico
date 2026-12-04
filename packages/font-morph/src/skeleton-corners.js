@@ -1715,6 +1715,86 @@ export function markUnmatchedStrokes(fromGlyph, toGlyph) {
   return marked
 }
 
+// The cut that mirrors a free stroke end splits the loop in two arms: the one
+// behind the cut runs on into that stroke end, the one ahead of it (from the
+// cut on to where the loop meets the rest of the glyph) is left with nothing
+// to lie on and has to shrink away into that junction, a hook that grows out
+// of the middle of the glyph (the lower loop of a two-storey "g" against the
+// tail of a one-storey one, torn at the lower left with the left side of the
+// loop dangling from the link). So the cut moves ahead along the loop's
+// centre line to the junction: the whole loop then unrolls into the other
+// glyph's stroke and nothing is left over. Not when a second free end of the
+// other glyph meets the first at the cut (the open top of a "4"): there both
+// arms are strokes of the other glyph and the cut is where they part. Nor
+// when the arm ahead is most of the loop (the stem of a "4" that stops short
+// under a closed top): only a stub, up to this share of the loop's centre
+// line, is given to the stroke behind the cut.
+const STUB_SHARE = 0.35
+function cutAtJunction(glyph, other, hole, best, candidates, tips, gap) {
+  const skeleton = glyph.skeleton
+  if (!skeleton) return best
+  const size = glyph.size || 1
+  const middleOf = (candidate) => ({ x: (candidate.a.x + candidate.b.x) / 2, y: (candidate.a.y + candidate.b.y) / 2 })
+  const cut = middleOf(best)
+  for (const tip of tips) {
+    if (tip === best.tip) continue
+    const target = mapBetweenFrames(tip.point, other.frame, glyph.frame)
+    if (Math.hypot(target.x - cut.x, target.y - cut.y) / size < 0.25) return best
+  }
+
+  const locate = (point) => {
+    let found = null
+    for (const branch of skeleton.branches) {
+      for (let index = 0; index < branch.points.length; index += 1) {
+        const distance = (branch.points[index].x - point.x) ** 2 + (branch.points[index].y - point.y) ** 2
+        if (!found || distance < found.distance) found = { branch, index, distance }
+      }
+    }
+    return found
+  }
+  const at = locate(cut)
+  if (!at || at.branch.points.length < 3) return best
+  const { branch } = at
+  const last = branch.points.length - 1
+  const before = branch.points[Math.max(0, at.index - 4)]
+  const after = branch.points[Math.min(last, at.index + 4)]
+  const length = Math.hypot(after.x - before.x, after.y - before.y)
+  if (!(length > 0)) return best
+  // Which way along the centre line the other glyph's stroke end is heading.
+  const heading = ((after.x - before.x) * best.tip.direction.x + (after.y - before.y) * best.tip.direction.y) / length
+  if (Math.abs(heading) < 0.3) return best
+  const forward = heading > 0
+  const end = forward ? last : 0
+  // Only to where other strokes meet this one: a centre line that ends free
+  // there is no arm of a loop, and a ring on its own has no junction at all
+  // (its centre line merely starts and stops somewhere).
+  const meets = (point) => Math.hypot(point.x - branch.points[end].x, point.y - branch.points[end].y) < skeleton.cell * 3
+  if (!skeleton.branches.some((candidate) => candidate !== branch && (meets(candidate.start) || meets(candidate.end)))) return best
+  // Up to the junction, with room for the gap the cut is held open by: across
+  // this arm where it leaves the junction (the candidates beyond lie on the
+  // centre lines of the strokes it meets there).
+  const clear = gap / 2
+  const room = Math.abs(branch.along[end] - branch.along[at.index]) - clear
+  if (room < gap || room > branch.length * STUB_SHARE) return best
+
+  // How far apart the candidates lie along the counter.
+  const spacing = hole.contour.total / Math.max(candidates.length, 1)
+  let moved = null
+  for (const candidate of candidates) {
+    // Straight across the arm only: the counter's point nearest to the outer
+    // point too (from a point further along the counter the nearest outline
+    // lies back across the junction, aslant).
+    const across = nearestOnPolyline(hole.contour.points, candidate.a).point
+    if (Math.hypot(across.x - candidate.b.x, across.y - candidate.b.y) > spacing) continue
+    const where = locate(middleOf(candidate))
+    if (where.branch !== branch) continue
+    const ahead = Math.abs(branch.along[where.index] - branch.along[at.index])
+    if ((where.index > at.index) !== forward || ahead > room) continue
+    if (!moved || ahead > moved.ahead) moved = { ahead, candidate: { ...candidate, b: across, thickness: Math.hypot(across.x - candidate.a.x, across.y - candidate.a.y) } }
+  }
+  return moved ? { ...best, ...moved.candidate } : best
+}
+
 // A counter with no partner: does the other glyph have a free stroke end
 // where this glyph's loop runs closed? Then the loop opens there, cut across
 // its stroke at the thinnest nearby spot. Otherwise the counter shrinks to a
@@ -1761,6 +1841,7 @@ function planUnmatchedHole(side, glyph, other, hole) {
         if (!best || cost < best.cost) best = { cost, tip, ...candidate }
       }
     }
+    if (best) best = cutAtJunction(glyph, other, hole, best, candidates, tips, gap)
   }
 
   if (best) {

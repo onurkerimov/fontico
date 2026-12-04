@@ -1241,6 +1241,23 @@ function curveFoldCount(curves) {
   return [0.25, 0.5, 0.75].reduce((sum, amount) => sum + Math.max(0, count(amount) - baseline), 0)
 }
 
+// Whether blending the curves folds where blending the matched points does
+// not. Both fold counts are what the in-between outlines cross themselves
+// beyond their own end shapes, and the end shapes differ: the point ring of
+// an outline with a loop cut open is held apart at the cut and crosses itself
+// there, the curves lie on the zero-width cut and do not. A sliver both
+// in-between outlines have alike is then hidden in the points' count and
+// shows in the curves', and the whole contour was drawn as a polygon for it
+// (facets round every bowl). So the curves must also cross themselves more
+// often on the way, counted as they are, than the point ring does.
+function curvesFoldMore(curves, fromPoints, toPoints, folds) {
+  if (curveFoldCount(curves) <= folds) return false
+  return [0.25, 0.5, 0.75].some((amount) => (
+    selfIntersectionCount(curvePolygon(interpolateCurves(curves, amount))) >
+    selfIntersectionCount(interpolatePoints(fromPoints, toPoints, amount))
+  ))
+}
+
 // Skeleton-relative corner matching. Returns null when either contour has no
 // usable centre line / anchors so the caller can fall back to another mapper.
 function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = false, strokes = true) {
@@ -1269,7 +1286,7 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
       const folds = alignmentFoldCount(aligned.fromPoints, aligned.points)
       // Blending control points must not fold where the point mapping does
       // not; such a contour keeps the polyline output.
-      if (aligned.curves && curveFoldCount(aligned.curves) > folds) {
+      if (aligned.curves && curvesFoldMore(aligned.curves, aligned.fromPoints, aligned.points, folds)) {
         aligned.foldedCurves = aligned.curves
         aligned.curves = null
       }
@@ -1286,7 +1303,7 @@ function alignBySkeletonCorners(from, to, context, curves = false, turnOnly = fa
       })
       if (turned && [...turned.fromPoints, ...turned.points].every((point) => Number.isFinite(point.x) && Number.isFinite(point.y))) {
         const folds = alignmentFoldCount(turned.fromPoints, turned.points)
-        if (turned.curves && curveFoldCount(turned.curves) > folds) {
+        if (turned.curves && curvesFoldMore(turned.curves, turned.fromPoints, turned.points, folds)) {
           turned.foldedCurves = turned.curves
           turned.curves = null
         }
@@ -1388,6 +1405,7 @@ function resampledFallback(from, to) {
 function buildPointInterpolator(from, to, context = null, options = {}) {
   const curved = !options.polyline
   let aligned = alignBySkeletonCorners(from, to, context, curved)
+  const stroked = aligned?.strokeAnchors ? aligned : null
 
   // Corner anchors that fold on the way: the best-turn mapping (no anchors,
   // both end shapes exact) when it folds less.
@@ -1420,7 +1438,14 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
     if (best && (!aligned || bestShare + slack < own || (Math.abs(bestShare - own) <= 1e-9 && best.folds < aligned.folds))) aligned = best
   }
   if (!aligned) return resampledFallback(from, to)
+  const result = pointInterpolatorOf(aligned, from, curved)
+  // The stroke mapping that was set aside, should the one taken for it run
+  // through a counter (buildCompoundGlyphInterpolator looks).
+  if (stroked && stroked !== aligned) result.stroked = () => pointInterpolatorOf(stroked, from, curved)
+  return result
+}
 
+function pointInterpolatorOf(aligned, from, curved) {
   return {
     cost: aligned.cost / aligned.fromPoints.length,
     anchors: aligned.anchors,
@@ -1446,6 +1471,44 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
   }
 }
 
+// How often an outline crosses the counters on the way (at 25 / 50 / 75 %),
+// by the matched point rings.
+function counterCrossings(outer, holes) {
+  if (!outer.debug?.fromPoints) return 0
+  let count = 0
+  for (const amount of [0.25, 0.5, 0.75]) {
+    const ring = interpolatePoints(outer.debug.fromPoints, outer.debug.points, amount)
+    for (const hole of holes) {
+      if (!hole.debug?.fromPoints) continue
+      const inner = interpolatePoints(hole.debug.fromPoints, hole.debug.points, amount)
+      for (let i = 0; i < ring.length; i += 1) {
+        for (let j = 0; j < inner.length; j += 1) {
+          if (segmentsIntersect(ring[i], ring[(i + 1) % ring.length], inner[j], inner[(j + 1) % inner.length])) count += 1
+        }
+      }
+    }
+  }
+  return count
+}
+
+// Every contour chooses its mapping alone, by how much it folds over itself.
+// A mapping taken in place of the stroke mapping knows nothing of the
+// counters (the stroke mapping lays the outline and its counters on the same
+// strokes), and an outline that cuts through a counter does not cross itself:
+// the bowl of a "g" whose neck moves from one side to the other was drawn
+// with its edge through the counter for the sake of a sliver less at the
+// neck. Where the mapping taken crosses the counters more than the stroke
+// mapping does, the stroke mapping is put back.
+function keepClearOfCounters(outerInterpolators, holeInterpolators) {
+  outerInterpolators.forEach((taken, index) => {
+    if (!taken.stroked) return
+    const crossings = counterCrossings(taken, holeInterpolators)
+    if (!crossings) return
+    const stroked = taken.stroked()
+    if (counterCrossings(stroked, holeInterpolators) < crossings) outerInterpolators[index] = stroked
+  })
+}
+
 function buildCompoundGlyphInterpolator(from, to, options = {}) {
   const pointMapping = 'skeleton-curves'
   const structured = planGlyphStructure(from, to, options.align, options.forceOpen ?? null, options)
@@ -1454,6 +1517,7 @@ function buildCompoundGlyphInterpolator(from, to, options = {}) {
   const context = structured?.context ?? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
   const outerInterpolators = outerMatches.map((match) => buildPointInterpolator(match.from, match.to, context, options))
   const holeInterpolators = holeMatches.map((match) => buildPointInterpolator(match.from, match.to, context, options))
+  keepClearOfCounters(outerInterpolators, holeInterpolators)
   const costs = [...outerInterpolators, ...holeInterpolators]
     .map((interpolator) => interpolator.cost)
     .filter((cost) => typeof cost === 'number')

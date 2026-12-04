@@ -128,9 +128,11 @@ test('a loop whose partner is an open stroke opens at the matching side', () => 
   const [op] = planStructure(two, one).ops
   assert.equal(op.type, 'open')
   assert.equal(op.side, 'from')
-  // The hook is open on the left, so the cut crosses the left wall of the loop.
-  assert.ok(op.a.x <= 251 && op.b.x >= 349 && op.b.x <= 351, `cut from x=${op.a.x} to x=${op.b.x}`)
-  assert.ok(op.a.y > 560 && op.a.y < 800)
+  // The hook is open on the left, so the cut crosses the left wall of the loop:
+  // at its top, where it leaves the bar between the counters, so that the
+  // whole wall is the end of the hook and no stub of it hangs from the bar.
+  assert.ok(op.a.x <= 251 && op.b.x >= 349 && op.b.x <= 355, `cut from x=${op.a.x} to x=${op.b.x}`)
+  assert.ok(op.a.y >= 560 && op.a.y < 600 && op.b.y >= 560 && op.b.y < 600, `cut from y=${op.a.y} to y=${op.b.y}`)
 
   const merged = openLoop(two.contours[0], two.contours[op.hole], op.a, op.b, op.gap)
   const drawn = merged.points.map((point) => ({ x: point.dx ?? point.x, y: point.dy ?? point.y }))
