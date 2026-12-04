@@ -668,14 +668,25 @@ function endOf(glyph, list, atStart) {
   const corners = contour.features.filter((feature) => feature.kind === 'corner' &&
     height(feature.point) <= radius * CAP_DEPTH && Math.abs(lateral(feature.point)) <= radius * CAP_WIDTH &&
     along(feature.arc) <= radius * (CAP_WIDTH + CAP_DEPTH) * 1.5)
-  return { glyph, contour, contourIndex: apex.contour, apex, radius, height, lateral, corners }
+  return { glyph, contour, contourIndex: apex.contour, apex, radius, direction, height, lateral, along, corners }
 }
 
 // The point of an end's outline at a height on one side (sign of lateral):
 // the crossing nearest the apex along the outline. null past the end's reach.
 function atHeight(end, target, side) {
-  if (target <= 0) return end.apex.arc
   const { contour } = end
+  // At the very end: the outermost point of the end on that side (the
+  // corner of a square end; next to the apex of a round one).
+  if (target <= end.radius * 0.1) {
+    let best = null
+    contour.points.forEach((point, index) => {
+      const lateral = end.lateral(point)
+      if (end.height(point) > end.radius * 0.1 || Math.sign(lateral) !== side || Math.abs(lateral) > end.radius * 1.6) return
+      if (end.along(contour.cum[index]) > end.radius * (CAP_WIDTH + CAP_DEPTH)) return
+      if (!best || Math.abs(lateral) > best.lateral) best = { arc: contour.cum[index], lateral: Math.abs(lateral) }
+    })
+    return best ? best.arc : end.apex.arc
+  }
   const points = contour.points
   const count = points.length
   let best = null
@@ -708,18 +719,38 @@ function signedOffset(from, to, total) {
 // Pairs for one end of a stroke of each glyph: [{ cornered, round }] arcs,
 // cornered on the end that has corners. null when both ends have corners
 // (the corner matching pairs them).
-// Whether an end is round: no convex corner within `reach` of its apex (a
-// hairline serif lies beyond a few widths of its own thin stroke, so the
-// reach is taken from the wider of the two strokes). The crotch where a
-// stroke leaves another is concave and does not count.
+// Whether an end is plain (round, square or cut): no convex corner near its
+// apex that sticks out past the sides of the stroke. A hairline serif lies
+// beyond a few widths of its own thin stroke, so `reach` is taken from the
+// wider of the two strokes. The crotch where a stroke leaves another is
+// concave and does not count.
+const SPUR = 1.35
+function isPlain(end, reach) {
+  return !end.contour.features.some((feature) => feature.kind === 'corner' && feature.convex &&
+    Math.hypot(feature.point.x - end.apex.point.x, feature.point.y - end.apex.point.y) <= reach &&
+    Math.abs(end.lateral(feature.point)) > end.radius * SPUR)
+}
+
+// Whether an end has a serif: corners out past the sides of the stroke.
+function hasSpurs(end) {
+  return end.corners.some((corner) => Math.abs(end.lateral(corner.point)) > end.radius * SPUR)
+}
+
+// Whether an end has no convex corner at all near its apex (round).
 function isRound(end, reach) {
   return !end.contour.features.some((feature) => feature.kind === 'corner' && feature.convex &&
     Math.hypot(feature.point.x - end.apex.point.x, feature.point.y - end.apex.point.y) <= reach)
 }
 
+// The serif is laid on a round end whichever way the stroke runs, and on a
+// square or cut end only at the end of an upright stem (stems of i, l, n, k):
+// along curved and level strokes (terminals of c, j, ?, the arms of ]) the
+// corners of either are better left to the corner matching.
 function capPairs(cornered, round, scale) {
-  if (!cornered.corners.length) return null
-  if (!isRound(round, Math.max(round.radius, cornered.radius * scale) * CAP_WIDTH)) return null
+  if (!hasSpurs(cornered)) return null
+  const reach = Math.max(round.radius, cornered.radius * scale) * CAP_WIDTH
+  const upright = Math.abs(cornered.direction.y) >= 0.9 && Math.abs(round.direction.y) >= 0.9
+  if (!isRound(round, reach) && !(upright && isPlain(round, reach))) return null
   const pairs = [{ cornered: cornered.apex.arc, round: round.apex.arc }]
   const total = round.contour.total
   const gap = total * CAP_GAP
@@ -769,10 +800,14 @@ function capAnchors(fromGlyph, toGlyph, match) {
       const otherAtStart = partner.index <= otherLast - partner.index
       if (!endsFreely(toGlyph, other.branch, otherAtStart)) continue
       if (Math.min(partner.index, otherLast - partner.index) > otherNear) continue
+      // Strokes only: a dot (a stub or a point of centre line) is a blob,
+      // not a stroke with ends.
+      if (list.branch.length < list.branch.radius * 3 || other.branch.length < other.branch.radius * 3) continue
       const own = endOf(fromGlyph, list, atStart)
       const theirs = endOf(toGlyph, other, otherAtStart)
       if (!own || !theirs) continue
-      const fromCornered = own.corners.length >= theirs.corners.length
+      // The end with the serif is projected onto the plain one.
+      const fromCornered = hasSpurs(own) && !hasSpurs(theirs)
       const pairs = fromCornered ? capPairs(own, theirs, scale) : capPairs(theirs, own, 1 / scale)
       if (!pairs) continue
       for (const pair of pairs) {
