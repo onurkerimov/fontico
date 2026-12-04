@@ -563,7 +563,7 @@ function slotShares(mode, x, y, z = 0) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: bg fg a b mix [text text2 overlay focus align alignby], then with three fonts
+// URL: [bg fg] a b mix [text text2 overlay focus align alignby], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
 // fonts=4 a2 b2 mix2, with eight fonts=8 a2 b2 az bz a2z b2z mix2 mix3.
 // A slot is a family id with an optional style: a=inter, a2=inter:700,
@@ -577,8 +577,11 @@ function slotShares(mode, x, y, z = 0) {
 // the ones without a partner shrink to nothing (see pairTextLines).
 function encodeState({ palette, mode, picks, customText, customText2 = '', textPairing = 'order', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
   const params = new URLSearchParams()
-  params.set('bg', toHex(palette.bg).slice(1))
-  params.set('fg', toHex(palette.text).slice(1))
+  // The colours only when they are not the default ones.
+  if (toHex(palette.bg) !== toHex(defaultPalette.bg) || toHex(palette.text) !== toHex(defaultPalette.text)) {
+    params.set('bg', toHex(palette.bg).slice(1))
+    params.set('fg', toHex(palette.text).slice(1))
+  }
   params.set('a', picks.A)
   params.set('b', picks.B)
   if (decodeCustomText(customText)) params.set('text', decodeCustomText(customText))
@@ -688,7 +691,7 @@ function decodeState(previous = null, search = window.location.search) {
           bgLuminance: 0,
           textLuminance: 0
         }
-      : previous?.palette ?? defaultState.palette,
+      : defaultState.palette,
     mode,
     picks,
     customText: decodeCustomText(params.get('text')),
