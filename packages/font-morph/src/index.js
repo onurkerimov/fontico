@@ -1841,7 +1841,35 @@ function sliceOutline(d, from, to) {
 // charB: the character the second font draws when it is not the first font's
 // (`char` in fontA morphs into `charB` in fontB). Left out, or the same
 // character, it is the one-character build, unchanged.
+// A synthetic slant (slantFont) is a shear of the upright font. Slanted fonts
+// are paired upright and the shear is put back on their masters afterwards,
+// so a slanted stem pairs with an upright one the way two upright stems do
+// (the centre lines are laid over each other by offset and scale only, and
+// the top of a slanted stem sits a fifth of the height to the side).
+const shearOf = (font) => (font?.slantOf && font.slant ? Math.tan((font.slant * Math.PI) / 180) : 0)
+const uprightFont = (font) => (shearOf(font) ? font.slantOf : font)
+
+// The masters of the slanted fonts sheared as slantFont shears the outline
+// (y down, baseline at 0). A new object: results are cached and shared.
+function reslant(result, fonts) {
+  if (!result?.contours) return result
+  const shears = fonts.map(shearOf)
+  if (!shears.some(Boolean)) return result
+  return {
+    ...result,
+    contours: result.contours.map((contour) => ({
+      ...contour,
+      masters: contour.masters.map((pieces, index) => (shears[index]
+        ? pieces.map((piece) => piece.map((value, k) => (k % 2 === 0 ? value - piece[k + 1] * shears[index] : value)))
+        : pieces))
+    }))
+  }
+}
+
 export function buildGlyphMasters(fontA, fontB, charA, options = {}, charB = charA) {
+  if (shearOf(fontA) || shearOf(fontB)) {
+    return reslant(buildGlyphMasters(uprightFont(fontA), uprightFont(fontB), charA, options, charB), [fontA, fontB])
+  }
   const char = charB === charA ? charA : [charA, charB]
   const result = buildGlyphMastersOnce(fontA, fontB, char, options)
   if (!result?.contours.length) return result
@@ -1855,6 +1883,7 @@ export function buildGlyphMasters(fontA, fontB, charA, options = {}, charB = cha
 }
 
 export function buildGlyphMastersGrid(fonts, char, options = {}) {
+  if (fonts.some(shearOf)) return reslant(buildGlyphMastersGrid(fonts.map(uprightFont), char, options), fonts)
   let result = buildGlyphMastersGridOnce(fonts, char, options)
   if (!result?.contours.length || Number.isInteger(options.gridReference)) return result
   const paths = ownOutlines(fonts, char, options.unitsPerEm ?? 1000)

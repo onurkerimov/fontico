@@ -631,17 +631,31 @@ function endsFreely(glyph, branch, atStart) {
     (distance(spur.start) <= distance(spur.end) ? spur.terminalEnd : spur.terminalStart))
 }
 
-function endOf(glyph, list, atStart) {
+// heading: the direction to use instead of the centre line's own.
+function endOf(glyph, list, atStart, heading = null) {
   const samples = list.samples
   const last = samples.length - 1
   const radius = list.branch.radius
   // The stroke's own direction a little way back from the end: the centre
   // line may curl into a flag serif at the very end.
   const step = samples[1] ? samples[1].s - samples[0].s : 1
-  const back = Math.min(Math.floor(last / 2), Math.round((radius * 2.5) / Math.max(step, 1e-9)))
-  const axis = samples[atStart ? back : last - back]
+  const first = Math.min(Math.floor(last / 2), Math.round((radius * 2.5) / Math.max(step, 1e-9)))
+  const at = (offset) => samples[atStart ? Math.min(offset, last) : Math.max(last - offset, 0)]
+  const heads = (offset) => {
+    const near = at(offset)
+    const far = at(offset * 2)
+    return near.tangent.x * far.tangent.x + near.tangent.y * far.tangent.y >= 0.97
+  }
+  // Straight: the stroke heads the same way twice as far back (a stem or a
+  // diagonal arm, not the curve of a terminal).
+  const straight = heads(first)
+  // Where the centre line curls into a serif at the end (up an arm, then
+  // along the serif to its tip), the stroke's direction is taken from
+  // further back, where it runs straight.
+  const back = first
+  const axis = at(back)
   const sign = atStart ? -1 : 1
-  const direction = { x: axis.tangent.x * sign, y: axis.tangent.y * sign }
+  const direction = heading ?? { x: axis.tangent.x * sign, y: axis.tangent.y * sign }
   const tip = { point: axis.point }
   const apex = castRay(glyph, axis.point, direction, radius * 7 + (glyph.size || 1) * 0.05)
   if (!apex) return null
@@ -668,7 +682,7 @@ function endOf(glyph, list, atStart) {
   const corners = contour.features.filter((feature) => feature.kind === 'corner' &&
     height(feature.point) <= radius * CAP_DEPTH && Math.abs(lateral(feature.point)) <= radius * CAP_WIDTH &&
     along(feature.arc) <= radius * (CAP_WIDTH + CAP_DEPTH) * 1.5)
-  return { glyph, contour, contourIndex: apex.contour, apex, radius, direction, height, lateral, along, corners }
+  return { glyph, contour, contourIndex: apex.contour, apex, radius, direction, straight, height, lateral, along, corners }
 }
 
 // The point of an end's outline at a height on one side (sign of lateral):
@@ -743,13 +757,16 @@ function isRound(end, reach) {
 }
 
 // The serif is laid on a round end whichever way the stroke runs, and on a
-// square or cut end only at the end of an upright stem (stems of i, l, n, k):
-// along curved and level strokes (terminals of c, j, ?, the arms of ]) the
-// corners of either are better left to the corner matching.
+// square or cut end only at the end of a straight stroke that is upright or
+// slanted (stems of i, l, n; the arms of k, v, y): along curved and level
+// strokes (terminals of c, j, ?, the arms of ]) the corners of either are
+// better left to the corner matching.
 function capPairs(cornered, round, scale) {
   if (!hasSpurs(cornered)) return null
   const reach = Math.max(round.radius, cornered.radius * scale) * CAP_WIDTH
-  const upright = Math.abs(cornered.direction.y) >= 0.9 && Math.abs(round.direction.y) >= 0.9
+  // (The serif's own centre line may curl into the serif; only the plain end
+  // has to be straight.)
+  const upright = round.straight && Math.abs(cornered.direction.y) >= 0.6 && Math.abs(round.direction.y) >= 0.6
   if (!isRound(round, reach) && !(upright && isPlain(round, reach))) return null
   const pairs = [{ cornered: cornered.apex.arc, round: round.apex.arc }]
   const total = round.contour.total
@@ -803,9 +820,18 @@ function capAnchors(fromGlyph, toGlyph, match) {
       // Strokes only: a dot (a stub or a point of centre line) is a blob,
       // not a stroke with ends.
       if (list.branch.length < list.branch.radius * 3 || other.branch.length < other.branch.radius * 3) continue
-      const own = endOf(fromGlyph, list, atStart)
-      const theirs = endOf(toGlyph, other, otherAtStart)
+      let own = endOf(fromGlyph, list, atStart)
+      let theirs = endOf(toGlyph, other, otherAtStart)
       if (!own || !theirs) continue
+      // A serif's centre line may turn along the serif at the very end (up a
+      // diagonal arm, then level to the serif's tip as its own short branch):
+      // seen from there the end points the wrong way. Such a short branch
+      // heads where its plain partner does.
+      const short = (entry) => entry.branch.length <= entry.branch.radius * CAP_WIDTH
+      if (own.direction.x * theirs.direction.x + own.direction.y * theirs.direction.y < Math.cos(Math.PI * 20 / 180)) {
+        if (short(other) && own.straight && !hasSpurs(own)) theirs = endOf(toGlyph, other, otherAtStart, own.direction) ?? theirs
+        else if (short(list) && theirs.straight && !hasSpurs(theirs)) own = endOf(fromGlyph, list, atStart, theirs.direction) ?? own
+      }
       // The end with the serif is projected onto the plain one.
       const fromCornered = hasSpurs(own) && !hasSpurs(theirs)
       const pairs = fromCornered ? capPairs(own, theirs, scale) : capPairs(theirs, own, 1 / scale)

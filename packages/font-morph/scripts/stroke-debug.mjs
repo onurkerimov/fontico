@@ -10,7 +10,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { parseFont, textPath, buildTextInterpolator } from '../src/index.js'
+import { parseFont, instanceFont, textPath, buildTextInterpolator } from '../src/index.js'
+import { loadFontSpec } from './font-spec.mjs'
 import { loadPlaywright } from './playwright.mjs'
 
 const args = {}
@@ -19,10 +20,8 @@ for (let i = 0; i < argv.length; i += 2) args[argv[i].slice(2)] = argv[i + 1]
 const fontsDir = args.fonts ?? process.env.FONTICO_FONTS ?? path.join(os.homedir(), '.cache', 'fontico-fonts')
 const ids = args.ids.split(',')
 const char = args.char ?? 'a'
-const fonts = ids.map((id) => {
-  const bytes = fs.readFileSync(path.join(fontsDir, `${id}.ttf`))
-  return parseFont(bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength))
-})
+// Fonts as the app's slots name them (inter:700, inter:i, inter:o).
+const fonts = ids.map((id) => loadFontSpec(fontsDir, id, { parseFont, instanceFont }))
 const texts = fonts.map((font) => textPath(font, char))
 const alignCodes = { xo: 'xOffset', yo: 'yOffset', xs: 'xScale', ys: 'yScale' }
 const align = args.align ? Object.fromEntries(args.align.split('-').map((code) => [alignCodes[code], true])) : null

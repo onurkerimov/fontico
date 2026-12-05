@@ -1730,18 +1730,21 @@ export function markUnmatchedStrokes(fromGlyph, toGlyph) {
 // under a closed top): only a stub, up to this share of the loop's centre
 // line, is given to the stroke behind the cut.
 const STUB_SHARE = 0.35
+// What a cut that lies along the stroke end it mirrors (within 30 degrees),
+// instead of across it, costs: as much as being this share of the glyph's
+// size further off.
+const ACROSS_COST = 0.25
+// A turn of the centre line this sharp (radians, over a stroke width and a
+// half each way) is a corner of the loop.
+const CORNER_TURN = 1.1
+// How far ahead of the cut such a corner is looked for, in half stroke widths.
+const CORNER_REACH = 3.5
 function cutAtJunction(glyph, other, hole, best, candidates, tips, gap) {
   const skeleton = glyph.skeleton
   if (!skeleton) return best
   const size = glyph.size || 1
   const middleOf = (candidate) => ({ x: (candidate.a.x + candidate.b.x) / 2, y: (candidate.a.y + candidate.b.y) / 2 })
   const cut = middleOf(best)
-  for (const tip of tips) {
-    if (tip === best.tip) continue
-    const target = mapBetweenFrames(tip.point, other.frame, glyph.frame)
-    if (Math.hypot(target.x - cut.x, target.y - cut.y) / size < 0.25) return best
-  }
-
   const locate = (point) => {
     let found = null
     for (const branch of skeleton.branches) {
@@ -1764,18 +1767,105 @@ function cutAtJunction(glyph, other, hole, best, candidates, tips, gap) {
   const heading = ((after.x - before.x) * best.tip.direction.x + (after.y - before.y) * best.tip.direction.y) / length
   if (Math.abs(heading) < 0.3) return best
   const forward = heading > 0
-  const end = forward ? last : 0
-  // Only to where other strokes meet this one: a centre line that ends free
-  // there is no arm of a loop, and a ring on its own has no junction at all
-  // (its centre line merely starts and stops somewhere).
-  const meets = (point) => Math.hypot(point.x - branch.points[end].x, point.y - branch.points[end].y) < skeleton.cell * 3
-  if (!skeleton.branches.some((candidate) => candidate !== branch && (meets(candidate.start) || meets(candidate.end)))) return best
-  // Up to the junction, with room for the gap the cut is held open by: across
-  // this arm where it leaves the junction (the candidates beyond lie on the
-  // centre lines of the strokes it meets there).
+  const step = forward ? 1 : -1
+  // The arm ahead ends where the centre line turns a corner (the eye of an
+  // "e" where its arc comes down onto the bar: no stroke leaves there, but
+  // the arc ends and the bar begins) or, failing that, at the junction the
+  // centre line runs into.
+  const span = Math.max(3, Math.round((branch.radius * 1.5) / Math.max(skeleton.cell, 1e-9)))
+  const turnAt = (index) => {
+    const a = branch.points[index - span]
+    const b = branch.points[index]
+    const c = branch.points[index + span]
+    if (!a || !c) return 0
+    const u = Math.hypot(b.x - a.x, b.y - a.y)
+    const v = Math.hypot(c.x - b.x, c.y - b.y)
+    if (!(u > 0) || !(v > 0)) return 0
+    return Math.acos(Math.max(-1, Math.min(1, ((b.x - a.x) * (c.x - b.x) + (b.y - a.y) * (c.y - b.y)) / (u * v))))
+  }
+  let end = forward ? last : 0
+  let corner = false
+  for (let index = at.index + step * span; index > 0 && index < last; index += step) {
+    if (turnAt(index) < CORNER_TURN) continue
+    // The sharpest point of the turn.
+    while (index + step > 0 && index + step < last && turnAt(index + step) > turnAt(index)) index += step
+    end = index
+    corner = true
+    break
+  }
+  if (!corner) {
+    // Only to where other strokes meet this one: a centre line that ends
+    // free there is no arm of a loop, and a ring on its own has no junction
+    // at all (its centre line merely starts and stops somewhere).
+    const meets = (point) => Math.hypot(point.x - branch.points[end].x, point.y - branch.points[end].y) < skeleton.cell * 3
+    if (!skeleton.branches.some((candidate) => candidate !== branch && (meets(candidate.start) || meets(candidate.end)))) return best
+  }
+  // A second free end of the other glyph that lands on this arm is the
+  // stroke the arm becomes. (One that lands beyond it, the middle arm of an
+  // "E" on the bar of an "e", is the end of the stroke there.)
+  const onArm = (index) => (forward ? index > at.index && index < end : index < at.index && index > end)
+  for (const tip of tips) {
+    if (tip === best.tip) continue
+    const target = mapBetweenFrames(tip.point, other.frame, glyph.frame)
+    if (Math.hypot(target.x - cut.x, target.y - cut.y) / size >= 0.25) continue
+    const where = locate(target)
+    if (where.branch === branch && onArm(where.index)) return best
+  }
+  // A corner is where the arm ends only when the other glyph ends the stroke
+  // beyond it there as well (the middle arm of the "E" on the bar): without
+  // such an end the centre line merely bends, and the stroke runs on round
+  // the bend (the apex of a "4" over a stem that stops short).
+  if (corner) {
+    const beyondCorner = (index) => (forward ? index >= end : index <= end)
+    const ends = tips.some((tip) => {
+      if (tip === best.tip) return false
+      const target = mapBetweenFrames(tip.point, other.frame, glyph.frame)
+      if (Math.hypot(target.x - branch.points[end].x, target.y - branch.points[end].y) / size >= 0.25) return false
+      const where = locate(target)
+      return where.branch === branch && beyondCorner(where.index)
+    })
+    if (!ends) return best
+    // And only a corner close ahead, where what is left of the arm is a
+    // stub: further off the arm is a stroke of its own that the other glyph
+    // may simply not have (the stem of a "4" above a top left open).
+    if (Math.abs(branch.along[end] - branch.along[at.index]) > branch.radius * CORNER_REACH) return best
+  }
+  // Up to there, with room for the gap the cut is held open by: across this
+  // arm where it ends (the candidates beyond lie on the centre lines of the
+  // strokes it meets).
   const clear = gap / 2
   const room = Math.abs(branch.along[end] - branch.along[at.index]) - clear
   if (room < gap || room > branch.length * STUB_SHARE) return best
+
+  if (corner) {
+    // Across the end of the arm, in line with the stroke it turns into: from
+    // the counter's own corner there, back along that stroke's direction, to
+    // the outline. (The nearest outline from that corner is the other
+    // stroke's far side.)
+    const beyond = branch.points[Math.max(0, Math.min(last, end + step * span))]
+    const along = Math.hypot(beyond.x - branch.points[end].x, beyond.y - branch.points[end].y)
+    const b = nearestOnPolyline(hole.contour.points, branch.points[end]).point
+    if (along > 0) {
+      const ray = { x: -(beyond.x - branch.points[end].x) / along, y: -(beyond.y - branch.points[end].y) / along }
+      let hit = null
+      glyph.contours.forEach((contour, index) => {
+        if (contour.hole || contour.points.length < 3 || !(contour.total > gap * 6)) return
+        const points = contour.points
+        for (let k = 0; k < points.length; k += 1) {
+          const p = points[k]
+          const q = points[(k + 1) % points.length]
+          const ex = q.x - p.x
+          const ey = q.y - p.y
+          const den = ray.x * ey - ray.y * ex
+          if (Math.abs(den) < 1e-12) continue
+          const t = ((p.x - b.x) * ey - (p.y - b.y) * ex) / den
+          const u = ((p.x - b.x) * ray.y - (p.y - b.y) * ray.x) / den
+          if (t > 1e-6 && u >= 0 && u <= 1 && (!hit || t < hit.thickness)) hit = { outer: index, a: { x: b.x + ray.x * t, y: b.y + ray.y * t }, thickness: t }
+        }
+      })
+      if (hit && hit.thickness < branch.radius * 4) return { ...best, ...hit, b }
+    }
+  }
 
   // How far apart the candidates lie along the counter.
   const spacing = hole.contour.total / Math.max(candidates.length, 1)
@@ -1837,7 +1927,14 @@ function planUnmatchedHole(side, glyph, other, hole) {
           (candidate.a.y + candidate.b.y) / 2 - target.y
         ) / size
         if (reach > 0.25) continue
-        const cost = reach + (1.5 * candidate.thickness) / size
+        // The cut ends a stroke that runs along the loop: one whose end
+        // meets the loop from the side (the top of the stem of an "r" under
+        // the bowl of an "R") is not the stroke the loop opens into.
+        const width = Math.hypot(candidate.a.x - candidate.b.x, candidate.a.y - candidate.b.y)
+        const along = width > 0
+          ? Math.abs((candidate.a.x - candidate.b.x) * tip.direction.y - (candidate.a.y - candidate.b.y) * tip.direction.x) / width
+          : 1
+        const cost = reach + (1.5 * candidate.thickness) / size + (along < 0.5 ? ACROSS_COST : 0)
         if (!best || cost < best.cost) best = { cost, tip, ...candidate }
       }
     }
