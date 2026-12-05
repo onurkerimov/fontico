@@ -682,8 +682,23 @@ function spursAt(glyph, branch, atStart) {
   const reach = branch.radius * 1.5 + (glyph.skeleton.cell ?? 0) * 2
   const distance = (end) => Math.hypot(end.x - point.x, end.y - point.y)
   const spurs = glyph.skeleton.branches.filter((other) => other !== branch && Math.min(distance(other.start), distance(other.end)) <= reach)
-  // A spur ends freely at its far end, and is the shorter of the two.
-  const free = (spur) => !spur.closed && spur.length < branch.length && (distance(spur.start) <= distance(spur.end) ? spur.terminalEnd : spur.terminalStart)
+  // The way the stroke heads into the fork, over its last two widths.
+  const points = atStart ? branch.points : [...branch.points].reverse()
+  const inner = points.find((candidate) => Math.hypot(candidate.x - point.x, candidate.y - point.y) >= branch.radius * 2) ?? points[points.length - 1]
+  const length = Math.hypot(point.x - inner.x, point.y - inner.y) || 1
+  const heading = { x: (point.x - inner.x) / length, y: (point.y - inner.y) / length }
+  // A spur ends freely at its far end, is the shorter of the two, and leaves
+  // to the side: one that heads on the way the stroke was going (within 45
+  // degrees) is the stroke itself carrying on past a crossing (the stem of
+  // a "t" above its bar), not a serif.
+  const free = (spur) => {
+    if (spur.closed || spur.length >= branch.length) return false
+    const near = distance(spur.start) <= distance(spur.end)
+    if (!(near ? spur.terminalEnd : spur.terminalStart)) return false
+    const tip = near ? spur.end : spur.start
+    const reachOut = Math.hypot(tip.x - point.x, tip.y - point.y) || 1
+    return ((tip.x - point.x) * heading.x + (tip.y - point.y) * heading.y) / reachOut < Math.SQRT1_2
+  }
   return spurs.length && spurs.every(free) ? spurs : null
 }
 
@@ -1165,20 +1180,43 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
   if (!otherRoot) return null
   const otherDirection = { x: directionNorm.x * otherGlyph.frame.sx, y: directionNorm.y * otherGlyph.frame.sy }
   const length = Math.hypot(otherDirection.x, otherDirection.y) || 1
-  const unit = { x: otherDirection.x / length, y: otherDirection.y / length }
+  let unit = { x: otherDirection.x / length, y: otherDirection.y / length }
+  let origin = otherRoot
   // Only the outline this one is paired with can take it.
   const partner = partnerOf.get(contourIndex)
   if (partner === undefined) return null
-  const target = castRay(otherGlyph, otherRoot.point, unit, otherRoot.r * 2.5, partner) ??
-    nearestOutlinePoint(otherGlyph, { x: otherRoot.point.x + unit.x * otherRoot.r, y: otherRoot.point.y + unit.y * otherRoot.r }, partner)
+  // Where the stroke the tail grows from stops in the other glyph (within a
+  // stroke width or so of a free end of it), the tail is that stroke going
+  // on past its end: the arch of a two-storey "a" over the stem of a
+  // one-storey one. It is laid on the end itself, where the stroke's own
+  // axis leaves the ink, whichever way the tail heads after that; laid on
+  // the side of the stroke it heads to, it would swell out of that side
+  // instead of growing out of the end.
+  const otherList = otherLists.find((entry) => entry.branch.id === otherRoot.branch)
+  const otherLast = otherList.samples.length - 1
+  const reach = otherList.branch.radius * 2.5
+  const endIndex = !tail.matched ? -1
+    : otherList.branch.terminalStart && otherRoot.s <= reach ? 0
+      : otherList.branch.terminalEnd && otherList.samples[otherLast].s - otherRoot.s <= reach ? otherLast : -1
+  const atEnd = endIndex >= 0
+  if (atEnd && otherLast > 0) {
+    const step = Math.max(otherList.samples[1].s - otherList.samples[0].s, 1e-9)
+    const back = Math.max(1, Math.min(otherLast, Math.round((otherList.branch.radius * 2) / step)))
+    const tipSample = otherList.samples[endIndex]
+    const inner = otherList.samples[endIndex === 0 ? back : otherLast - back]
+    const along = Math.hypot(tipSample.point.x - inner.point.x, tipSample.point.y - inner.point.y)
+    if (along > 1e-9) {
+      origin = tipSample
+      unit = { x: (tipSample.point.x - inner.point.x) / along, y: (tipSample.point.y - inner.point.y) / along }
+    }
+  }
+  const target = castRay(otherGlyph, origin.point, unit, origin.r * 2.5 + (otherGlyph.size || 1) * 0.02, partner) ??
+    nearestOutlinePoint(otherGlyph, { x: origin.point.x + unit.x * origin.r, y: origin.point.y + unit.y * origin.r }, partner)
   if (!target) return null
   const otherContour = otherGlyph.contours[target.contour]
   // Width of the landing stretch: the cap of the other stroke when the tail
   // continues it past its end, otherwise a short stretch that makes the tail
   // taper as it retracts.
-  const otherList = otherLists.find((entry) => entry.branch.id === otherRoot.branch)
-  const otherLast = otherList.samples.length - 1
-  const atEnd = tail.matched && ((otherRoot.index <= 1 && otherList.branch.terminalStart) || (otherRoot.index >= otherLast - 1 && otherList.branch.terminalEnd))
   const half = Math.min(otherContour.total * 0.08, (atEnd || tail.cut ? 0.9 : 0.35) * Math.min(otherRoot.r, rootStation.r))
   const landing = [target.arc - half, target.arc, target.arc + half]
 

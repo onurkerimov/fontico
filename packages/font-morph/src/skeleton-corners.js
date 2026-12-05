@@ -3105,7 +3105,7 @@ function pinchAnchors(from, to, pairs, anchors, fromSize, toSize) {
   for (const { own, other, ownKey, otherKey, ownSize, otherSize } of sides) {
     const paired = new Map(pairs.map((pair) => [pair[ownKey], pair[otherKey]]))
     const twinOf = (features, total, size, index) => features.findIndex((candidate, k) => k !== index && candidate.kind === 'corner' &&
-      Math.hypot(candidate.point.x - features[index].point.x, candidate.point.y - features[index].point.y) < size * 0.03 &&
+      Math.hypot(candidate.point.x - features[index].point.x, candidate.point.y - features[index].point.y) < size * 0.004 &&
       arcDistance(candidate.arc, features[index].arc, total) > total * 0.05)
     own.features.forEach((feature, index) => {
       if (feature.kind !== 'corner' || paired.has(index)) return
