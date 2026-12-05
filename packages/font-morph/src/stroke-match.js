@@ -1192,7 +1192,7 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
   let first = rootSides.plus
   let second = rootSides.minus
   if (forwardOffset(first.arc, tipHit.arc, contour.total) > forwardOffset(first.arc, second.arc, contour.total)) [first, second] = [second, first]
-  const stretchLength = forwardOffset(first.arc, second.arc, contour.total)
+  let stretchLength = forwardOffset(first.arc, second.arc, contour.total)
   if (!(stretchLength > 0) || stretchLength > contour.total * 0.6) return null
 
   // Where it goes on the other glyph.
@@ -1326,6 +1326,38 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
       before = Math.max(half, reachDown(-1, common).offset)
       after = Math.max(half, reachDown(1, common).offset)
     }
+  }
+  if ((atEnd || cornerEnd) && before > half && after > half) {
+    // A side of the tail that leaves the glyph in a crotch (the underside of
+    // the arch of an "a" where it meets the bowl), landing on a side of the
+    // stroke that ends in a crotch too (the bowl joining the stem just below
+    // its top): crotch on crotch. The root station stands a little way in
+    // from the junction, so without this the two crotches, a stroke width
+    // apart from where the sides are tied, pass each other as a kink.
+    const crotch = (features, total, from, sign, room) => {
+      let best = null
+      for (const feature of features) {
+        if (feature.kind !== 'corner' || feature.convex) continue
+        const away = sign > 0 ? forwardOffset(from, feature.arc, total) : forwardOffset(feature.arc, from, total)
+        if (away <= room && (!best || away < best.away)) best = { arc: feature.arc, away }
+      }
+      return best
+    }
+    const ownRoom = rootStation.r * 3
+    const otherRoom = otherRoot.r
+    const ownFirst = crotch(contour.features, contour.total, first.arc, -1, ownRoom)
+    const otherFirst = crotch(otherContour.features, otherContour.total, target.arc - before, -1, otherRoom)
+    if (ownFirst && otherFirst) {
+      first = { ...first, arc: ownFirst.arc }
+      before += otherFirst.away
+    }
+    const ownSecond = crotch(contour.features, contour.total, second.arc, 1, ownRoom)
+    const otherSecond = crotch(otherContour.features, otherContour.total, target.arc + after, 1, otherRoom)
+    if (ownSecond && otherSecond) {
+      second = { ...second, arc: ownSecond.arc }
+      after += otherSecond.away
+    }
+    stretchLength = forwardOffset(first.arc, second.arc, contour.total)
   }
   const landing = [target.arc - before, target.arc, target.arc + after]
   // The end of the tail on the end of the stroke it goes on from. Where the

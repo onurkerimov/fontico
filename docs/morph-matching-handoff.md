@@ -5,21 +5,9 @@ server (`pnpm dev`, port 5174 in these links; the root script runs `apps/main`).
 
 ## State of the repo
 
-- `main` is 2 commits ahead of `origin/main` (not pushed, not deployed):
-  - `d475c50` fix: zero-length curves no longer stand in for the next curve
-  - `d2731d9` feat: one stroke-end model instead of serif gates
-- Staged but **not committed** (in `stroke-match.js` and `skeleton-corners.js`):
-  - the `t` fix (a spur that carries on in the stroke's own direction, within
-    45°, is the stroke continuing past a crossing, not a serif; `spursAt`)
-  - a first "tail lands on the stroke's end" rule in `tailAnchors` (the a; only
-    partly works, see below)
-  - pinch anchors tolerance tightened from 3% to 0.4% of the glyph size
-  Tests pass (122/122) with these.
-- Unapplied experiment for the a: `/tmp/fm-b/tail-sides-experiment.patch`
-  (92 lines, `tailAnchors` only). `/tmp` may be cleared by a reboot; copy it
-  somewhere if you want to keep it.
-
-Production (`https://fontico.keri.mov`) has neither of the two local commits.
+- Working tree, **not committed**: the lowercase-a work in `stroke-match.js`
+  (`tailAnchors`, `pairLandmarks`, `tailEndStation`) and its regression test
+  in `test/stroke-match.test.js`; see task 1. Tests pass (123/123).
 
 ## How the engine pairs two glyphs (short map)
 
@@ -56,12 +44,12 @@ from the stem on top), the arch must **grow out of the stem top along its own
 length**, like a plant or a snake (analogy only, no organic animation): at full
 stroke thickness from the start, evenly over the morph (about half grown at
 50%), with no flap, plate, blob or fold, in both directions and in 3/4-font
-grids. It currently grows by scaling or swells out of the wrong place.
+grids. Before this work it grew by scaling or swelled out of the wrong place.
 
 The 0% / 100% masters are faithful (they overlay the fonts' own glyphs
 exactly); these are morph-path failures.
 
-| Pair | Link | Problem | Cause found |
+| Pair | Link | Problem (before the fix) | Cause found |
 |---|---|---|---|
 | Momo Trust Sans → Brawler | http://localhost:5174/?a=momo-trust-sans:o&b=brawler&text=a&mix=76 | Arch grows as a thin flap / flat plate at the stem top, 50–75% | The tail lands only on the stem's flat top edge: both sides of the arch start on one line, so it starts at zero thickness |
 | Fredoka → Noto Serif Khmer | http://localhost:5174/?a=fredoka:o&b=noto-serif-khmer&text=a&mix=69 (also mix=100) | Arch stays a tiny hook until late, then appears quickly | Same as above: length grows linearly but thickness with it, so area grows ~quadratically |
@@ -71,18 +59,69 @@ exactly); these are morph-path failures.
 Also test: fredoka → inter, fredoka → merriweather, roboto → fredoka,
 cormorant-upright → roboto, and at least one geometric or italic single-storey a.
 
-What works (from the experiment patch): lay the arch's **tip on the stem's end**
-and its **two sides on the stem's two sides a stroke width or two down from the
-end, proportionally along the arch**. The arch then starts short but already
-thick. On Fredoka → Khmer that gives even, thick growth (a small nick at 30%).
-Still broken with it:
-- Momo → Brawler: a white notch / fold near the top at 30–50% (suspected:
-  Brawler's arch tip has its own terminal corners forced onto the middle of
-  Momo's flat top; not confirmed).
-- Lepcha → Cormorant: unchanged (needs the arch's root paired to the stem,
-  not the foot; the experiment's "corner as end" part, treating a sharp convex
-  corner ahead of the root as the stroke's end, makes Cormorant → Roboto land
-  right but adds a fold sliver at 15–30%).
+### What was done (uncommitted, `stroke-match.js`, `tailAnchors`)
+
+One rule: **a tail that goes on past the end of a stroke lands on that stroke's
+top, not on its end face.**
+
+1. *Sides on sides.* The two sides of the arch where it leaves the stem land
+   on the stem's two sides, equally far down (up to two stroke half-widths,
+   `reachDown` / `common`, and no further than the stem runs free). The stem
+   top itself is then the arch at its shortest, already as thick as the stroke.
+2. *End on end.* The arch's end maps to the stem's end landmark by landmark
+   (`pairLandmarks`, shared with `endAnchors`; `tailEndStation` finds the
+   arch's last plain station), so a terminal starts as a small copy of itself.
+3. *Turned-back parts are squeezed.* Where the arch heads more than 120° away
+   from the way the stem runs into its end, that part starts as a tiny copy of
+   itself in one point of the stem's end (the landmark or corner it turns
+   towards, `squeeze`). Laid along the end it would have to turn over while
+   growing, which a linear blend can only do by folding.
+4. *The stroke that is there.* When the stroke the root was matched to stops
+   at a junction within 2.5 r (Cormorant's stem runs on round the counter, the
+   root gets matched to the foot), the root is re-picked on the stroke the
+   tail actually grows from (`nearestSample`).
+5. *A corner can be the end.* A sharp convex corner ahead of the root (aside
+   ≤ 2 r, ahead ≤ 6 r) stands in for a centre-line end the stroke doesn't have
+   (`cornerEnd`: the stem top of a one-loop a).
+6. *Crotch on crotch.* If the arch's side leaves the glyph in a concave corner
+   (within 3 r outside the root station) and the stem side it lands on ends in
+   a concave corner too (within 1 r of where the walk down stopped), the two
+   corners pair and the tied stretch is extended to them. Without it the two
+   crotches sat a stroke width away from the tied points and passed each
+   other as a kink (Lepcha → Cormorant at 40–50%). Among the 33 pairs checked
+   it changes only the a of Lepcha → Cormorant and Cormorant → Roboto.
+
+Checked: tests 123/123; artifact sweep 365 → 361 folds (grid4 `a` 4 fold cells
+→ 0, nothing worse); all pairs of the table above plus fredoka → inter /
+merriweather, roboto → fredoka, cormorant-upright → roboto, mona-sans →
+rokkitt, poppins ↔ libre-baskerville, 4-font grid poppins / libre-baskerville
+/ fredoka / inter; Denk One → Unna byte-identical. Outside the a, the only
+outlines that changed against HEAD in the regression set are the `4` of
+share-tech → scheherazade-new, smooch-sans → bree-serif, athiti → quando and
+the `&` of cormorant-upright → roboto (all the same or better).
+
+Regression test: `a stroke going on past the end of a stem grows out of the
+stem top at full thickness` in `test/stroke-match.test.js` (a square stem with
+an arm going on from its top; fails on HEAD, where every tail anchor lands on
+the flat top and the arm is 30 units thick at 25% instead of 90 of 120). The
+squeeze, the root re-pick, the corner end and the crotch rule have no
+synthetic test; they are covered by the font pairs above only.
+
+### Still open for the a
+
+- **Squeezed terminals are tiny early on** (Momo → Brawler at 10–20%;
+  Cormorant → Roboto at 10%, where the copy also shows a hairline bow-tie):
+  the turned-back part is a uniformly scaled copy, so at 15% it is 15% of its
+  size while the rest of the arch is already at stroke thickness. This is the
+  two-master limit, not a matching error: a linear blend between "one point"
+  and "a terminal facing the other way" passes through small copies, and
+  anything that starts it larger has to rotate it, which folds. Needs
+  intermediate masters (or the arch cut into pieces that travel).
+- A square hook (an arm that turns down again, all right angles) still folds
+  at 25% as a synthetic shape: no end rule fires for it and it falls back to
+  the plain tip anchor. No real font case found.
+- The 4-font grid noto-sans-lepcha / cormorant-upright / fredoka / roboto has
+  2 fold cells of 81 on the a (same before and after the crotch rule).
 
 Known limit: with two linear masters the arch mid-morph is a shorter, tighter
 copy of itself; the tip does not travel along the final path. That would need
@@ -113,7 +152,7 @@ intermediate masters (or cutting the arch into pieces).
 ## Open task 4: folds
 
 - Artifact sweep fold count: 360 before the stroke-end model, 376 after it,
-  365 now. The excess is in the 4-font grid merge only: grid1 `&` (fold cells
+  365 at HEAD, 361 with the uncommitted a work. The excess is in the 4-font grid merge only: grid1 `&` (fold cells
   42 → 63, but the worst fold area fell from 7860 to 776) and grid2 `6`
   (27 → 35). The same glyphs as two-font pairs don't fold more. Skipping pinch
   anchors at loop-cut seams made it worse (424).

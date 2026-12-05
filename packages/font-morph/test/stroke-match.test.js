@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import { buildGlyphMasters, blendGlyphMasters } from '../src/index.js'
 import { analyzeGlyph, alignGlyphs } from '../src/skeleton-corners.js'
 import { decomposeStrokes, matchStrokes, strokeAnchors } from '../src/stroke-match.js'
+import { blendPieces, flatten, countCrossings } from '../scripts/artifact-metrics.js'
 
 const rect = (x1, y1, x2, y2) => [{ x: x1, y: y1 }, { x: x2, y: y1 }, { x: x2, y: y2 }, { x: x1, y: y2 }]
 const hole = (x1, y1, x2, y2) => [...rect(x1, y1, x2, y2)].reverse()
@@ -133,5 +134,66 @@ test('a slab grows out of the corners a plain stem ends in', () => {
       .find(({ b }) => Math.hypot(b.x - side.x, b.y - side.y) < 1)
     assert.ok(pair, `the slab's start at ${side.x} is anchored`)
     assert.ok(pair.a.x === side.x && pair.a.y > 870 && pair.a.y < 900, `on the stem's side just above its corner (${pair.a.x}, ${pair.a.y})`)
+  }
+})
+
+// A stem with a foot to the left, and the same with an arm going on from the
+// top of the stem to the left (the arch of a two-storey "a" over the stem of
+// a one-storey one, drawn square).
+const footStem = [
+  { x: 400, y: 100 }, { x: 520, y: 100 }, { x: 520, y: 900 }, { x: 120, y: 900 }, { x: 120, y: 780 }, { x: 400, y: 780 }
+]
+const armStem = [
+  { x: 120, y: 100 }, { x: 520, y: 100 }, { x: 520, y: 900 }, { x: 120, y: 900 }, { x: 120, y: 780 }, { x: 400, y: 780 },
+  { x: 400, y: 220 }, { x: 120, y: 220 }
+]
+
+test('a stroke going on past the end of a stem grows out of the stem top at full thickness', () => {
+  const from = glyph([footStem])
+  const to = glyph([armStem])
+  alignGlyphs(from, to, {})
+  const match = matchStrokes(from, to)
+  assert.equal(match.tails.to.length, 1, 'the arm is a tail')
+  const point = (contour, arc) => {
+    const s = ((arc % contour.total) + contour.total) % contour.total
+    const index = contour.cum.findLastIndex((value) => value <= s)
+    const a = contour.points[index % contour.points.length]
+    const b = contour.points[(index + 1) % contour.points.length]
+    const f = (s - contour.cum[index]) / (contour.cum[index + 1] - contour.cum[index] || 1)
+    return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }
+  }
+  const tail = strokeAnchors(from, to, match, [[0, 0]]).anchors
+    .filter((anchor) => anchor.kind === 'tail')
+    .map((anchor) => ({ a: point(from.contours[0], anchor.fromArc), b: point(to.contours[0], anchor.toArc) }))
+  const near = (p, q, reach = 2) => Math.hypot(p.x - q.x, p.y - q.y) < reach
+  // Where the arm leaves the stem lands on the stem's two sides, about a
+  // stroke width below its top (not on the flat top, where the arm would
+  // start with no thickness)...
+  for (const x of [400, 520]) {
+    assert.ok(tail.some(({ a }) => Math.abs(a.x - x) < 1 && a.y > 180 && a.y < 350), `an anchor on the stem's side at x = ${x}, below its top`)
+  }
+  // ...and the arm's end lands on the stem's end, corner on corner.
+  assert.ok(tail.some(({ a, b }) => near(a, { x: 400, y: 100 }) && near(b, { x: 120, y: 220 })), 'lower end corner')
+  assert.ok(tail.some(({ a, b }) => near(a, { x: 520, y: 100 }) && near(b, { x: 120, y: 100 })), 'upper end corner')
+
+  // In the morph, either way round: the arm is nearly as thick as the stroke
+  // a quarter of the way in (measured just left of the stem), and nothing folds.
+  for (const [first, second, early] of [[footStem, armStem, 0.25], [armStem, footStem, 0.75]]) {
+    const masters = buildGlyphMasters(fontFor([first]), fontFor([second]), 'x')
+    assert.ok(masters)
+    for (const t of [0.1, 0.25, 0.5, 0.75, 0.9]) {
+      assert.equal(countCrossings(flatten(blendPieces(masters, [1 - t, t]))), 0, `no fold at ${t}`)
+    }
+    const ys = []
+    for (const { points } of flatten(blendPieces(masters, [1 - early, early]))) {
+      const count = points.length / 2
+      for (let index = 0; index < count; index += 1) {
+        const next = (index + 1) % count
+        const [x0, y0, x1, y1] = [points[2 * index], points[2 * index + 1], points[2 * next], points[2 * next + 1]]
+        if ((x0 - 380) * (x1 - 380) < 0 && y0 < 500) ys.push(y0 + ((y1 - y0) * (380 - x0)) / (x1 - x0))
+      }
+    }
+    assert.equal(ys.length, 2, 'the arm reaches past x = 380 a quarter of the way in')
+    assert.ok(Math.abs(ys[0] - ys[1]) > 75, `the arm is thick from the start (${Math.abs(ys[0] - ys[1]).toFixed(0)} of 120)`)
   }
 })
