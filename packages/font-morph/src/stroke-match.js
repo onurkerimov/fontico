@@ -874,6 +874,38 @@ function atCut(list, toward, cuts) {
   return cuts.some((cut) => Math.hypot(cut.point.x - tip.x, cut.point.y - tip.y) < list.branch.radius * 2.5 + cut.gap)
 }
 
+// The landmarks two ends share, as arcs on either outline: [{ name, a, b }]
+// (a and b from endLandmarks), in order round the end.
+function pairLandmarks(a, b) {
+  const gap = { a: a.total * END_GAP, b: b.total * END_GAP }
+  const apart = (end, room, i, j) => Math.abs(end[j] - end[i]) >= room
+  const names = new Set(['L', 'TL', 'M', 'TR', 'R'])
+  // A pointed end has one tip (or the tips lie the other way round the
+  // outline: an end too odd to tell its sides apart).
+  if (a.TR - a.TL < gap.a || b.TR - b.TL < gap.b) {
+    names.delete('TR')
+    names.delete('M')
+    a.TL = (a.TL + a.TR) / 2
+    b.TL = (b.TL + b.TR) / 2
+  } else if (a.M === null || b.M === null || !apart(a, gap.a, 'TL', 'M') || !apart(a, gap.a, 'M', 'TR') || !apart(b, gap.b, 'TL', 'M') || !apart(b, gap.b, 'M', 'TR')) {
+    names.delete('M')
+  }
+  // A tip in the corner the side ends in (a plain cut): the side's landmark
+  // stands back from the corner, unless both ends are like that.
+  for (const [side, tip, back] of [['L', 'TL', -1], ['R', 'TR', 1]]) {
+    const inA = apart(a, gap.a, side, tip)
+    const inB = apart(b, gap.b, side, tip)
+    if (!inA && !inB) names.delete(side)
+    else if (!inA) a[side] = a[tip] + back * gap.a
+    else if (!inB) b[side] = b[tip] + back * gap.b
+  }
+  return ['L', 'TL', 'M', 'TR', 'R'].filter((name) => names.has(name)).map((name) => ({
+    name,
+    a: (((a.start + a[name]) % a.total) + a.total) % a.total,
+    b: (((b.start + b[name]) % b.total) + b.total) % b.total
+  }))
+}
+
 // Anchors at the ends of strokes both glyphs have: landmark to landmark.
 function endAnchors(fromGlyph, toGlyph, match) {
   const listOf = { from: new Map(match.fromLists.map((list) => [list.branch.id, list])), to: new Map(match.toLists.map((list) => [list.branch.id, list])) }
@@ -926,38 +958,8 @@ function endAnchors(fromGlyph, toGlyph, match) {
     if (!a || !b) continue
     used.from.add(pair.from.key)
     used.to.add(pair.to.key)
-    const gap = { a: a.total * END_GAP, b: b.total * END_GAP }
-    const apart = (end, room, i, j) => Math.abs(end[j] - end[i]) >= room
-    const names = new Set(['L', 'TL', 'M', 'TR', 'R'])
-    // A pointed end has one tip (or the tips lie the other way round the
-    // outline: an end too odd to tell its sides apart).
-    if (a.TR - a.TL < gap.a || b.TR - b.TL < gap.b) {
-      names.delete('TR')
-      names.delete('M')
-      a.TL = (a.TL + a.TR) / 2
-      b.TL = (b.TL + b.TR) / 2
-    } else if (a.M === null || b.M === null || !apart(a, gap.a, 'TL', 'M') || !apart(a, gap.a, 'M', 'TR') || !apart(b, gap.b, 'TL', 'M') || !apart(b, gap.b, 'M', 'TR')) {
-      names.delete('M')
-    }
-    // A tip in the corner the side ends in (a plain cut): the side's landmark
-    // stands back from the corner, unless both ends are like that.
-    for (const [side, tip, back] of [['L', 'TL', -1], ['R', 'TR', 1]]) {
-      const inA = apart(a, gap.a, side, tip)
-      const inB = apart(b, gap.b, side, tip)
-      if (!inA && !inB) names.delete(side)
-      else if (!inA) a[side] = a[tip] + back * gap.a
-      else if (!inB) b[side] = b[tip] + back * gap.b
-    }
-    for (const name of names) {
-      anchors.push({
-        fromContour: a.contour,
-        fromArc: (((a.start + a[name]) % a.total) + a.total) % a.total,
-        toContour: b.contour,
-        toArc: (((b.start + b[name]) % b.total) + b.total) % b.total,
-        weight: 1,
-        strong: true,
-        kind: 'end'
-      })
+    for (const pair of pairLandmarks(a, b)) {
+      anchors.push({ fromContour: a.contour, fromArc: pair.a, toContour: b.contour, toArc: pair.b, weight: 1, strong: true, kind: 'end' })
     }
   }
   return anchors
@@ -1124,10 +1126,37 @@ function junctionAnchors(fromGlyph, toGlyph, match) {
   return anchors
 }
 
+// The last plain station of a tail before its free end, walking in from the
+// tip (no further than `limit`): the end of the tail as endLandmarks sees it.
+function tailEndStation(glyph, lists, list, tip, limit, inward) {
+  const samples = list.samples
+  const branch = list.branch
+  const step = Math.max(samples[1].s - samples[0].s, 1e-9)
+  const back = Math.max(1, Math.round((branch.radius * 2) / step))
+  for (let index = tip + inward; (limit - index) * inward > 0; index += inward) {
+    const sample = samples[index]
+    const sides = bodyAt(glyph, lists, sample)
+    if (!sides) continue
+    const width = Math.hypot(sides.plus.point.x - sides.minus.point.x, sides.plus.point.y - sides.minus.point.y) / 2
+    if (width < branch.radius * 0.6 || width > branch.radius * 1.6) continue
+    // The way the tail heads into its end, over its last stroke width.
+    const behind = samples[Math.max(0, Math.min(samples.length - 1, index + inward * back))]
+    const length = Math.hypot(sample.point.x - behind.point.x, sample.point.y - behind.point.y)
+    const axis = length > branch.radius * 0.5
+      ? { x: (sample.point.x - behind.point.x) / length, y: (sample.point.y - behind.point.y) / length }
+      : { x: -sample.tangent.x * inward, y: -sample.tangent.y * inward }
+    return { sample, sides, axis }
+  }
+  return null
+}
+
 // Anchors that lay the outline of a tail onto the other glyph: the two sides
 // where the tail starts onto the matched stroke's cap ends (or a short stretch
 // where it leaves the other stroke), its tip onto the middle of that, and
 // points along both sides in between, so it retracts along its own length.
+// A tail that goes on past the end of a stroke (or past the corner a stroke
+// ends in) lands on that stroke's top instead: its sides on the stroke's
+// sides, its end on the stroke's end (see `ends` below).
 // Returns { anchors, stretches: [{ contour, start, end }] } in own terms; the
 // anchors are written own -> other.
 function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf) {
@@ -1178,6 +1207,26 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
   }
   if (!otherRoot) otherRoot = nearestSample(otherLists, rootStation.norm)?.sample ?? null
   if (!otherRoot) return null
+  // The stroke the root was matched to may stop at a junction just past it
+  // while the stroke the tail grows from goes on in another branch there:
+  // the stem of a one-storey "a" whose bowl joins it at the top runs round
+  // the counter, which the stroke pairing keeps apart from the stem of a
+  // two-storey one, so the root is matched to the foot below the junction.
+  // The tail grows out of the stroke that is there.
+  if (tail.matched) {
+    const matched = otherLists.find((entry) => entry.branch.id === otherRoot.branch)
+    const last = matched.samples.length - 1
+    const heading = { x: rootStation.tangentNorm.x * -inward, y: rootStation.tangentNorm.y * -inward }
+    // Which way along the matched stroke the tail heads, and whether that
+    // stroke stops at a junction within reach that way.
+    const forward = otherRoot.tangentNorm.x * heading.x + otherRoot.tangentNorm.y * heading.y >= 0
+    const reachOn = matched.branch.radius * 2.5
+    const stopsAtJunction = !matched.branch.closed && (forward
+      ? !matched.branch.terminalEnd && matched.samples[last].s - otherRoot.s <= reachOn
+      : !matched.branch.terminalStart && otherRoot.s <= reachOn)
+    const nearest = stopsAtJunction ? nearestSample(otherLists, rootStation.norm, rootStation.tangentNorm, 0.55) : null
+    if (nearest && nearest.sample.branch !== otherRoot.branch) otherRoot = nearest.sample
+  }
   const otherDirection = { x: directionNorm.x * otherGlyph.frame.sx, y: directionNorm.y * otherGlyph.frame.sy }
   const length = Math.hypot(otherDirection.x, otherDirection.y) || 1
   let unit = { x: otherDirection.x / length, y: otherDirection.y / length }
@@ -1210,18 +1259,145 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
       unit = { x: (tipSample.point.x - inner.point.x) / along, y: (tipSample.point.y - inner.point.y) / along }
     }
   }
-  const target = castRay(otherGlyph, origin.point, unit, origin.r * 2.5 + (otherGlyph.size || 1) * 0.02, partner) ??
+  let target = castRay(otherGlyph, origin.point, unit, origin.r * 2.5 + (otherGlyph.size || 1) * 0.02, partner) ??
     nearestOutlinePoint(otherGlyph, { x: origin.point.x + unit.x * origin.r, y: origin.point.y + unit.y * origin.r }, partner)
   if (!target) return null
+  // The stroke may also stop in a corner the centre line has no end for (the
+  // top of the stem of a one-storey "a" drawn as one loop with its bowl):
+  // a sharp corner sticking out where the stroke heads as it reaches the
+  // tail's root, within three stroke widths of it. That corner is its end.
+  let cornerEnd = false
+  if (!atEnd && tail.matched) {
+    const step = Math.max(samples[1].s - samples[0].s, 1e-9)
+    const behind = samples[Math.max(0, Math.min(samples.length - 1, root + inward * Math.round((branch.radius * 2) / step)))]
+    const here = samples[root]
+    const run = Math.hypot(here.point.x - behind.point.x, here.point.y - behind.point.y)
+    if (run > 1e-9) {
+      const heading = { x: (here.point.x - behind.point.x) / run, y: (here.point.y - behind.point.y) / run }
+      let best = null
+      for (const feature of otherGlyph.contours[partner].features) {
+        if (feature.kind !== 'corner' || !feature.convex) continue
+        const dx = feature.point.x - otherRoot.point.x
+        const dy = feature.point.y - otherRoot.point.y
+        const ahead = dx * heading.x + dy * heading.y
+        const aside = Math.abs(heading.x * dy - heading.y * dx)
+        if (ahead <= 0 || aside > otherRoot.r * 2 || ahead > otherRoot.r * 6) continue
+        if (!best || ahead > best.ahead) best = { feature, ahead }
+      }
+      if (best) {
+        cornerEnd = true
+        unit = heading
+        target = { contour: partner, arc: best.feature.arc, point: best.feature.point }
+      }
+    }
+  }
   const otherContour = otherGlyph.contours[target.contour]
   // Width of the landing stretch: the cap of the other stroke when the tail
   // continues it past its end, otherwise a short stretch that makes the tail
   // taper as it retracts.
-  const half = Math.min(otherContour.total * 0.08, (atEnd || tail.cut ? 0.9 : 0.35) * Math.min(otherRoot.r, rootStation.r))
-  const landing = [target.arc - half, target.arc, target.arc + half]
+  const half = Math.min(otherContour.total * 0.08, (atEnd || cornerEnd || tail.cut ? 0.9 : 0.35) * Math.min(otherRoot.r, rootStation.r))
+  let before = half
+  let after = half
+  if (atEnd || cornerEnd) {
+    // A tail that goes on past the end of a stroke lands on the top of that
+    // stroke, not on its end face alone: its two sides on the two sides of
+    // the stroke, a stroke width down from the end, and its tip on the end.
+    // Laid flat on the end face the tail would have no thickness to start
+    // with and grow as a thin flap; this way the top of the stroke itself
+    // is the tail at its shortest, as thick as the stroke, and bends over
+    // and lengthens from there. Both sides reach equally far down, and no
+    // further than the stroke runs free (a bowl may join just below).
+    const radius = Math.min(otherRoot.r, rootStation.r)
+    const depth = (point) => (target.point.x - point.x) * unit.x + (target.point.y - point.y) * unit.y
+    const lateral = (point) => Math.abs(unit.x * (point.y - target.point.y) - unit.y * (point.x - target.point.x))
+    const step = otherContour.total / 600
+    const reachDown = (sign, limit) => {
+      let offset = 0
+      for (let walked = step; walked <= otherContour.total * 0.2; walked += step) {
+        const point = pointAtArc(otherContour.points, otherContour.cum, target.arc + sign * walked)
+        if (lateral(point) > origin.r * 1.6) break
+        offset = walked
+        if (depth(point) >= limit) break
+      }
+      return { offset, depth: depth(pointAtArc(otherContour.points, otherContour.cum, target.arc + sign * offset)) }
+    }
+    const common = Math.min(radius * 2, reachDown(-1, radius * 2).depth, reachDown(1, radius * 2).depth)
+    if (common > radius * 0.5) {
+      before = Math.max(half, reachDown(-1, common).offset)
+      after = Math.max(half, reachDown(1, common).offset)
+    }
+  }
+  const landing = [target.arc - before, target.arc, target.arc + after]
+  // The end of the tail on the end of the stroke it goes on from. Where the
+  // tail heads on much as the stroke did, landmark to landmark (endAnchors):
+  // a terminal or a serif at its end starts as a small copy of itself on
+  // the stroke's end. Where it turns back on itself (the arch of an "a" that
+  // curls over and down), the part that has turned back starts as a small
+  // copy of itself in one point of the stroke's end, the corner it turns
+  // towards: laid along the end it would have to turn over as it grows,
+  // which a straight blend can only do by folding through itself.
+  let ends = null
+  if ((atEnd || cornerEnd) && before > half && after > half) {
+    const otherStation = atEnd ? tailEndStation(otherGlyph, otherLists, otherList, endIndex, endIndex === 0 ? otherLast : 0, endIndex === 0 ? 1 : -1) : null
+    const b = otherStation && endLandmarks(otherGlyph, otherStation)
+    const ordered = (values, limit) => values.every((value, index) => value > 0 && value < limit && (index === 0 || value > values[index - 1]))
+    // A part of the tail laid in one point of the other outline.
+    const squeeze = (ownArcs, arc) => {
+      const gap = otherContour.total * END_GAP
+      const ownAt = ownArcs.map((value) => forwardOffset(first.arc, value, contour.total)).sort((x, y) => x - y)
+      const otherAt = [arc - gap, arc + gap].map((value) => forwardOffset(landing[0], value, otherContour.total))
+      return ordered(ownAt, stretchLength) && ordered(otherAt, before + after) ? { ownAt, otherAt } : null
+    }
+    // Where the tail has turned back: heading (towards its tip, against
+    // `inward`) more than 120 degrees away from the way the stroke it goes
+    // on from runs into its end, seen in the other glyph's frame.
+    let back = null
+    for (let index = rootStation.index - inward; (index - tip) * inward > 0; index -= inward) {
+      const tangent = samples[index].tangent
+      const x = (-tangent.x * inward / ownGlyph.frame.sx) * otherGlyph.frame.sx
+      const y = (-tangent.y * inward / ownGlyph.frame.sy) * otherGlyph.frame.sy
+      if ((x * unit.x + y * unit.y) / (Math.hypot(x, y) || 1) >= -0.5) continue
+      const sides = sidesAt(ownGlyph, ownLists, samples[index])
+      if (sides.plus && sides.minus && sides.plus.contour === contourIndex && sides.minus.contour === contourIndex) back = { sample: samples[index], sides }
+      break
+    }
+    if (back) {
+      // The point of the stroke's end furthest out towards the turn: the
+      // corner it ends in, or the landmark of its end.
+      let corner = cornerEnd ? { arc: target.arc } : null
+      if (!corner && b) {
+        const toward = {
+          x: ((back.sample.point.x - rootStation.point.x) / ownGlyph.frame.sx) * otherGlyph.frame.sx,
+          y: ((back.sample.point.y - rootStation.point.y) / ownGlyph.frame.sy) * otherGlyph.frame.sy
+        }
+        for (const name of ['L', 'TL', 'M', 'TR', 'R']) {
+          if (b[name] === null) continue
+          const arc = b.start + b[name]
+          const point = pointAtArc(otherContour.points, otherContour.cum, arc)
+          const score = (point.x - otherStation.sample.point.x) * toward.x + (point.y - otherStation.sample.point.y) * toward.y
+          if (!corner || score > corner.score) corner = { arc, score }
+        }
+      }
+      if (corner) ends = squeeze([back.sides.plus.arc, back.sides.minus.arc], corner.arc)
+    } else {
+      const ownStation = tailEndStation(ownGlyph, ownLists, list, tip, rootStation.index, inward)
+      const a = ownStation && endLandmarks(ownGlyph, ownStation)
+      if (a && a.contour === contourIndex) {
+        if (cornerEnd) {
+          // A stroke that ends in a corner: the tail's end starts in it.
+          ends = squeeze([a.start + a.L, a.start + a.R], target.arc)
+        } else if (b) {
+          const pairs = pairLandmarks(a, b)
+          const ownAt = pairs.map((pair) => forwardOffset(first.arc, pair.a, contour.total))
+          const otherAt = pairs.map((pair) => forwardOffset(landing[0], pair.b, otherContour.total))
+          if (pairs.length >= 2 && ordered(ownAt, stretchLength) && ordered(otherAt, before + after)) ends = { ownAt, otherAt }
+        }
+      }
+    }
+  }
 
   const anchors = []
-  const push = (ownArc, otherArc, weight) => anchors.push({
+  const anchorAt = (ownArc, otherArc, weight) => ({
     ownContour: contourIndex,
     ownArc: ((ownArc % contour.total) + contour.total) % contour.total,
     otherContour: target.contour,
@@ -1229,14 +1405,32 @@ function tailAnchors(ownGlyph, otherGlyph, ownLists, otherLists, tail, partnerOf
     weight,
     kind: 'tail'
   })
+  const push = (ownArc, otherArc, weight) => anchors.push(anchorAt(ownArc, otherArc, weight))
+  if (ends) {
+    // Root to root by way of the end's landmarks; the sides of the tail in
+    // proportion along the sides of the stroke between them.
+    const own = [0, ...ends.ownAt, stretchLength]
+    const other = [0, ...ends.otherAt, before + after]
+    const last = own.length - 1
+    own.forEach((ownAt, index) => {
+      const anchor = anchorAt(first.arc + ownAt, landing[0] + other[index], 3)
+      anchors.push(index > 0 && index < last ? { ...anchor, strong: true } : anchor)
+    })
+    for (const [lo, hi] of [[0, 1], [last - 1, last]]) {
+      for (const fraction of [0.25, 0.5, 0.75]) {
+        anchors.push(anchorAt(first.arc + own[lo] + (own[hi] - own[lo]) * fraction, landing[0] + other[lo] + (other[hi] - other[lo]) * fraction, 2))
+      }
+    }
+    return { anchors, stretch: { contour: contourIndex, start: first.arc, end: second.arc } }
+  }
   push(first.arc, landing[0], 3)
   push(second.arc, landing[2], 3)
   const tipOffset = forwardOffset(first.arc, tipHit.arc, contour.total)
   push(tipHit.arc, landing[1], 3)
   // Points along both sides: by arc in proportion within each half.
   for (const fraction of [0.25, 0.5, 0.75]) {
-    push(first.arc + tipOffset * fraction, landing[0] + half * fraction, 2)
-    push(tipHit.arc + (stretchLength - tipOffset) * fraction, landing[1] + half * fraction, 2)
+    push(first.arc + tipOffset * fraction, landing[0] + before * fraction, 2)
+    push(tipHit.arc + (stretchLength - tipOffset) * fraction, landing[1] + after * fraction, 2)
   }
   return { anchors, stretch: { contour: contourIndex, start: first.arc, end: second.arc } }
 }
