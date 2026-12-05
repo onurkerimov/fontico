@@ -7,7 +7,8 @@ server (`pnpm dev`, port 5174 in these links; the root script runs `apps/main`).
 
 - Working tree, **not committed**: the lowercase-a work in `stroke-match.js`
   (`tailAnchors`, `pairLandmarks`, `tailEndStation`) and its regression test
-  in `test/stroke-match.test.js`; see task 1. Tests pass (123/123).
+  in `test/stroke-match.test.js` (task 1), and the junction pairing for
+  crossing strokes (section after task 1). Tests pass (124/124).
 
 ## How the engine pairs two glyphs (short map)
 
@@ -126,6 +127,88 @@ synthetic test; they are covered by the font pairs above only.
 Known limit: with two linear masters the arch mid-morph is a shorter, tighter
 copy of itself; the tip does not travel along the final path. That would need
 intermediate masters (or cutting the arch into pieces).
+
+## Strokes that cross mid-morph (y, g): junctions paired stroke by stroke
+
+Cases (both uncommitted work, `stroke-match.js`):
+
+- http://localhost:5174/?a=lexend-giga&b=aref-ruqaa&text=y&mix=49
+- http://localhost:5174/?a=huninn&b=trirong&text=g&mix=36
+
+Root cause, the same in both: **strokes were only paired by place**, sample by
+sample (`coverRuns`: the nearest centre-line sample of the other glyph that
+runs roughly the same way). Nothing said "this stroke is that stroke", and
+for strokes that are not round a counter the place pairing made no outline
+anchors at all (`sideAnchors` only fires round paired counters), so the
+outline between stroke ends was mapped by the corner matching, corner to
+nearest corner.
+
+- **y** (Lexend Giga: a v with a straight tail; Aref Ruqaa: a cup into a stem
+  with a hooked tail). Same three strokes at one junction in both, but the
+  left arm leaves it another way, so the crotch between the arms is in the
+  middle of one glyph and at the stem of the other. The corner matching tied
+  Lexend's crotch to the *bottom of Aref's cup* and Aref's crotch to a point
+  up Lexend's right arm: the two arms swept through each other.
+- **g** (Huninn one-storey, Trirong two-storey). The place pairing had it
+  right both ways (tail ↔ lower loop, bowl ↔ bowl), but `junctionAnchors`
+  (the rule for a neck that leaves its bowl elsewhere) was vetoed by
+  `matchBranches`, which pairs centre-line branches greedily by position and
+  had paired Huninn's tail with half of Trirong's bowl. Without those
+  anchors the stem's right side was mapped onto the notch at the far side of
+  Trirong's bowl.
+
+What was done (one rule: **a junction both glyphs have is tied stroke to
+stroke**):
+
+1. `pairStrokes`: which stroke is which. The place pairing votes with the
+   length of its matched stretches in both directions; two strokes that are
+   each other's first choice are a pair (and which end is which comes from
+   the same votes).
+2. `pairedJunctions`: a junction of one glyph and one of the other where the
+   same strokes meet, stroke for stroke, in the same order round it (a turn,
+   never a mirror image; a closed stroke is taken whichever way round keeps
+   the order). One stroke left over on each side goes with the other, unless
+   it retracts (a tail), both are stubs shorter than `TAIL_MINIMUM`, or
+   `matchBranches` pairs either of them with something else.
+3. `crotchAnchors`: at such a junction, if one of its strokes leaves it more
+   than 45° another way in the two glyphs (measured over `DEPARTURE`, in the
+   common frame), the outline between each two neighbouring strokes is tied:
+   the one inward corner there to the one inward corner there (strong), or,
+   where there is no such corner on both sides, the sides of the two strokes
+   just clear of the junction. Junctions whose strokes lie on each other
+   keep the corner matching as it was.
+4. `junctionAnchors` takes its graph veto from `matchBranches` *corrected by
+   `pairStrokes`* (the place pairing's mutual first choices win).
+
+Results: both reported glyphs are free of crossings in both directions and
+in the 4-font grid lexend-giga / aref-ruqaa / huninn / trirong (fold cells y
+16 → 0, g 27 → 0). Also fixed by the same rule: y of noto-sans-lepcha →
+cormorant-upright, cormorant-upright → roboto, smooch-sans → bree-serif,
+kodchasan → crete-round; g of sansita → sorts-mill-goudy. Other outlines
+that changed in the regression set (m, n, r, u, 3 in a few pairs) look the
+same. Every a is byte-identical. Artifact sweep unchanged (361 folds).
+
+Test: `strokes that meet at a junction in both glyphs are tied stroke to
+stroke, crotch to crotch` (fails before the change).
+
+Still open here:
+
+- **The votes still come from place.** `pairStrokes` is a stroke-level
+  reading of a point-level pairing, so it can differ by direction (the
+  synthetic cup / vee of the test pairs right as cup → vee, but as vee → cup
+  the vee's right arm is voted onto the cup's tail and no junction is
+  paired). A real stroke-first matcher would pair the centre-line graphs
+  themselves (junction to junction, end to end, order round each junction)
+  and derive the place pairing from that; `matchBranches` is the wrong tool
+  (greedy, positional). That is the next step, and a larger one.
+- Only junctions of the same degree with every stroke paired are tied. A
+  junction with a serif spur in one glyph, or a stroke only one glyph has,
+  is left to the corner matching.
+- Aref Ruqaa → Lexend Giga y: the tail's end narrows to a point at 65–80%
+  (before and after this change; an end-anchor problem, not a crossing).
+- Huninn → Trirong g still has one crossing at about 85% (one step of 19; where the lower loop closes on its neck), and sansita → sorts-mill-goudy g two at 75–80%.
+- The 45° applicability test is a threshold: a junction just under it keeps
+  the old behaviour.
 
 ## Open task 2: g crossing its counter
 

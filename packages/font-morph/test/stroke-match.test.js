@@ -197,3 +197,51 @@ test('a stroke going on past the end of a stem grows out of the stem top at full
     assert.ok(Math.abs(ys[0] - ys[1]) > 75, `the arm is thick from the start (${Math.abs(ys[0] - ys[1]).toFixed(0)} of 120)`)
   }
 })
+
+// A "y" two ways: an arm that sags and rises into the right stem, whose foot
+// turns left (cup); and a "v" whose right arm runs on down into a straight
+// tail (vee). The same three strokes meet at one junction in both, but the
+// left arm leaves it another way, so the crotch between the two arms sits at
+// the stem in one and in the middle of the glyph in the other.
+const cup = [
+  { x: 100, y: 100 }, { x: 200, y: 100 }, { x: 200, y: 620 }, { x: 700, y: 380 }, { x: 700, y: 100 }, { x: 800, y: 100 },
+  { x: 800, y: 900 }, { x: 300, y: 900 }, { x: 300, y: 800 }, { x: 700, y: 800 }, { x: 700, y: 490 }, { x: 150, y: 750 },
+  { x: 100, y: 700 }
+]
+const vee = [
+  { x: 100, y: 100 }, { x: 200, y: 100 }, { x: 450, y: 520 }, { x: 700, y: 100 }, { x: 800, y: 100 }, { x: 400, y: 900 },
+  { x: 300, y: 900 }, { x: 426, y: 648 }
+]
+
+test('strokes that meet at a junction in both glyphs are tied stroke to stroke, crotch to crotch', () => {
+  const from = glyph([cup])
+  const to = glyph([vee])
+  alignGlyphs(from, to, {})
+  const point = (contour, arc) => {
+    const s = ((arc % contour.total) + contour.total) % contour.total
+    const index = contour.cum.findLastIndex((value) => value <= s)
+    const a = contour.points[index % contour.points.length]
+    const b = contour.points[(index + 1) % contour.points.length]
+    const f = (s - contour.cum[index]) / (contour.cum[index + 1] - contour.cum[index] || 1)
+    return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }
+  }
+  const near = (p, q, reach = 2) => Math.hypot(p.x - q.x, p.y - q.y) < reach
+  const junction = strokeAnchors(from, to, matchStrokes(from, to), [[0, 0]]).anchors
+    .filter((anchor) => anchor.kind === 'junction')
+    .map((anchor) => ({ a: point(from.contours[0], anchor.fromArc), b: point(to.contours[0], anchor.toArc), strong: anchor.strong }))
+  // The crotch between the arms goes to the crotch between the arms (not to
+  // the bottom of the cup, which merely lies nearest).
+  assert.ok(junction.some(({ a, b, strong }) => strong && near(a, { x: 700, y: 380 }) && near(b, { x: 450, y: 520 })), 'crotch on crotch')
+
+  const masters = buildGlyphMasters(fontFor([cup]), fontFor([vee]), 'x')
+  assert.ok(masters)
+  const [contour] = masters.contours
+  let best = 0
+  contour.masters[0].forEach((piece, index) => {
+    if (Math.hypot(piece[0] - 700, piece[1] - 380) < Math.hypot(contour.masters[0][best][0] - 700, contour.masters[0][best][1] - 380)) best = index
+  })
+  assert.ok(near({ x: contour.masters[1][best][0], y: contour.masters[1][best][1] }, { x: 450, y: 520 }, 12), 'the outline point at one crotch is at the other in the second master')
+  for (const t of [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9]) {
+    assert.equal(countCrossings(flatten(blendPieces(masters, [1 - t, t]))), 0, `no stroke crosses another at ${t}`)
+  }
+})
