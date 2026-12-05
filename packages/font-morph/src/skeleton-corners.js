@@ -1444,6 +1444,7 @@ export function matchFeatures(fromFeatures, toFeatures, branchMap = null, overri
   const isForced = (i, j) => forced.some((pair) => pair.from === fromFeatures[i] && pair.to === toFeatures[j])
   const gain = Array.from({ length: m }, (_, i) => Array.from({ length: n }, (_, j) => {
     if (forced.length && isForced(i, j)) return 10
+    if (overrides.allowed && !overrides.allowed(i, j)) return 0
     const cost = featureCost(fromFeatures[i], toFeatures[j], branchMap, overrides)
     const scale = fromFeatures[i].kind === 'corner' ? 1 : 0.6
     return cost < threshold ? (threshold - cost + 0.05) * scale : 0
@@ -1572,9 +1573,16 @@ export function unmatchedStrokeEnds(glyph, other, reach = 0.45) {
   })
   const others = other.skeleton.branches.map((branch) => describe(other.skeleton, other.frame, branch))
 
+  // Sharp corners that stick out of the other glyph: a stroke that ends at
+  // one grows out of that corner (the foot of a "u" out of the corner its
+  // stem ends in, where the centre line of a plain stem has no end at all).
+  const corners = other.contours.flatMap((contour) => contour.features
+    .filter((feature) => feature.kind === 'corner' && feature.convex)
+    .map((feature) => normalizeToFrame(feature.point, other.frame)))
   return glyph.skeleton.terminals.filter((tip) => {
     const norm = normalizeToFrame(tip.point, glyph.frame)
     if (ends.some((end) => Math.hypot(end.x - norm.x, end.y - norm.y) < reach)) return false
+    if (corners.some((corner) => Math.hypot(corner.x - norm.x, corner.y - norm.y) < 0.2)) return false
     if (paired.has(tip.branch)) return false
     const branch = glyph.skeleton.branches.find((candidate) => candidate.id === tip.branch)
     if (!branch) return false
@@ -2064,6 +2072,15 @@ function cutContour(contour, at, gap) {
   const cutArc = cum[hit.index] + (cum[hit.index + 1] - cum[hit.index]) * hit.fraction
   const cut = locateOnCurves(source.points, cum, cutArc)
   const count = source.curves.length
+  // A cut at the very end of a curve is a cut at the start of the next: the
+  // sliver of curve left over would be a curve of no length whose vertex
+  // stands for the next curve's (the same point), and everything along that
+  // next curve would be read off the empty one (the whole side of an arm
+  // drawn as one point, the other glyph's arm growing out of it).
+  if (cut.t > 1 - 1e-6) {
+    cut.seg = (cut.seg + 1) % count
+    cut.t = 0
+  }
   const split = cut.t > 1e-6
   const curves = []
   // Which stretch of which source curve every reordered curve is.
@@ -2776,13 +2793,19 @@ export function mergeCurveAlignments(pairs) {
     const from = cuts[index]
     const to = index + 1 < cuts.length ? cuts[index + 1] : cuts[0] + total
     // Stretches that exist in one master only, attached at this cut.
+    // (Several masters may have such a stretch at the same cut: two serifs
+    // that grow out of one corner of the reference. Each master then waits
+    // at the start of its own stretch while those before it draw theirs,
+    // and at its end while those after it do; anywhere else it would jump
+    // the length of its stretch and back.)
+    const extras = pairs.map((pair, owner) => intervals[owner].filter((interval) => interval.zero && near(interval.start, from) &&
+      interval.b1 - interval.b0 >= pair.toShape.total * 1e-7))
     pairs.forEach((pair, owner) => {
-      for (const interval of intervals[owner]) {
-        if (!interval.zero || !near(interval.start, from)) continue
-        if (interval.b1 - interval.b0 < pair.toShape.total * 1e-7) continue
+      for (const interval of extras[owner]) {
         masters[0].push(degenerate(reference, from))
         pairs.forEach((other, k) => {
           if (k === owner) masters[k + 1].push(pieceBetween(sources[k], other.toShape.cum, interval.b0, interval.b1))
+          else if (extras[k].length) masters[k + 1].push(degenerate(other.toShape, k > owner ? extras[k][0].b0 : extras[k][extras[k].length - 1].b1))
           else masters[k + 1].push(degenerate(other.toShape, placeOn(k, from, from)[0]))
         })
       }
@@ -3065,6 +3088,83 @@ export function insertStrokeAnchors(corners, strokes, fromTotal, toTotal) {
   return result.sort((a, b) => a.fromArc - b.fromArc)
 }
 
+// Anchors where an outline touches itself: two strokes that meet in a point
+// (the arm and the leg of a "K" where they reach the stem) pass that point
+// twice, once on each side of the neck the other glyph has there. Both
+// passes are one place. When the corner of one pass is paired and the corner
+// of the other is not, that one goes to the point across the stroke from its
+// twin's partner: the neck then grows out of the point with both of its
+// sides at once, instead of one side sliding along the stroke while the
+// other stays behind (a nick where the strokes meet).
+function pinchAnchors(from, to, pairs, anchors, fromSize, toSize) {
+  const extra = []
+  const sides = [
+    { own: from, other: to, ownKey: 'from', otherKey: 'to', ownSize: fromSize, otherSize: toSize },
+    { own: to, other: from, ownKey: 'to', otherKey: 'from', ownSize: toSize, otherSize: fromSize }
+  ]
+  for (const { own, other, ownKey, otherKey, ownSize, otherSize } of sides) {
+    const paired = new Map(pairs.map((pair) => [pair[ownKey], pair[otherKey]]))
+    const twinOf = (features, total, size, index) => features.findIndex((candidate, k) => k !== index && candidate.kind === 'corner' &&
+      Math.hypot(candidate.point.x - features[index].point.x, candidate.point.y - features[index].point.y) < size * 0.03 &&
+      arcDistance(candidate.arc, features[index].arc, total) > total * 0.05)
+    own.features.forEach((feature, index) => {
+      if (feature.kind !== 'corner' || paired.has(index)) return
+      const twin = twinOf(own.features, own.total, ownSize, index)
+      if (twin < 0 || !paired.has(twin)) return
+      const partner = paired.get(twin)
+      // The other glyph is pinched there too: its twin corners pair as corners.
+      if (twinOf(other.features, other.total, otherSize, partner) >= 0) return
+      // Across the stroke from the partner: the nearest point of its outline
+      // that is not just along the outline from it.
+      const at = other.features[partner]
+      let best = null
+      other.points.forEach((a, k) => {
+        const b = other.points[(k + 1) % other.points.length]
+        const ex = b.x - a.x
+        const ey = b.y - a.y
+        const length = ex * ex + ey * ey
+        const u = length > 0 ? Math.max(0, Math.min(1, ((at.point.x - a.x) * ex + (at.point.y - a.y) * ey) / length)) : 0
+        const distance = Math.hypot(a.x + ex * u - at.point.x, a.y + ey * u - at.point.y)
+        const arc = other.cum[k] + (other.cum[k + 1] - other.cum[k]) * u
+        if (distance > otherSize * 0.25 || arcDistance(arc, at.arc, other.total) < Math.max(other.total * 0.05, distance * 2)) return
+        if (!best || distance < best.distance) best = { arc, distance }
+      })
+      if (!best) return
+      const anchor = ownKey === 'from' ? { fromArc: feature.arc, toArc: best.arc } : { fromArc: best.arc, toArc: feature.arc }
+      // Only where it runs round both outlines in order with the rest.
+      const all = [...anchors, ...extra, anchor].sort((p, q) => p.fromArc - q.fromArc)
+      const wraps = all.filter((entry, k) => all[(k + 1) % all.length].toArc < entry.toArc).length
+      if (wraps <= 1) extra.push(anchor)
+    })
+  }
+  return extra
+}
+
+// Whether two features lie in the same stretch between fixed anchors (sorted
+// by fromArc, in the same order round both outlines), or both at the same
+// anchor: (fromFeatureIndex, toFeatureIndex) => boolean.
+function sameStretch(from, to, fixed) {
+  const stretchOf = (arc, key, total) => {
+    // Within reach of an anchor the feature is the anchor's own (a corner
+    // that is the tip of a stroke end).
+    const reach = total * 0.003
+    let stretch = fixed.length - 1
+    let offset = Infinity
+    for (let index = 0; index < fixed.length; index += 1) {
+      if (arcDistance(arc, fixed[index][key], total) <= reach) return index * 2
+      const after = spanOffset(fixed[index][key], arc, total)
+      if (after < offset) {
+        offset = after
+        stretch = index
+      }
+    }
+    return stretch * 2 + 1
+  }
+  const a = from.features.map((feature) => stretchOf(feature.arc, 'fromArc', from.total))
+  const b = to.features.map((feature) => stretchOf(feature.arc, 'toArc', to.total))
+  return (i, j) => a[i] === b[j]
+}
+
 // Full pipeline for one pair of contours taken from two analysed glyphs.
 // Returns null when no usable anchors exist (caller should fall back).
 export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 96, drop = 0, curves = false, rotation = false, ...overrides } = {}) {
@@ -3075,8 +3175,20 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
   if (Math.sign(from.area) !== Math.sign(to.area) || !from.area || !to.area) return null
 
   const branchMap = matchBranches(fromGlyph.skeleton, toGlyph.skeleton)
-  let pairs = rotation ? [] : matchFeatures(from.features, to.features, branchMap, overrides)
-  if (overrides.spanCorners !== false) pairs = [...pairs, ...pairSpanCorners(from, to, pairs)]
+  // The anchors of the stroke pairing on these two outlines (stroke-match.js).
+  // The strong ones (the ends of strokes, where a stroke leaves a junction)
+  // say which stretch of one outline is which stretch of the other, so they
+  // come first and corners are only paired within the same stretch: a corner
+  // of a serif never goes to a corner of another stroke.
+  const strokes = !rotation && overrides.strokes !== false
+    ? (fromGlyph.strokeAnchors ?? []).filter((anchor) => anchor.fromContour === fromIndex && anchor.toContour === toIndex)
+    : []
+  const fixed = consistentAnchors(strokes.filter((anchor) => anchor.strong), from.total, to.total)
+  const allowed = fixed.length ? sameStretch(from, to, fixed) : null
+  let pairs = rotation ? [] : matchFeatures(from.features, to.features, branchMap, { ...overrides, allowed })
+  if (overrides.spanCorners !== false) {
+    pairs = [...pairs, ...pairSpanCorners(from, to, pairs).filter((pair) => !allowed || allowed(pair.from, pair.to))]
+  }
   for (let removed = 0; removed < drop && pairs.length > 1; removed += 1) {
     let worst = 0
     pairs.forEach((pair, index) => {
@@ -3085,9 +3197,8 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
     pairs = pairs.filter((_, index) => index !== worst)
   }
   // Without corner pairs the stroke anchors may still pin the contours (a
-  // round stroke end against a serif: see capAnchors in stroke-match.js).
-  const strokeOnly = !rotation && overrides.strokes !== false &&
-    (fromGlyph.strokeAnchors ?? []).filter((anchor) => anchor.fromContour === fromIndex && anchor.toContour === toIndex).length >= 2
+  // round stroke end against a serif: see endAnchors in stroke-match.js).
+  const strokeOnly = strokes.length >= 2
   if (!rotation && !strokeOnly) {
     if (!pairs.length) return null
     if (pairs.length < 2 && !pairs.some((pair) => from.features[pair.from].kind === 'corner')) return null
@@ -3099,11 +3210,12 @@ export function alignContours(fromGlyph, fromIndex, toGlyph, toIndex, { count = 
         fromArc: from.features[pair.from].arc,
         toArc: to.features[pair.to].arc
       }))
+  if (!rotation) anchors = [...anchors, ...pinchAnchors(from, to, pairs, anchors, fromGlyph.size || 1, toGlyph.size || 1)]
   // Anchors from the per-stroke pairing (stroke-match.js), merged with the
   // corner anchors into one set that runs round both outlines in order.
   let strokeCount = 0
-  if (!rotation && overrides.strokes !== false && fromGlyph.strokeAnchors?.length) {
-    const own = fromGlyph.strokeAnchors.filter((anchor) => anchor.fromContour === fromIndex && anchor.toContour === toIndex)
+  if (strokes.length) {
+    const own = [...fixed, ...strokes.filter((anchor) => !anchor.strong)]
     if (own.length) {
       const merged = insertStrokeAnchors(anchors, own, from.total, to.total)
       if (merged.length >= 2) {

@@ -1441,7 +1441,11 @@ function buildPointInterpolator(from, to, context = null, options = {}) {
       }
     }
     const slack = aligned?.strokeAnchors ? 0.004 : 0
-    if (best && (!aligned || bestShare + slack < own || (Math.abs(bestShare - own) <= 1e-9 && best.folds < aligned.folds))) aligned = best
+    // (Crossings alone never set a stroke mapping aside: with no folded ink
+    // to show for them they are a sliver somewhere, and the mappings it
+    // would be set aside for know nothing of which stroke is which.)
+    const fewer = !aligned?.strokeAnchors && Math.abs(bestShare - own) <= 1e-9 && best?.folds < aligned?.folds
+    if (best && (!aligned || bestShare + slack < own || fewer)) aligned = best
   }
   if (!aligned) return resampledFallback(from, to)
   const result = pointInterpolatorOf(aligned, from, curved)

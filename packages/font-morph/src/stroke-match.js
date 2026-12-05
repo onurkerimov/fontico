@@ -504,6 +504,7 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = [], cuts = {}) {
     toLists,
     from,
     to,
+    cuts: { from: cuts.from ?? [], to: cuts.to ?? [] },
     tails: {
       from: tailsOf(from, (fromGlyph.size || 1) * TAIL_MINIMUM, new Set(unmatchedStrokeEnds(fromGlyph, toGlyph).map((tip) => tip.branch)),
         { fitted: endsOf(toGlyph, place), framed: endsOf(toGlyph, null) }, fromGlyph.frame, cuts.from ?? [], pokingInto(fromLists, toLists, forward)),
@@ -603,250 +604,345 @@ function sideAnchors(fromGlyph, toGlyph, match, spacing) {
   return anchors
 }
 
-// Anchors at the free ends of matched strokes where one glyph ends the stroke
-// without corners (a round cap) and the other with some (a serif, a square
-// end). The corner matching has nothing to pair there, and the outlines
-// lined up by length alone turn round each other: a slab serif grows out of
-// the stem diagonally, lopsided. Instead every corner of the end is laid on
-// the round outline at the same height (distance back from the end of the
-// stroke) on the same side, so a serif grows sideways out of the stem: its
-// top shelf out of one point of the side, its outer edge out of the side
-// below that, its foot out of the cap. The ends' apexes (straight on from the
-// centre line) are paired as well.
-const CAP_DEPTH = 3.2
-const CAP_WIDTH = 5
-const CAP_GAP = 0.006
+// ---------------------------------------------------------------------------
+// Stroke ends
+// ---------------------------------------------------------------------------
+//
+// One rule for every end of a stroke both glyphs have, whatever ends it (a
+// square or slanted cut, a round cap, a serif on one side or both, a slab)
+// and whichever way the stroke runs.
+//
+// The end of a stroke is everything past its last plain station: the last
+// place the outline still runs alongside the centre line on both sides.
+// Which end goes with which comes from the stroke pairing (the two ends lie
+// beyond the same matched stretch), and so do the frames they are measured
+// in: each end is seen along its own stroke where that stroke was still
+// matched, not along a centre line that has already turned into a serif.
+//
+// Round such an end the outline has five landmarks, the same five in every
+// kind of end:
+//   L, R    where the outline leaves the straight side of the stroke;
+//   TL, TR  the tip of the end on each side: the point furthest out towards
+//           the end and away from the axis together (the corner of a cut,
+//           the outer corner of a serif or slab, the shoulder of a round cap);
+//   M       where the axis of the stroke leaves the ink.
+// Landmark goes to landmark. A plain cut has L and TL in one corner, so a
+// serif (the outline between L and TL) grows out of that corner as a small
+// copy of itself, sideways in every direction of stroke; a round cap has the
+// quarter arc between them, which opens into the serif.
+//
+// The landmarks are strong anchors: the corner matching only pairs corners
+// that lie between the same two of them (see alignContours), so a corner of
+// a serif is never tied to a corner of another stroke.
 
-// Whether a stroke stops at this end: a free end, or one where it only
-// splits into short spurs that end freely (the centre line of a slab serif).
-function endsFreely(glyph, branch, atStart) {
-  if (atStart ? branch.terminalStart : branch.terminalEnd) return true
-  if (branch.closed) return false
+// Room between neighbouring anchors, as a share of the outline: the
+// resampling needs every span to have some length, so landmarks that share a
+// corner are held this far apart.
+const END_GAP = 0.006
+// The outline runs alongside the centre line within this angle (25 degrees:
+// tapered stems and the stair steps of a raster centre line stay inside it,
+// a bracket, a cut or a cap does not).
+const ALONGSIDE = Math.cos((25 * Math.PI) / 180)
+// The outline has left the side of the stroke when it is this far (in half
+// stroke widths) off the line the side ran along.
+const DEPARTURE = 0.12
+
+function headingAt(contour, arc, window) {
+  const a = pointAtArc(contour.points, contour.cum, arc - window)
+  const b = pointAtArc(contour.points, contour.cum, arc + window)
+  const length = Math.hypot(b.x - a.x, b.y - a.y) || 1
+  return { x: (b.x - a.x) / length, y: (b.y - a.y) / length }
+}
+
+// The outline either side of a centre-line sample where the stroke runs
+// plainly through it (both sides on one outline, alongside), or null.
+function bodyAt(glyph, lists, sample) {
+  const sides = sidesAt(glyph, lists, sample)
+  if (!sides.plus || !sides.minus || sides.plus.contour !== sides.minus.contour) return null
+  const contour = glyph.contours[sides.plus.contour]
+  const window = Math.max(sample.r * 0.3, contour.total * 0.002)
+  // Both just before and just after the place: a corner within the window
+  // (the outline about to turn into a cut) is not plain any more.
+  for (const hit of [sides.plus, sides.minus]) {
+    for (const shift of [-window / 2, window / 2]) {
+      const heading = headingAt(contour, hit.arc + shift, window / 2)
+      if (Math.abs(heading.x * sample.tangent.x + heading.y * sample.tangent.y) < ALONGSIDE) return null
+    }
+  }
+  return sides
+}
+
+// The spurs a branch splits into at one of its ends when that is all it does
+// there (the centre line of a slab serif forks into the two halves of the
+// slab): [] at a free end, null where the stroke goes on into another.
+function spursAt(glyph, branch, atStart) {
+  if (atStart ? branch.terminalStart : branch.terminalEnd) return []
+  if (branch.closed) return null
   const point = atStart ? branch.start : branch.end
   const reach = branch.radius * 1.5 + (glyph.skeleton.cell ?? 0) * 2
   const distance = (end) => Math.hypot(end.x - point.x, end.y - point.y)
   const spurs = glyph.skeleton.branches.filter((other) => other !== branch && Math.min(distance(other.start), distance(other.end)) <= reach)
-  // A spur ends freely at its far end.
-  return spurs.length > 0 && spurs.every((spur) => !spur.closed && spur.length <= branch.radius * CAP_WIDTH &&
-    (distance(spur.start) <= distance(spur.end) ? spur.terminalEnd : spur.terminalStart))
+  // A spur ends freely at its far end, and is the shorter of the two.
+  const free = (spur) => !spur.closed && spur.length < branch.length && (distance(spur.start) <= distance(spur.end) ? spur.terminalEnd : spur.terminalStart)
+  return spurs.length && spurs.every(free) ? spurs : null
 }
 
-// heading: the direction to use instead of the centre line's own.
-function endOf(glyph, list, atStart, heading = null) {
-  const samples = list.samples
-  const last = samples.length - 1
-  const radius = list.branch.radius
-  // The stroke's own direction a little way back from the end: the centre
-  // line may curl into a flag serif at the very end.
-  const step = samples[1] ? samples[1].s - samples[0].s : 1
-  const first = Math.min(Math.floor(last / 2), Math.round((radius * 2.5) / Math.max(step, 1e-9)))
-  const at = (offset) => samples[atStart ? Math.min(offset, last) : Math.max(last - offset, 0)]
-  const heads = (offset) => {
-    const near = at(offset)
-    const far = at(offset * 2)
-    return near.tangent.x * far.tangent.x + near.tangent.y * far.tangent.y >= 0.97
-  }
-  // Straight: the stroke heads the same way twice as far back (a stem or a
-  // diagonal arm, not the curve of a terminal).
-  const straight = heads(first)
-  // Where the centre line curls into a serif at the end (up an arm, then
-  // along the serif to its tip), the stroke's direction is taken from
-  // further back, where it runs straight.
-  const back = first
-  const axis = at(back)
-  const sign = atStart ? -1 : 1
-  const direction = heading ?? { x: axis.tangent.x * sign, y: axis.tangent.y * sign }
-  const tip = { point: axis.point }
-  const apex = castRay(glyph, axis.point, direction, radius * 7 + (glyph.size || 1) * 0.05)
-  if (!apex) return null
-  const contour = glyph.contours[apex.contour]
-  // Height: distance back from the apex; lateral: signed distance from the
-  // centre line. Height is measured upright (or level for a stroke within 30 degrees of
-  // level): serifs are horizontal whatever the slant of the stroke they end,
-  // and grow sideways out of it.
-  const upright = Math.abs(direction.y) >= 0.5
-  const level = upright ? { x: 0, y: Math.sign(direction.y) } : { x: Math.sign(direction.x), y: 0 }
-  const lateral = (point) => direction.x * (point.y - tip.point.y) - direction.y * (point.x - tip.point.x)
-  // Corners of this end only: near it, and near its apex along the outline
-  // (a serif of another stroke may lie as near across the gap).
-  const along = (arc) => Math.min(Math.abs(arc - apex.arc), contour.total - Math.abs(arc - apex.arc))
-  // Measured from the end's furthest point that way (on a slanted stroke
-  // the apex straight on lies below the top of its end).
-  const reach = radius * (CAP_WIDTH + CAP_DEPTH)
-  let top = apex.point.x * level.x + apex.point.y * level.y
-  contour.points.forEach((point, index) => {
-    if (along(contour.cum[index]) > reach || Math.abs(lateral(point)) > radius * 1.6) return
-    top = Math.max(top, point.x * level.x + point.y * level.y)
-  })
-  const height = (point) => top - (point.x * level.x + point.y * level.y)
-  const corners = contour.features.filter((feature) => feature.kind === 'corner' &&
-    height(feature.point) <= radius * CAP_DEPTH && Math.abs(lateral(feature.point)) <= radius * CAP_WIDTH &&
-    along(feature.arc) <= radius * (CAP_WIDTH + CAP_DEPTH) * 1.5)
-  return { glyph, contour, contourIndex: apex.contour, apex, radius, direction, straight, height, lateral, along, corners }
-}
-
-// The point of an end's outline at a height on one side (sign of lateral):
-// the crossing nearest the apex along the outline. null past the end's reach.
-function atHeight(end, target, side) {
-  const { contour } = end
-  // At the very end: the outermost point of the end on that side (the
-  // corner of a square end; next to the apex of a round one).
-  if (target <= end.radius * 0.1) {
-    let best = null
-    contour.points.forEach((point, index) => {
-      const lateral = end.lateral(point)
-      if (end.height(point) > end.radius * 0.1 || Math.sign(lateral) !== side || Math.abs(lateral) > end.radius * 1.6) return
-      if (end.along(contour.cum[index]) > end.radius * (CAP_WIDTH + CAP_DEPTH)) return
-      if (!best || Math.abs(lateral) > best.lateral) best = { arc: contour.cum[index], lateral: Math.abs(lateral) }
-    })
-    return best ? best.arc : end.apex.arc
-  }
-  const points = contour.points
-  const count = points.length
-  let best = null
-  for (let index = 0; index < count; index += 1) {
-    const a = points[index]
-    const b = points[(index + 1) % count]
-    const ha = end.height(a)
-    const hb = end.height(b)
-    if ((ha - target) * (hb - target) > 0 || ha === hb) continue
-    const u = (target - ha) / (hb - ha)
-    const point = { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u }
-    const lateral = end.lateral(point)
-    // On the stroke's own sides only (not another stroke the line crosses).
-    if (Math.sign(lateral) !== side || Math.abs(lateral) > end.radius * 1.6) continue
-    const arc = contour.cum[index] + (contour.cum[index + 1] - contour.cum[index]) * u
-    const along = Math.min(Math.abs(arc - end.apex.arc), contour.total - Math.abs(arc - end.apex.arc))
-    if (!best || along < best.along) best = { arc, along }
-  }
-  return best ? best.arc : null
-}
-
-// Signed offset of an arc from another along a contour, in (-total/2, total/2].
-function signedOffset(from, to, total) {
-  let offset = (to - from) % total
-  if (offset > total / 2) offset -= total
-  if (offset <= -total / 2) offset += total
-  return offset
-}
-
-// Pairs for one end of a stroke of each glyph: [{ cornered, round }] arcs,
-// cornered on the end that has corners. null when both ends have corners
-// (the corner matching pairs them).
-// Whether an end is plain (round, square or cut): no convex corner near its
-// apex that sticks out past the sides of the stroke. A hairline serif lies
-// beyond a few widths of its own thin stroke, so `reach` is taken from the
-// wider of the two strokes. The crotch where a stroke leaves another is
-// concave and does not count.
-const SPUR = 1.35
-function isPlain(end, reach) {
-  return !end.contour.features.some((feature) => feature.kind === 'corner' && feature.convex &&
-    Math.hypot(feature.point.x - end.apex.point.x, feature.point.y - end.apex.point.y) <= reach &&
-    Math.abs(end.lateral(feature.point)) > end.radius * SPUR)
-}
-
-// Whether an end has a serif: corners out past the sides of the stroke.
-function hasSpurs(end) {
-  return end.corners.some((corner) => Math.abs(end.lateral(corner.point)) > end.radius * SPUR)
-}
-
-// Whether an end has no convex corner at all near its apex (round).
-function isRound(end, reach) {
-  return !end.contour.features.some((feature) => feature.kind === 'corner' && feature.convex &&
-    Math.hypot(feature.point.x - end.apex.point.x, feature.point.y - end.apex.point.y) <= reach)
-}
-
-// The serif is laid on a round end whichever way the stroke runs, and on a
-// square or cut end only at the end of a straight stroke that is upright or
-// slanted (stems of i, l, n; the arms of k, v, y): along curved and level
-// strokes (terminals of c, j, ?, the arms of ]) the corners of either are
-// better left to the corner matching.
-function capPairs(cornered, round, scale) {
-  if (!hasSpurs(cornered)) return null
-  const reach = Math.max(round.radius, cornered.radius * scale) * CAP_WIDTH
-  // (The serif's own centre line may curl into the serif; only the plain end
-  // has to be straight.)
-  const upright = round.straight && Math.abs(cornered.direction.y) >= 0.6 && Math.abs(round.direction.y) >= 0.6
-  if (!isRound(round, reach) && !(upright && isPlain(round, reach))) return null
-  const pairs = [{ cornered: cornered.apex.arc, round: round.apex.arc }]
-  const total = round.contour.total
-  const gap = total * CAP_GAP
-  // Each side outwards from the apex, keeping the round side's order with a
-  // little room between neighbours (a shelf collapses to nearly one point).
-  for (const side of [1, -1]) {
-    const list = cornered.corners
-      .map((corner) => ({ corner, offset: signedOffset(cornered.apex.arc, corner.arc, cornered.contour.total) }))
-      .filter(({ corner, offset }) => Math.sign(cornered.lateral(corner.point)) === side && offset !== 0)
-      .sort((a, b) => Math.abs(a.offset) - Math.abs(b.offset))
-    let reached = 0
-    let direction = 0
-    for (const { corner, offset } of list) {
-      const arc = atHeight(round, cornered.height(corner.point) * scale, side)
-      if (arc === null) continue
-      let roundOffset = signedOffset(round.apex.arc, arc, total)
-      // The round side runs the same way round from the apex as the cornered.
-      if (!direction) direction = Math.sign(offset)
-      if (Math.sign(roundOffset) !== direction) roundOffset = 0
-      const magnitude = Math.max(Math.abs(roundOffset), reached + gap)
-      if (magnitude > total * 0.3) break
-      reached = magnitude
-      pairs.push({ cornered: corner.arc, round: round.apex.arc + direction * magnitude })
+// The branches of a glyph that are such spurs: the centre line of a serif,
+// not a stroke with an end of its own.
+function serifBranches(glyph) {
+  const ids = new Set()
+  const limit = (glyph.size || 1) * TAIL_MINIMUM
+  for (const branch of glyph.skeleton.branches) {
+    for (const atStart of [true, false]) {
+      for (const spur of spursAt(glyph, branch, atStart) ?? []) if (spur.length <= limit) ids.add(spur.id)
     }
   }
-  return pairs
+  return ids
 }
 
-function capAnchors(fromGlyph, toGlyph, match) {
+// The last plain station of a stroke before one of its ends, walking from a
+// matched sample towards the end (`toward`: +1 or -1 along the samples), or
+// back from it when the matched stretch already runs into the end.
+// null when the stroke does not stop there, or stops further on than a
+// serif or terminal reaches (that is a tail, which retracts: tailAnchors).
+function endStation(glyph, lists, list, from, toward) {
+  const samples = list.samples
+  const branch = list.branch
+  const atStart = toward < 0
+  if (!spursAt(glyph, branch, atStart)) return null
+  const step = samples[1] ? samples[1].s - samples[0].s : 1
+  const within = (index) => index >= 0 && index < samples.length
+  // The stroke as it was matched, two stroke widths back from where the
+  // matched stretch stops: a centre line that turns into a serif or a foot
+  // at its end runs plainly along that for a while, and is no longer it.
+  const back = from - toward * Math.round((branch.radius * 4) / Math.max(step, 1e-9))
+  const reference = samples[Math.max(0, Math.min(samples.length - 1, back))].tangent
+  const plain = (sample) => {
+    if (sample.tangent.x * reference.x + sample.tangent.y * reference.y < ALONGSIDE) return null
+    const sides = bodyAt(glyph, lists, sample)
+    if (!sides) return null
+    // As wide as the stroke is (not the thin serif it runs into).
+    const width = Math.hypot(sides.plus.point.x - sides.minus.point.x, sides.plus.point.y - sides.minus.point.y) / 2
+    return width >= branch.radius * 0.6 && width <= branch.radius * 1.6 ? sides : null
+  }
+  let index = from
+  let sides = plain(samples[index])
+  if (sides) {
+    while (within(index + toward)) {
+      const next = plain(samples[index + toward])
+      if (!next) break
+      index += toward
+      sides = next
+    }
+  } else {
+    let steps = Math.ceil((branch.radius * 4) / Math.max(step, 1e-9))
+    while (!sides && steps > 0 && within(index - toward)) {
+      index -= toward
+      steps -= 1
+      sides = plain(samples[index])
+    }
+  }
+  if (!sides) return null
+  const sample = samples[index]
+  // What is left of the stroke is not as long as a stroke of its own. (The
+  // spurs it splits into may be: half a wide slab is, and so is half the bar
+  // of a "T", which ends its stem just the same.)
+  const left = atStart ? sample.s : samples[samples.length - 1].s - sample.s
+  if (left > (glyph.size || 1) * TAIL_MINIMUM) return null
+  // The way the stroke heads into its end: over its last two widths, which
+  // evens out the wobble of a raster centre line (and the pull of a crossing
+  // or of an oblique cut on its last stretch).
+  const behind = samples[Math.max(0, Math.min(samples.length - 1, index - toward * Math.round((branch.radius * 4) / Math.max(step, 1e-9))))]
+  const length = Math.hypot(sample.point.x - behind.point.x, sample.point.y - behind.point.y)
+  const axis = length > branch.radius
+    ? { x: (sample.point.x - behind.point.x) / length, y: (sample.point.y - behind.point.y) / length }
+    : { x: sample.tangent.x * toward, y: sample.tangent.y * toward }
+  return { sample, sides, axis, key: `${branch.id}:${atStart ? 0 : 1}` }
+}
+
+// The landmarks of an end as offsets along its outline from the side the
+// outline arrives by: { contour, start, total, L, TL, M, TR, R } (see above).
+function endLandmarks(glyph, station) {
+  const { sample, sides, axis } = station
+  const contour = glyph.contours[sides.plus.contour]
+  const total = contour.total
+  const radius = Math.hypot(sides.plus.point.x - sides.minus.point.x, sides.plus.point.y - sides.minus.point.y) / 2
+  const window = Math.max(radius * 0.3, total * 0.002)
+  const headingPlus = headingAt(contour, sides.plus.arc, window)
+  // The outline arrives by the side it runs towards the end along.
+  const [first, second] = headingPlus.x * axis.x + headingPlus.y * axis.y > 0 ? [sides.plus, sides.minus] : [sides.minus, sides.plus]
+  const length = forwardOffset(first.arc, second.arc, total)
+  if (!(length > 0) || length > total * 0.6) return null
+  const along = (point) => (point.x - sample.point.x) * axis.x + (point.y - sample.point.y) * axis.y
+  const across = (point) => axis.x * (point.y - sample.point.y) - axis.y * (point.x - sample.point.x)
+  const sharp = new Set(contour.sharp)
+  const points = [{ offset: 0, point: first.point, sharp: false }]
+  contour.points.forEach((point, index) => {
+    const offset = forwardOffset(first.arc, contour.cum[index], total)
+    if (offset > 0 && offset < length) points.push({ offset, point, sharp: sharp.has(contour.cum[index]) })
+  })
+  points.push({ offset: length, point: second.point, sharp: false })
+  points.sort((a, b) => a.offset - b.offset)
+  for (const entry of points) {
+    entry.u = along(entry.point)
+    entry.v = across(entry.point)
+  }
+  // Where the outline leaves each side: the last point still on the line the
+  // side ran along at the station.
+  const departure = (hit, order) => {
+    const heading = headingAt(contour, hit.arc, window)
+    let last = order[0]
+    for (const entry of order) {
+      const off = Math.abs(heading.x * (entry.point.y - hit.point.y) - heading.y * (entry.point.x - hit.point.x))
+      if (off > radius * DEPARTURE) break
+      last = entry
+    }
+    return last
+  }
+  // The tip on each side is the point of the end furthest out diagonally:
+  // towards the end and away from the axis to that side alike (the corner of
+  // a cut, the outer corner of a serif or slab, the shoulder of a round
+  // cap). Where sharp vertices are about as far out (both corners of a level
+  // cut on a stroke at 45 degrees are, and every point between them), the tip
+  // is the one that points most nearly that way, and no vertex is the tip of
+  // both sides. Looked for round the whole end, not either side of the axis:
+  // the axis of a stroke with a serif on one side leaves the ink anywhere.
+  const side = Math.sign(points[0].v) || 1
+  const diagonal = (sign) => {
+    const x = axis.x - sign * axis.y
+    const y = axis.y + sign * axis.x
+    const length = Math.hypot(x, y)
+    return { x: x / length, y: y / length }
+  }
+  for (const entry of points) {
+    if (!entry.sharp) continue
+    const arc = first.arc + entry.offset
+    const before = headingAt(contour, arc - window / 2, window / 2)
+    const after = headingAt(contour, arc + window / 2, window / 2)
+    const length = Math.hypot(before.x - after.x, before.y - after.y) || 1
+    entry.out = { x: (before.x - after.x) / length, y: (before.y - after.y) / length }
+  }
+  const facing = (entry, sign) => entry.out.x * diagonal(sign).x + entry.out.y * diagonal(sign).y
+  const tip = (sign) => {
+    const score = (entry) => entry.u + entry.v * sign
+    let best = points[0]
+    for (const entry of points) if (score(entry) > score(best)) best = entry
+    let corner = null
+    for (const entry of points) {
+      if (!entry.sharp || score(entry) < score(best) - radius * 0.5 || facing(entry, sign) < facing(entry, -sign)) continue
+      if (!corner || facing(entry, sign) > facing(corner, sign)) corner = entry
+    }
+    return corner ?? best
+  }
+  const TL = tip(side)
+  const TR = tip(-side)
+  // Where the outline leaves each side, no later than the tip.
+  const L = { offset: Math.min(departure(first, points).offset, TL.offset) }
+  const R = { offset: Math.max(departure(second, [...points].reverse()).offset, TR.offset) }
+  const end = points
+  // Where the axis leaves the ink between the tips (the apex of a round cap).
+  let M = null
+  for (let index = 0; index + 1 < end.length; index += 1) {
+    const a = end[index]
+    const b = end[index + 1]
+    if ((a.v > 0) === (b.v > 0) || a.offset < TL.offset || b.offset > TR.offset) continue
+    const f = a.v / (a.v - b.v)
+    const u = a.u + (b.u - a.u) * f
+    if (!M || u > M.u) M = { offset: a.offset + (b.offset - a.offset) * f, u }
+  }
+  return { contour: sides.plus.contour, start: first.arc, total, L: L.offset, TL: TL.offset, M: M ? M.offset : null, TR: TR.offset, R: R.offset }
+}
+
+// Whether the end of a stroke is where a loop was cut open.
+function atCut(list, toward, cuts) {
+  const tip = list.samples[toward < 0 ? 0 : list.samples.length - 1].point
+  return cuts.some((cut) => Math.hypot(cut.point.x - tip.x, cut.point.y - tip.y) < list.branch.radius * 2.5 + cut.gap)
+}
+
+// Anchors at the ends of strokes both glyphs have: landmark to landmark.
+function endAnchors(fromGlyph, toGlyph, match) {
+  const listOf = { from: new Map(match.fromLists.map((list) => [list.branch.id, list])), to: new Map(match.toLists.map((list) => [list.branch.id, list])) }
+  const glyphs = { from: fromGlyph, to: toGlyph }
+  const lists = { from: match.fromLists, to: match.toLists }
+  // A serif's centre line is no stroke: its ends are part of the end of the
+  // stroke it grows from, and a stroke that lies along one (an arm of an "x"
+  // along half the slab that ends the other glyph's arm) is not matched to it.
+  const serifs = { from: serifBranches(fromGlyph), to: serifBranches(toGlyph) }
+  // Every pair of ends that lie beyond the same matched stretch.
+  const candidates = []
+  const visit = (coverage, ownSide) => {
+    const otherSide = ownSide === 'from' ? 'to' : 'from'
+    for (const { list, runs } of coverage) {
+      if (list.branch.closed || serifs[ownSide].has(list.branch.id)) continue
+      const strokes = runs.filter((run) => !serifs[otherSide].has(run.otherBranch))
+      if (!strokes.length) continue
+      for (const toward of [-1, 1]) {
+        // The matched stretch nearest this end.
+        const run = strokes.reduce((best, candidate) => (!best || (toward < 0 ? candidate.first < best.first : candidate.last > best.last) ? candidate : best), null)
+        const other = listOf[otherSide].get(run.otherBranch)
+        if (!other || other.branch.closed) continue
+        const ownIndex = toward < 0 ? run.first : run.last
+        const partner = run.hits[ownIndex - run.first]
+        if (!partner) continue
+        const sample = list.samples[ownIndex]
+        const same = sample.tangentNorm.x * partner.tangentNorm.x + sample.tangentNorm.y * partner.tangentNorm.y >= 0
+        // Not the ends a loop cut open has: those are laid on the stroke the
+        // cut mirrors (loopOpeningAnchors) or retract (tailsOf).
+        if (atCut(list, toward, match.cuts[ownSide]) || atCut(other, same ? toward : -toward, match.cuts[otherSide])) continue
+        const own = endStation(glyphs[ownSide], lists[ownSide], list, ownIndex, toward)
+        if (!own) continue
+        const theirs = endStation(glyphs[otherSide], lists[otherSide], other, partner.index, same ? toward : -toward)
+        if (!theirs) continue
+        const distance = Math.hypot(own.sample.norm.x - theirs.sample.norm.x, own.sample.norm.y - theirs.sample.norm.y)
+        candidates.push(ownSide === 'from' ? { from: own, to: theirs, distance } : { from: theirs, to: own, distance })
+      }
+    }
+  }
+  visit(match.from, 'from')
+  visit(match.to, 'to')
+  // One partner per end: the nearest first.
+  candidates.sort((a, b) => a.distance - b.distance)
+  const used = { from: new Set(), to: new Set() }
   const anchors = []
-  const toListOf = new Map(match.toLists.map((list) => [list.branch.id, list]))
-  const scale = (toGlyph.size || 1) / (fromGlyph.size || 1)
-  for (const { list, runs } of match.from) {
-    const last = list.samples.length - 1
-    const step = list.samples[1] ? list.samples[1].s - list.samples[0].s : 1
-    const near = Math.max(2, Math.round((list.branch.radius * 2.5) / Math.max(step, 1e-9)))
-    for (const atStart of [true, false]) {
-      if (!endsFreely(fromGlyph, list.branch, atStart)) continue
-      const run = runs.find((candidate) => (atStart ? candidate.first <= near : candidate.last >= last - near))
-      if (!run) continue
-      const partner = run.hits[atStart ? 0 : run.hits.length - 1]
-      const other = toListOf.get(run.otherBranch)
-      if (!partner || !other) continue
-      const otherLast = other.samples.length - 1
-      const otherStep = other.samples[1] ? other.samples[1].s - other.samples[0].s : 1
-      const otherNear = Math.max(2, Math.round((other.branch.radius * 2.5) / Math.max(otherStep, 1e-9)))
-      const otherAtStart = partner.index <= otherLast - partner.index
-      if (!endsFreely(toGlyph, other.branch, otherAtStart)) continue
-      if (Math.min(partner.index, otherLast - partner.index) > otherNear) continue
-      // Strokes only: a dot (a stub or a point of centre line) is a blob,
-      // not a stroke with ends.
-      if (list.branch.length < list.branch.radius * 3 || other.branch.length < other.branch.radius * 3) continue
-      let own = endOf(fromGlyph, list, atStart)
-      let theirs = endOf(toGlyph, other, otherAtStart)
-      if (!own || !theirs) continue
-      // A serif's centre line may turn along the serif at the very end (up a
-      // diagonal arm, then level to the serif's tip as its own short branch):
-      // seen from there the end points the wrong way. Such a short branch
-      // heads where its plain partner does.
-      const short = (entry) => entry.branch.length <= entry.branch.radius * CAP_WIDTH
-      if (own.direction.x * theirs.direction.x + own.direction.y * theirs.direction.y < Math.cos(Math.PI * 20 / 180)) {
-        if (short(other) && own.straight && !hasSpurs(own)) theirs = endOf(toGlyph, other, otherAtStart, own.direction) ?? theirs
-        else if (short(list) && theirs.straight && !hasSpurs(theirs)) own = endOf(fromGlyph, list, atStart, theirs.direction) ?? own
-      }
-      // The end with the serif is projected onto the plain one.
-      const fromCornered = hasSpurs(own) && !hasSpurs(theirs)
-      const pairs = fromCornered ? capPairs(own, theirs, scale) : capPairs(theirs, own, 1 / scale)
-      if (!pairs) continue
-      for (const pair of pairs) {
-        anchors.push({
-          fromContour: own.contourIndex,
-          fromArc: fromCornered ? pair.cornered : pair.round,
-          toContour: theirs.contourIndex,
-          toArc: fromCornered ? pair.round : pair.cornered,
-          weight: 1,
-          strong: true,
-          kind: 'cap'
-        })
-      }
+  for (const pair of candidates) {
+    if (used.from.has(pair.from.key) || used.to.has(pair.to.key)) continue
+    const a = endLandmarks(fromGlyph, pair.from)
+    const b = endLandmarks(toGlyph, pair.to)
+    if (!a || !b) continue
+    used.from.add(pair.from.key)
+    used.to.add(pair.to.key)
+    const gap = { a: a.total * END_GAP, b: b.total * END_GAP }
+    const apart = (end, room, i, j) => Math.abs(end[j] - end[i]) >= room
+    const names = new Set(['L', 'TL', 'M', 'TR', 'R'])
+    // A pointed end has one tip (or the tips lie the other way round the
+    // outline: an end too odd to tell its sides apart).
+    if (a.TR - a.TL < gap.a || b.TR - b.TL < gap.b) {
+      names.delete('TR')
+      names.delete('M')
+      a.TL = (a.TL + a.TR) / 2
+      b.TL = (b.TL + b.TR) / 2
+    } else if (a.M === null || b.M === null || !apart(a, gap.a, 'TL', 'M') || !apart(a, gap.a, 'M', 'TR') || !apart(b, gap.b, 'TL', 'M') || !apart(b, gap.b, 'M', 'TR')) {
+      names.delete('M')
+    }
+    // A tip in the corner the side ends in (a plain cut): the side's landmark
+    // stands back from the corner, unless both ends are like that.
+    for (const [side, tip, back] of [['L', 'TL', -1], ['R', 'TR', 1]]) {
+      const inA = apart(a, gap.a, side, tip)
+      const inB = apart(b, gap.b, side, tip)
+      if (!inA && !inB) names.delete(side)
+      else if (!inA) a[side] = a[tip] + back * gap.a
+      else if (!inB) b[side] = b[tip] + back * gap.b
+    }
+    for (const name of names) {
+      anchors.push({
+        fromContour: a.contour,
+        fromArc: (((a.start + a[name]) % a.total) + a.total) % a.total,
+        toContour: b.contour,
+        toArc: (((b.start + b[name]) % b.total) + b.total) % b.total,
+        weight: 1,
+        strong: true,
+        kind: 'end'
+      })
     }
   }
   return anchors
@@ -1116,7 +1212,7 @@ export function strokeAnchors(fromGlyph, toGlyph, match, contourPairs = []) {
   const backward = new Map(contourPairs.map(([a, b]) => [b, a]))
   if (!match) return { anchors: [], stretches: { from: [], to: [] } }
   const spacing = (fromGlyph.size || 1) / 14
-  const anchors = [...sideAnchors(fromGlyph, toGlyph, match, spacing), ...junctionAnchors(fromGlyph, toGlyph, match), ...capAnchors(fromGlyph, toGlyph, match)]
+  const anchors = [...sideAnchors(fromGlyph, toGlyph, match, spacing), ...junctionAnchors(fromGlyph, toGlyph, match), ...endAnchors(fromGlyph, toGlyph, match)]
   const stretches = { from: [], to: [] }
   for (const tail of match.tails.from) {
     const made = tailAnchors(fromGlyph, toGlyph, match.fromLists, match.toLists, tail, forward)

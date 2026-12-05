@@ -98,3 +98,40 @@ test('analysis failures never throw', () => {
   assert.equal(matchStrokes(null, null), null)
   assert.deepEqual(strokeAnchors(null, null, null), { anchors: [], stretches: { from: [], to: [] } })
 })
+
+// A plain stem, and the same stem with a slab across its foot.
+const plainStem = rect(440, 100, 560, 900)
+const slabStem = [
+  { x: 440, y: 100 }, { x: 560, y: 100 }, { x: 560, y: 820 }, { x: 700, y: 820 },
+  { x: 700, y: 900 }, { x: 300, y: 900 }, { x: 300, y: 820 }, { x: 440, y: 820 }
+]
+
+test('a slab grows out of the corners a plain stem ends in', () => {
+  const from = glyph([plainStem])
+  const to = glyph([slabStem])
+  alignGlyphs(from, to)
+  const ends = strokeAnchors(from, to, matchStrokes(from, to), [[0, 0]]).anchors.filter((anchor) => anchor.kind === 'end')
+  const point = (contour, arc) => {
+    const s = ((arc % contour.total) + contour.total) % contour.total
+    const index = contour.cum.findLastIndex((value) => value <= s)
+    const a = contour.points[index % contour.points.length]
+    const b = contour.points[(index + 1) % contour.points.length]
+    const f = (s - contour.cum[index]) / (contour.cum[index + 1] - contour.cum[index] || 1)
+    return { x: a.x + (b.x - a.x) * f, y: a.y + (b.y - a.y) * f }
+  }
+  const landed = (corner) => ends
+    .map((anchor) => ({ a: point(from.contours[0], anchor.fromArc), b: point(to.contours[0], anchor.toArc) }))
+    .filter(({ a }) => Math.hypot(a.x - corner.x, a.y - corner.y) < 1)
+    .map(({ b }) => b)
+  // The stem's two foot corners go to the slab's two outer corners...
+  assert.deepEqual(landed({ x: 560, y: 900 }).map((p) => [Math.round(p.x), Math.round(p.y)]), [[700, 900]])
+  assert.deepEqual(landed({ x: 440, y: 900 }).map((p) => [Math.round(p.x), Math.round(p.y)]), [[300, 900]])
+  // ...and where the slab leaves the stem's sides lands just above them.
+  for (const side of [{ x: 560, y: 820 }, { x: 440, y: 820 }]) {
+    const pair = ends
+      .map((anchor) => ({ a: point(from.contours[0], anchor.fromArc), b: point(to.contours[0], anchor.toArc) }))
+      .find(({ b }) => Math.hypot(b.x - side.x, b.y - side.y) < 1)
+    assert.ok(pair, `the slab's start at ${side.x} is anchored`)
+    assert.ok(pair.a.x === side.x && pair.a.y > 870 && pair.a.y < 900, `on the stem's side just above its corner (${pair.a.x}, ${pair.a.y})`)
+  }
+})
