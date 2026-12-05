@@ -772,6 +772,12 @@ function flattenContour(scope, pathData, step) {
   for (const curve of path.curves ?? []) {
     const seg = curves.length
     const { point1, point2 } = curve
+    // A curve of no length (the union of overlapping contours leaves one
+    // where two outlines meet at a vertex of both) is left out: its vertex
+    // would stand for the next curve's, which is the same point, and
+    // everything along that next curve would be read off the empty one (a
+    // whole stem side drawn as one point, the foot serif under it a wedge).
+    if (!(curve.length > 1e-9)) continue
 
     if (curve.isStraight()) {
       curves.push([
