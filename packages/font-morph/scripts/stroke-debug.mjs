@@ -5,7 +5,6 @@
 // on both sides) and the morph at 25 / 50 / 75.
 //
 //   node scripts/stroke-debug.mjs --ids roboto,merriweather --char a --out file.png [--fonts DIR]
-//                                 [--align xo-yo-xs-ys]
 
 import fs from 'node:fs'
 import os from 'node:os'
@@ -23,9 +22,7 @@ const char = args.char ?? 'a'
 // Fonts as the app's slots name them (inter:700, inter:i, inter:o).
 const fonts = ids.map((id) => loadFontSpec(fontsDir, id, { parseFont, instanceFont }))
 const texts = fonts.map((font) => textPath(font, char))
-const alignCodes = { xo: 'xOffset', yo: 'yOffset', xs: 'xScale', ys: 'yScale' }
-const align = args.align ? Object.fromEntries(args.align.split('-').map((code) => [alignCodes[code], true])) : null
-const options = { ...(args.strokes === 'off' ? { strokes: false } : {}), ...(align ? { align } : {}) }
+const options = args.strokes === 'off' ? { strokes: false } : {}
 const morph = buildTextInterpolator(texts[0], texts[1], options)
 const debug = morph.debug[0]
 const strokes = debug?.structure?.strokes

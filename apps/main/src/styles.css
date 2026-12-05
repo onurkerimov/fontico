@@ -229,10 +229,6 @@ button:disabled {
   grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
-.menu-grid-4 {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-}
-
 .action-button,
 .chip {
   display: flex;

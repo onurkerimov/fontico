@@ -1029,12 +1029,12 @@ function addContourJoins(plan, from, to, options = {}) {
 // partner shrinks to. Returns the contexts and part matches to interpolate, or
 // null when the glyphs cannot be analysed (the caller then pairs parts by
 // their bounding boxes as before).
-function planGlyphStructure(from, to, align = null, forceOpen = null, options = {}) {
+function planGlyphStructure(from, to, forceOpen = null, options = {}) {
   try {
     let fromContext = skeletonContextForGlyph(from)
     let toContext = skeletonContextForGlyph(to)
     if (!fromContext || !toContext) return null
-    alignGlyphs(fromContext.analysis, toContext.analysis, align ?? {})
+    alignGlyphs(fromContext.analysis, toContext.analysis)
 
     const plan = planStructure(fromContext.analysis, toContext.analysis)
     addContourJoins(plan, fromContext.analysis, toContext.analysis, options)
@@ -1107,7 +1107,7 @@ function planGlyphStructure(from, to, align = null, forceOpen = null, options = 
         if (!rebuilt) return null
         if (side === 'from') fromContext = rebuilt
         else toContext = rebuilt
-        alignGlyphs(fromContext.analysis, toContext.analysis, align ?? {})
+        alignGlyphs(fromContext.analysis, toContext.analysis)
       }
     }
 
@@ -1521,7 +1521,7 @@ function keepClearOfCounters(outerInterpolators, holeInterpolators) {
 
 function buildCompoundGlyphInterpolator(from, to, options = {}) {
   const pointMapping = 'skeleton-curves'
-  const structured = planGlyphStructure(from, to, options.align, options.forceOpen ?? null, options)
+  const structured = planGlyphStructure(from, to, options.forceOpen ?? null, options)
   const outerMatches = structured?.outerMatches ?? matchShapeParts(from.outers, to.outers)
   const holeMatches = structured?.holeMatches ?? matchShapeParts(from.holes, to.holes)
   const context = structured?.context ?? { from: skeletonContextForGlyph(from), to: skeletonContextForGlyph(to) }
@@ -1637,7 +1637,7 @@ function directGlyphMasters(advances, direct, sides, options) {
         const from = contexts[order[0]]?.analysis
         const to = context?.analysis
         if (!from || !to) return { debug: null }
-        alignGlyphs(from, to, options.align ?? {})
+        alignGlyphs(from, to)
         return { debug: directPairingDebug(from, to) }
       })
       result.debug = gridDebug(built, order)
@@ -1683,7 +1683,7 @@ function directPairing(reference, other, options = {}) {
     const toRecords = toContext.records
     let debug = null
     if (options.debug) {
-      alignGlyphs(fromContext.analysis, toContext.analysis, options.align ?? {})
+      alignGlyphs(fromContext.analysis, toContext.analysis)
       debug = directPairingDebug(fromContext.analysis, toContext.analysis)
     }
     return {
@@ -1708,9 +1708,6 @@ function directPairing(reference, other, options = {}) {
   }
 }
 
-// options.align = { xOffset, yOffset, xScale, yScale, method }: fit that part
-// of the placement of each glyph of `to` over its partner in `from` on their
-// centre lines before anything is matched.
 // options.polyline: polygon output instead of curves (tests / debugging).
 // Older callers passed (from, to, contourMode, mapper, options); the two
 // strings are ignored, except that 'skeleton-corners' selects polyline output.

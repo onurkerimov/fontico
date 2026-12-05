@@ -92,17 +92,8 @@ const skeletonOverlayOptions = [
   { value: 'aligned', label: 'Aligned center lines' },
   { value: 'parts', label: 'Stroke parts' }
 ]
-const skeletonAlignOptions = [
-  { value: 'xOffset', code: 'xo', label: 'X offset' },
-  { value: 'yOffset', code: 'yo', label: 'Y offset' },
-  { value: 'xScale', code: 'xs', label: 'X scale' },
-  { value: 'yScale', code: 'ys', label: 'Y scale' }
-]
-const noSkeletonAlign = { xOffset: false, yOffset: false, xScale: false, yScale: false }
-const skeletonAlignMethods = [
-  { value: 'closest', label: 'Closest points' },
-  { value: 'landmarks', label: 'Landmarks' }
-]
+// Everything the engine is given besides the fonts and the text.
+const morphOptions = {}
 const skeletonOverlayColors = { pair: '#12a150', unmatched: '#8a8a8a', change: '#e11dff' }
 // Each font has one colour wherever it shows: the dot by its name, its
 // spoke of the triangle, and its lines in the overlay.
@@ -144,8 +135,6 @@ const defaultState = {
   customText: '',
   composition: 50,
   skeletonOverlay: 'off',
-  skeletonAlign: noSkeletonAlign,
-  skeletonAlignMethod: 'closest',
   constraints: {
     A: { category: 'Sans Serif', trait: 'any' },
     B: { category: 'Serif', trait: 'any' },
@@ -524,15 +513,6 @@ function sliceSpec(char, [from, to]) {
   return `${char}\u0001${from.toFixed(3)}:${to.toFixed(3)}`
 }
 
-function encodeSkeletonAlign(align) {
-  return skeletonAlignOptions.filter((option) => align?.[option.value]).map((option) => option.code).join('-')
-}
-
-function decodeSkeletonAlign(value) {
-  const codes = (value ?? '').split('-')
-  return Object.fromEntries(skeletonAlignOptions.map((option) => [option.value, codes.includes(option.code)]))
-}
-
 function clampPercent(value) {
   return Math.max(0, Math.min(100, Math.round(Number(value) || 0)))
 }
@@ -563,7 +543,7 @@ function slotShares(mode, x, y, z = 0) {
   return { A: 1 - fx, B: fx }
 }
 
-// URL: [bg fg] a b mix [text text2 overlay focus align alignby], then with three fonts
+// URL: [bg fg] a b mix [text text2 overlay focus], then with three fonts
 // fonts=3 c mix2 (mix = share of B, mix2 = share of C), with four fonts
 // fonts=4 a2 b2 mix2, with eight fonts=8 a2 b2 az bz a2z b2z mix2 mix3.
 // A slot is a family id with an optional style: a=inter, a2=inter:700,
@@ -575,7 +555,7 @@ function slotShares(mode, x, y, z = 0) {
 // text into text2, character by character). pairing=place: its letters pair
 // by where they stand rather than in order; pairing=whole: no letter is cut,
 // the ones without a partner shrink to nothing (see pairTextLines).
-function encodeState({ palette, mode, picks, customText, customText2 = '', textPairing = 'order', position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }) {
+function encodeState({ palette, mode, picks, customText, customText2 = '', textPairing = 'order', position, constraints, skeletonOverlay, focusSlot }) {
   const params = new URLSearchParams()
   // The colours only when they are not the default ones.
   if (toHex(palette.bg) !== toHex(defaultPalette.bg) || toHex(palette.text) !== toHex(defaultPalette.text)) {
@@ -591,10 +571,6 @@ function encodeState({ palette, mode, picks, customText, customText2 = '', textP
   if (skeletonOverlay && skeletonOverlay !== 'off') {
     params.set('overlay', skeletonOverlay)
     if (slotsByMode[mode].includes(focusSlot)) params.set('focus', slotParams[focusSlot])
-  }
-  if (encodeSkeletonAlign(skeletonAlign)) {
-    params.set('align', encodeSkeletonAlign(skeletonAlign))
-    if (skeletonAlignMethod && skeletonAlignMethod !== 'closest') params.set('alignby', skeletonAlignMethod)
   }
   if (mode !== 2) {
     params.set('fonts', String(mode))
@@ -705,8 +681,6 @@ function decodeState(previous = null, search = window.location.search) {
     ),
     skeletonOverlay: decodeOption(params.get('overlay'), skeletonOverlayOptions, defaultState.skeletonOverlay),
     focusSlot: slotsByMode[mode].find((slot) => slotParams[slot] === params.get('focus')) ?? null,
-    skeletonAlign: decodeSkeletonAlign(params.get('align')),
-    skeletonAlignMethod: decodeOption(params.get('alignby'), skeletonAlignMethods, defaultState.skeletonAlignMethod),
     constraints
   }
 }
@@ -1976,8 +1950,6 @@ function App() {
   const [hoverSlot, setHoverSlot] = useState(null)
   const [shownFocus, setShownFocus] = useState(initial.focusSlot)
   const lastOverlayRef = useRef(initial.skeletonOverlay === 'off' ? 'skeleton' : initial.skeletonOverlay)
-  const [skeletonAlign, setSkeletonAlign] = useState(initial.skeletonAlign)
-  const [skeletonAlignMethod, setSkeletonAlignMethod] = useState(initial.skeletonAlignMethod)
   const [constraints, setConstraints] = useState(initial.constraints)
   const skipHistoryPushRef = useRef(true)
   const lastHistoryPushRef = useRef(0)
@@ -2043,9 +2015,6 @@ function App() {
   const secondText = mode === 2 && textTwoOn ? decodeCustomText(customText2) : ''
   const dual = Boolean(secondText) && secondText !== compositionText
   const textRows2 = useMemo(() => (dual ? wrapText([...secondText], previewAspect) : textRows), [dual, secondText, textRows, previewAspect])
-  const alignOptions = useMemo(() => ({ ...skeletonAlign, method: skeletonAlignMethod }), [skeletonAlign, skeletonAlignMethod])
-  // Everything the engine is given besides the fonts and the text.
-  const morphOptions = useMemo(() => ({ align: alignOptions }), [alignOptions])
 
   // Every slot: where its font comes from and, once the file is in, the font.
   const sources = useMemo(() => Object.fromEntries(slotNames.map((slot) => [slot, slotSource(picks[slot])])), [picks])
@@ -2065,7 +2034,7 @@ function App() {
   const activeFocus = overlayOn
     ? [hoverSlot, focusSlot].find((slot) => activeSlots.includes(slot)) ?? null
     : null
-  const stateForUrl = { palette, mode, picks, customText, customText2: textTwoOn ? customText2 : '', textPairing, position, constraints, skeletonOverlay, focusSlot, skeletonAlign, skeletonAlignMethod }
+  const stateForUrl = { palette, mode, picks, customText, customText2: textTwoOn ? customText2 : '', textPairing, position, constraints, skeletonOverlay, focusSlot }
   const query = encodeState(stateForUrl)
   const currentLook = looks.find((look) => lookQueries[look.id] === query)?.id ?? null
   const shareUrl = `${window.location.origin}${window.location.pathname}?${query}`
@@ -2198,8 +2167,6 @@ function App() {
     setSkeletonOverlay(next.skeletonOverlay)
     setFocusSlot(next.focusSlot)
     setHoverSlot(null)
-    setSkeletonAlign(next.skeletonAlign)
-    setSkeletonAlignMethod(next.skeletonAlignMethod)
     setConstraints(next.constraints)
     setOpenSlot(null)
   }
@@ -3084,28 +3051,7 @@ function App() {
                   </div>
                 </section>
                 <section>
-                  <h2>Skeleton alignment</h2>
-                  <div className="menu-grid menu-grid-4" role="group" aria-label="Skeleton alignment">
-                    {skeletonAlignOptions.map((option) => (
-                      <button
-                        key={option.value}
-                        type="button"
-                        className={`chip${skeletonAlign[option.value] ? ' active' : ''}`}
-                        aria-pressed={skeletonAlign[option.value]}
-                        onClick={() => setSkeletonAlign((current) => ({ ...current, [option.value]: !current[option.value] }))}
-                      >
-                        {option.label}
-                      </button>
-                    ))}
-                  </div>
-                  <label className="menu-row">
-                    <span>Align by</span>
-                    <select value={skeletonAlignMethod} onChange={(event) => setSkeletonAlignMethod(event.target.value)}>
-                      {skeletonAlignMethods.map((option) => (
-                        <option key={option.value} value={option.value}>{option.label}</option>
-                      ))}
-                    </select>
-                  </label>
+                  <h2>Skeleton</h2>
                   <label className="menu-row">
                     <span>Overlay</span>
                     <select value={skeletonOverlay} onChange={(event) => setSkeletonOverlay(event.target.value)}>

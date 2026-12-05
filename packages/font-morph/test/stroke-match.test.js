@@ -245,3 +245,74 @@ test('strokes that meet at a junction in both glyphs are tied stroke to stroke, 
     assert.equal(countCrossings(flatten(blendPieces(masters, [1 - t, t]))), 0, `no stroke crosses another at ${t}`)
   }
 })
+
+// The stroke pairing (the graph of strokes) of two outlines, either way round.
+function strokePairing(first, second) {
+  const from = glyph([first])
+  const to = glyph([second])
+  alignGlyphs(from, to)
+  const match = matchStrokes(from, to)
+  // Which stroke is which, told by where each stroke's middle lies.
+  const middle = (lists, id) => {
+    const { samples } = lists.find((list) => list.branch.id === id)
+    const { point } = samples[samples.length >> 1]
+    return `${Math.round(point.x / 20) * 20},${Math.round(point.y / 20) * 20}`
+  }
+  const pairs = [...match.graph.pairs].map(([id, pair]) => [middle(match.fromLists, id), middle(match.toLists, pair.to)])
+  return { from, to, match, pairs }
+}
+
+test('the stroke pairing does not depend on which glyph comes first', () => {
+  const forward = strokePairing(vee, cup)
+  const backward = strokePairing(cup, vee)
+  // Left arm, right arm and tail: all three, the same three either way.
+  assert.equal(forward.pairs.length, 3)
+  const key = (pairs) => pairs.map(([a, b]) => `${a}>${b}`).sort()
+  assert.deepEqual(key(forward.pairs), key(backward.pairs.map(([a, b]) => [b, a])))
+  // And so are the anchors round the junction.
+  const anchors = ({ from, to, match }) => strokeAnchors(from, to, match, [[0, 0]]).anchors
+    .filter((anchor) => anchor.kind === 'junction')
+    .map((anchor) => [anchor.fromContour, Math.round(anchor.fromArc), anchor.toContour, Math.round(anchor.toArc)])
+  const there = anchors(forward).map(([a, b, c, d]) => `${a}:${b}>${c}:${d}`).sort()
+  const back = anchors(backward).map(([a, b, c, d]) => `${c}:${d}>${a}:${b}`).sort()
+  assert.ok(there.length >= 3, 'the junction is tied')
+  assert.deepEqual(there, back)
+  // No stroke crosses another, whichever is first.
+  for (const [first, second] of [[vee, cup], [cup, vee]]) {
+    const masters = buildGlyphMasters(fontFor([first]), fontFor([second]), 'x')
+    for (const t of [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9]) {
+      assert.equal(countCrossings(flatten(blendPieces(masters, [1 - t, t]))), 0, `no crossing at ${t}`)
+    }
+  }
+})
+
+test('strokes keep their order round a junction: a glyph is never paired with its mirror image', () => {
+  // Whether the ends of a paired junction stand in the same order round it in
+  // both glyphs (a turn of it), judged from the angles they leave by.
+  const turned = (junction) => {
+    const count = junction.ends.length
+    const byAngle = (index) => [...junction.ends].sort((a, b) => a[index].angle - b[index].angle)
+    const order = byAngle(1)
+    const places = byAngle(0).map((pair) => order.indexOf(pair))
+    return places.every((place, index) => (place - places[0] + count) % count === index)
+  }
+  const { match, pairs } = strokePairing(vee, cup)
+  const whole = match.graph.junctions.filter((junction) => junction.complete)
+  assert.equal(whole.length, 1, 'the one junction of the two glyphs is paired')
+  assert.equal(whole[0].ends.length, 3)
+  assert.ok(turned(whole[0]))
+  // The left arm goes to the left arm (both start at the top left).
+  assert.ok(pairs.some(([a, b]) => a.startsWith('2') && b.startsWith('1')) || pairs.some(([a, b]) => Number(a.split(',')[0]) < 400 && Number(b.split(',')[0]) < 400), 'left arm to left arm')
+
+  // The same holds against the cup's mirror image, and against the vee's own:
+  // whatever is paired there is paired in the order it stands in.
+  const mirrored = cup.map((point) => ({ x: 900 - point.x, y: point.y })).reverse()
+  const flipped = strokePairing(vee, mirrored)
+  for (const junction of flipped.match.graph.junctions) {
+    if (junction.ends.length >= 3) assert.ok(turned(junction), 'no junction is paired with its mirror image')
+  }
+  const self = strokePairing(vee, vee.map((point) => ({ x: 900 - point.x, y: point.y })).reverse())
+  for (const junction of self.match.graph.junctions) {
+    if (junction.ends.length >= 3) assert.ok(turned(junction), 'no junction is paired with its mirror image')
+  }
+})

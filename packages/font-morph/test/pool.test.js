@@ -271,13 +271,12 @@ test('the pool builds glyphs in its workers and remembers them', async () => {
   assert.equal(pool.peek(keys, 'o'), o)
   assert.equal(await pool.glyph(keys, 'o'), o)
   assert.equal(sent('glyph').length, 2, 'a built glyph is not built again')
-  // Other fonts, or other alignment options, are other glyphs.
-  await pool.glyph(keys, 'o', { align: { xOffset: true, method: 'closest' } })
+  // Other fonts, or other options that change the outlines, are other glyphs.
+  await pool.glyph(keys, 'o', { direct: false })
   await pool.glyph(['bold', 'thin'], 'o')
   assert.equal(sent('glyph').length, 4)
-  // The alignment method alone changes nothing while nothing is fitted.
-  assert.equal(glyphKey(keys, 'o', { align: { method: 'landmarks' } }), glyphKey(keys, 'o', {}))
-  assert.notEqual(glyphKey(keys, 'o', { align: { xScale: true, method: 'landmarks' } }), glyphKey(keys, 'o', { align: { xScale: true } }))
+  // Options that are not the engine's (old links' alignment) change nothing.
+  assert.equal(glyphKey(keys, 'o', { align: { xScale: true, method: 'landmarks' } }), glyphKey(keys, 'o', {}))
   pool.dispose()
 })
 
@@ -301,7 +300,7 @@ test('every worker is given the fonts it needs, once', async () => {
   await withFonts(pool, ['thin', 'bold', 'wide'])
   const keys = ['thin', 'bold', 'wide']
   await Promise.all([...'lo-'].map((char) => pool.glyph(keys, char)))
-  await Promise.all([...'lo-'].map((char) => pool.glyph(keys, char, { align: { yScale: true } })))
+  await Promise.all([...'lo-'].map((char) => pool.glyph(keys, char, { direct: false })))
   assert.equal(logs.length, 3, 'three workers were started')
   for (const log of logs) {
     const fonts = log.filter((message) => message.op === 'font').map((message) => message.key)

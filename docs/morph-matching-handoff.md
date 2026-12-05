@@ -210,6 +210,79 @@ Still open here:
 - The 45° applicability test is a threshold: a junction just under it keeps
   the old behaviour.
 
+## Design: stroke correspondence first (the stroke graph)
+
+Before this, which stroke is which was read off a point-level pairing
+(`coverRuns`: every centre-line sample takes the nearest sample of the other
+glyph; `pairStrokes` then counted votes). It depended on which glyph came
+first, and a stroke could be laid on three different strokes piece by piece.
+Now the strokes are paired first, and everything else follows from that.
+
+**Graph model** (`strokeGraph`). One graph per glyph: the strokes (the
+branches of the centre line) are the edges; junctions and free ends are the
+nodes. A junction is the cluster of branch ends that meet in one place, with
+its ends in order of the angle they leave by. Each stroke is described in
+its own glyph's box (the glyph's own frame, not the placement of one glyph
+over the other, so the description of a glyph never depends on its partner):
+eight points along it, its length, its weight relative to the glyph's usual
+stroke, and what each end is (free or a junction).
+
+**Pairing** (`matchStrokeGraphs`): the assignment of strokes to strokes that
+costs least, found by exhaustive search with pruning (glyph graphs have a
+handful of edges; a budget caps pathological ones).
+
+- A pair costs: how far apart the two strokes lie (mean distance between
+  their points), half of how differently they are shaped (the same after
+  moving one onto the other), `DIRECTION` × how far their end-to-end
+  directions differ (scaled down for strokes that curl), `END_MISMATCH` for
+  an end that is free in one glyph and a junction in the other, and a little
+  for a different weight. Both orientations are tried; the pairing says which
+  end is which.
+- A stroke without a partner costs `UNPAIRED.base + UNPAIRED.length × its
+  length`: a long stroke wants a partner badly, a spur hardly.
+- Hard rules: strokes that meet at a junction go to strokes that meet at
+  *one* junction (junction to junction, one to one), and in the **same order
+  round it** — a turn of it, never its mirror image. Two ends closer than
+  `ORDER_SLACK` (35°) may stand in either order (a tail that leaves its bowl
+  along the bowl's own side has no order worth the name).
+- The cost and the rules are symmetric, so A → B pairs the same strokes as
+  B → A.
+
+**Counters.** Strokes round paired counters are not assigned one by one: a
+bowl is one closed stroke in one glyph and two or three arcs between
+junctions in another. They stay with the counter pairing (laid on each other
+by angle round the counter, as before). They do take part in the order round
+a junction, each as "the way round counter N it leaves by".
+
+**Tails, spurs, serifs.** A stroke the pairing leaves without a partner is a
+stroke only one glyph has: `tailsOf` decides as before whether it retracts
+(a tail) or is short enough to be left to the corner matching and the end
+model. A serif spur usually pairs with the serif spur in the same place, or
+stays alone at little cost; the direction term keeps a spur from pairing with
+a stroke stub that happens to sit there (the top of a stem above a junction
+against a serif leaving sideways). A spur whose partner is a real stroke is
+a stroke: the crossbar of a "t" whose stem stops at it is the crossbar, not
+the slab its stem ends in (`endAnchors`).
+
+**What follows from the pairing.**
+
+- *Place pairing* (`coverRuns`): a stroke with a counterpart is laid on that
+  stroke and no other; only strokes without one may lie on any stroke (that
+  is how a tail finds the stroke it grows from).
+- *Stroke ends* (`endAnchors`): two ends pair only if their strokes are each
+  other's counterpart, or neither has one.
+- *Junctions* (`crotchAnchors`): the paired junctions come straight from the
+  graph, with which stroke end is which. A junction is tied when every
+  stroke at it has its counterpart at the other.
+- *Necks* (`junctionAnchors`): vetoed only when the graph pairs either
+  stroke with another.
+
+**Replaced:** `pairStrokes` (votes), `pairedJunctions` and its elimination
+rule, the `matchBranches` vetoes inside `stroke-match.js`, the "two stubs"
+rule. **Kept:** the stroke-end model, tails and the squeeze, the crotch
+rules, counter pairing by angle, and `coverRuns` as the registration along a
+pair (no longer as the judge of which stroke is which).
+
 ## Open task 2: g crossing its counter
 
 - Actor (slanted) → Libre Caslon Display:

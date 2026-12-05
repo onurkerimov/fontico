@@ -7,8 +7,7 @@
 //
 // Per set it writes DIR/<set>.json: for every character the compatible masters
 // (advances and the cubic pieces of every contour, every number as JavaScript
-// prints it) and the blend at several points of the design space, then a few
-// characters again with the skeleton alignment options on. The two-font
+// prints it) and the blend at several points of the design space. The two-font
 // sets also dump buildTextInterpolator on a few words, and every set the
 // hash of its exported variable font. Two dumps of the same
 // engine are byte-identical; compare with `cmp` or `shasum`.
@@ -41,8 +40,6 @@ export const SETS = {
   // the way the app makes them (a file pinned at a weight, then slanted).
   cube1: ['inter', 'inter:o', 'inter@700', 'inter@700:o', 'roboto', 'roboto:o', 'roboto@700', 'roboto@700:o']
 }
-const ALIGN_METHODS = ['closest', 'landmarks']
-const ALIGN_CHARS = 'aegRQ&4$fy'
 const WORDS = ['Hamburgefonstiv', 'Inter\nPlayfair', 'Quick & 49$']
 const locations = {
   2: [[0], [0.25], [0.5], [0.75], [1]],
@@ -82,7 +79,7 @@ for (const name of wanted) {
   if (args.warm !== 'yes') engine.clearGlyphCache?.()
   // Parsing is not part of the build time.
   for (const item of fonts) item.charToGlyph('a').getPath(0, 0, 1000)
-  const dump = { set: name, fonts: set.fonts, options: setOptions, glyphs: {}, aligned: {}, words: {} }
+  const dump = { set: name, fonts: set.fonts, options: setOptions, glyphs: {}, words: {} }
   const build = (char, extra = {}) => {
     const options = { ...setOptions, ...extra }
     if (fonts.length === 2) return engine.buildGlyphMasters(fonts[0], fonts[1], char, options)
@@ -99,14 +96,6 @@ for (const name of wanted) {
   const started = performance.now()
   const built = characters.map((char) => build(char))
   timings[name] = { glyphs: characters.length, buildMs: Math.round(performance.now() - started) }
-  // The skeleton alignment options of the app, on a few characters.
-  for (const method of ALIGN_METHODS) {
-    const align = { xOffset: true, yOffset: true, xScale: true, yScale: true, method }
-    dump.aligned[method] = Object.fromEntries([...ALIGN_CHARS].map((char) => {
-      const masters = build(char, { align })
-      return [char, masters && { flat: masters.flat ?? false, advances: masters.advances, contours: masters.contours.map((contour) => contour.masters) }]
-    }))
-  }
   characters.forEach((char, index) => {
     const masters = built[index]
     dump.glyphs[char] = masters && {
