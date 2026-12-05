@@ -5,10 +5,12 @@ server (`pnpm dev`, port 5174 in these links; the root script runs `apps/main`).
 
 ## State of the repo
 
-- Working tree, **not committed**: the lowercase-a work in `stroke-match.js`
-  (`tailAnchors`, `pairLandmarks`, `tailEndStation`) and its regression test
-  in `test/stroke-match.test.js` (task 1), and the junction pairing for
-  crossing strokes (section after task 1). Tests pass (124/124).
+- Committed: the lowercase-a work (task 1) and the first junction pairing for
+  crossing strokes.
+- Working tree, **not committed**: the stroke graph in `stroke-match.js`, the
+  cut-lip fix in `skeleton-corners.js` (`cutAtJunction`, `loopOpeningAnchors`)
+  and two tests in `test/stroke-match.test.js`; see "Design: stroke
+  correspondence first". Tests pass (123/123).
 
 ## How the engine pairs two glyphs (short map)
 
@@ -191,24 +193,9 @@ same. Every a is byte-identical. Artifact sweep unchanged (361 folds).
 Test: `strokes that meet at a junction in both glyphs are tied stroke to
 stroke, crotch to crotch` (fails before the change).
 
-Still open here:
-
-- **The votes still come from place.** `pairStrokes` is a stroke-level
-  reading of a point-level pairing, so it can differ by direction (the
-  synthetic cup / vee of the test pairs right as cup → vee, but as vee → cup
-  the vee's right arm is voted onto the cup's tail and no junction is
-  paired). A real stroke-first matcher would pair the centre-line graphs
-  themselves (junction to junction, end to end, order round each junction)
-  and derive the place pairing from that; `matchBranches` is the wrong tool
-  (greedy, positional). That is the next step, and a larger one.
-- Only junctions of the same degree with every stroke paired are tied. A
-  junction with a serif spur in one glyph, or a stroke only one glyph has,
-  is left to the corner matching.
-- Aref Ruqaa → Lexend Giga y: the tail's end narrows to a point at 65–80%
-  (before and after this change; an end-anchor problem, not a crossing).
-- Huninn → Trirong g still has one crossing at about 85% (one step of 19; where the lower loop closes on its neck), and sansita → sorts-mill-goudy g two at 75–80%.
-- The 45° applicability test is a threshold: a junction just under it keeps
-  the old behaviour.
+The vote-based `pairStrokes` / `pairedJunctions` described above have since
+been replaced by the stroke graph (next section); the crotch rule itself
+stays.
 
 ## Design: stroke correspondence first (the stroke graph)
 
@@ -232,12 +219,20 @@ costs least, found by exhaustive search with pruning (glyph graphs have a
 handful of edges; a budget caps pathological ones).
 
 - A pair costs: how far apart the two strokes lie (mean distance between
-  their points), half of how differently they are shaped (the same after
-  moving one onto the other), `DIRECTION` × how far their end-to-end
-  directions differ (scaled down for strokes that curl), `END_MISMATCH` for
-  an end that is free in one glyph and a junction in the other, and a little
-  for a different weight. Both orientations are tried; the pairing says which
-  end is which.
+  their points; beyond `FAR` of the box it counts three times), half of how
+  differently they are shaped (the same after moving one onto the other),
+  `DIRECTION` × how far their end-to-end directions differ (scaled down for
+  strokes that curl), `LENGTH` × the difference of their lengths,
+  `END_MISMATCH` for an end that is free in one glyph and a junction in the
+  other, and a little for a different weight. Both orientations are tried;
+  the pairing says which end is which.
+- **A stroke that runs through a junction.** One stroke of one glyph may be
+  two of the other that meet at a junction, taken as one (the two bowls of a
+  "3" with a spur between them against a "3" drawn in one stroke), for
+  `THROUGH` extra. Both parts must be strokes in their own right
+  (`TAIL_MINIMUM`), the junction they run through goes to no junction, and
+  nothing else with a counterpart ends at it (what leaves a stroke on its way
+  is a spur or a tail of that stroke).
 - A stroke without a partner costs `UNPAIRED.base + UNPAIRED.length × its
   length`: a long stroke wants a partner badly, a spur hardly.
 - Hard rules: strokes that meet at a junction go to strokes that meet at
@@ -267,10 +262,12 @@ the slab its stem ends in (`endAnchors`).
 **What follows from the pairing.**
 
 - *Place pairing* (`coverRuns`): a stroke with a counterpart is laid on that
-  stroke and no other; only strokes without one may lie on any stroke (that
+  stroke (or the two it is in the other glyph) and no other; only strokes without one may lie on any stroke (that
   is how a tail finds the stroke it grows from).
-- *Stroke ends* (`endAnchors`): two ends pair only if their strokes are each
-  other's counterpart, or neither has one.
+- *Stroke ends* (`endAnchors`): a spur the pairing gives a real stroke for a
+  partner is a stroke, and the stroke it leaves does not end there. So the
+  top of a stem that goes on through its crossbar is never paired with "the
+  slab" a stem that stops at its crossbar ends in.
 - *Junctions* (`crotchAnchors`): the paired junctions come straight from the
   graph, with which stroke end is which. A junction is tied when every
   stroke at it has its counterpart at the other.
@@ -282,6 +279,78 @@ rule, the `matchBranches` vetoes inside `stroke-match.js`, the "two stubs"
 rule. **Kept:** the stroke-end model, tails and the squeeze, the crotch
 rules, counter pairing by angle, and `coverRuns` as the registration along a
 pair (no longer as the judge of which stroke is which).
+
+### Outcome (working tree, not committed)
+
+Switched over: `strokeGraph`, `strokeUnit`, `strokePairCost`, `sameOrder`,
+`matchStrokeGraphs` in `stroke-match.js`; `matchStrokes` returns the pairing
+as `match.graph` (`pairs`, `partners`, `junctions`).
+
+| Case | Before | After |
+|---|---|---|
+| Synthetic vee ↔ cup y | junction tied one way only | same pairing and the same anchors both ways |
+| Lexend Giga ↔ Aref Ruqaa y, Huninn ↔ Trirong g, Sansita → Sorts Mill Goudy g | clean (junction rule) | same |
+| y of Lepcha → Cormorant, Cormorant → Roboto, Smooch → Bree, Kodchasan → Crete | clean | same |
+| Noto Sans Old North Arabian ↔ Prata t | crossbar doubled from 13% to 88% | clean both ways, as at d475c50 |
+| Miranda Sans ↔ Caladea g | lower loop a solid blob from 13% to 88% | loop unrolls cleanly both ways |
+| Afacad Flux → Noto Serif Kannada 4 | bar splits off and doubles | one bar (the stem top shows through as a small tab) |
+| Public Sans → Scope One G | 7 of 19 steps cross | 0 |
+| every a of the regression set | | byte-identical |
+
+Tests 123/123. Artifact sweep: 358 folds (361 before), 1729 flagged cells
+(1732); no glyph has more folds; three glyphs are slightly worse on other
+counts (grid2 `m` seams 11 → 14, pair2 `$` seams 0 → 1, pair2 `*` outside
+6 → 7). Regression set (41 pairs × 64 glyphs): 564 → 549 steps with a
+crossing; the only glyph with more is the 4 above (2 → 5 steps, the tab).
+
+**The t** (root cause): Prata's stem stops at its crossbar, so the end model
+saw the crossbar as the slab the stem ends in, and paired "that end" with
+the top of Noto's stem, which goes on through its bar. Noto's own bar was
+then left with nothing and a second bar grew. Now the graph pairs bar with
+bar; a spur whose partner is a real stroke is a stroke, and the stem does
+not end there.
+
+**The Miranda g** (root cause, `skeleton-corners.js`): since d3ec40e the cut
+that opens the lower loop is moved along the loop to the junction with the
+link (`cutAtJunction`), so that the whole loop unrolls into the tail. But
+`loopOpeningAnchors` still chose which lip of the cut is the stroke's end by
+comparing the outline's heading at the cut with the heading of the other
+glyph's tail tip, and after the move the loop has turned a quarter away from
+that: it took the wrong lip, the tail's tip was tied to the start of the
+loop, and the whole counter was squeezed onto the tip. The moved cut now
+carries the heading of the stroke where it is (`op.heading`). d3ec40e's own
+test still passes.
+
+Tests added: `the stroke pairing does not depend on which glyph comes first`
+and `strokes keep their order round a junction` (an invariant check: it does
+not fail if the order rule is taken out, because no synthetic shape was
+found where the cheapest pairing is a mirrored one).
+
+Still open:
+
+- **`matchBranches` is still used outside `stroke-match.js`**: the corner
+  matching's cost (`featureCost`, `alignContours`), `unmatchedStrokeEnds`
+  (which strokes may retract) and the overlay in `index.js`. Feeding them the
+  graph needs the graph built before `alignContours` runs (or moved into its
+  own module, which `skeleton-corners.js` can import).
+- **The 45° applicability test of the crotch rule is still there.** Tying
+  every paired junction was measured again with the graph: the regression set
+  gets better (549 → 541 steps with a crossing), but the sweep gets worse
+  (359 folds, grid2 `K` gains one; seams of `k` 1 → 9 in grid1 and 19 → 36 in
+  grid2, 1333 → 1356 in all). The anchors just clear of a junction disturb
+  joins the corner matching already has right; that is what has to be solved
+  before the threshold can go.
+- **One-to-two only.** A stroke can be two strokes of the other glyph, not
+  three or more (Playfair's "&" is one stroke where Inter's is five), and a
+  counter cut open is still planned before the graph, not by it.
+- The cost weights (`UNPAIRED`, `DIRECTION`, `LENGTH`, `FAR`, `THROUGH`,
+  `END_MISMATCH`) were set on about a dozen glyphs. Two of them sit close to
+  a decision: the short arm of Cormorant's y against a long one, and the two
+  bowls of a "3" taken as one.
+- The cost is measured in each glyph's own box. Two glyphs whose strokes sit
+  in very different places of their boxes pair worse than they would after a
+  fit; a symmetric fit would be the fix.
+- No synthetic test for the Miranda g (checked on the font pair only).
 
 ## Open task 2: g crossing its counter
 

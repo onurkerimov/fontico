@@ -21,7 +21,7 @@
 // The anchors only change which outline point corresponds to which, so every
 // glyph pair keeps one fixed piece structure (variable fonts, N-master grids).
 
-import { fitAlignment, matchBranches, normalizeToFrame, pointAtArc, unmatchedStrokeEnds } from './skeleton-corners.js'
+import { fitAlignment, normalizeToFrame, pointAtArc, unmatchedStrokeEnds } from './skeleton-corners.js'
 
 const TAU = 0.05
 // Shortest tail (share of the glyph size) that retracts: shorter unmatched
@@ -275,20 +275,393 @@ export function decomposeStrokes(glyph) {
 }
 
 // ---------------------------------------------------------------------------
+// The stroke graph
+// ---------------------------------------------------------------------------
+//
+// Which stroke of one glyph is which stroke of the other is decided on the
+// centre-line graphs, before anything is laid on anything: the strokes are
+// the edges, the junctions and the free ends the nodes. The pairing is the
+// assignment of strokes to strokes that costs least, where
+//   - a pair costs how far apart the two strokes lie and how differently
+//     they are shaped, each seen in its own glyph's box, plus something for
+//     an end that is free in one glyph and a junction in the other, and for
+//     a different weight;
+//   - a stroke left without a partner costs more the longer it is;
+//   - strokes that meet at a junction go to strokes that meet at one
+//     junction, in the same order round it (a turn of it, never its mirror
+//     image);
+//   - strokes round paired counters are not assigned one by one (the counter
+//     pairing lays them on each other by angle), but they take part in the
+//     order round a junction: each as the way round its counter it leaves by.
+// Nothing in it depends on which glyph comes first.
+
+const GRAPH_POINTS = 8
+// What a stroke without a partner costs: a base and a share of its length.
+const UNPAIRED = { base: 0.1, length: 0.4 }
+// Two strokes that run at right angles to each other (twice this when they
+// run against each other).
+const DIRECTION = 0.5
+// Two strokes of which one is longer by the size of the glyph.
+const LENGTH = 0.2
+// Strokes that lie further apart than this share of the box are no pair to
+// speak of: the distance beyond it counts three times.
+const FAR = 0.4
+// Two strokes through a junction taken as one.
+const THROUGH = 0.25
+// An end that is free in one glyph and runs into a junction in the other.
+const END_MISMATCH = 0.2
+// Two ends round a junction closer in angle than this may stand in either
+// order (a tail that leaves its bowl along the bowl's own side).
+const ORDER_SLACK = (35 * Math.PI) / 180
+
+function strokeGraph(glyph, lists, pairedHoles) {
+  const frame = glyph.baseFrame ?? glyph.frame
+  const size = glyph.size || 1
+  const radii = lists.map((list) => list.branch.radius).sort((a, b) => a - b)
+  const weight = radii[radii.length >> 1] || 1
+  const nodes = []
+  const edges = lists.map((list) => {
+    const { branch, samples } = list
+    const last = samples.length - 1
+    for (const sample of samples) sample.own = normalizeToFrame(sample.point, frame)
+    const points = []
+    for (let index = 0; index < GRAPH_POINTS; index += 1) {
+      points.push(samples[Math.round((last * (index + 0.5)) / GRAPH_POINTS)].own)
+    }
+    // The paired counter most of it runs round, if any.
+    const counts = new Map()
+    for (const sample of samples) for (const hole of sample.rings ?? []) if (pairedHoles.has(hole)) counts.set(hole, (counts.get(hole) ?? 0) + 1)
+    let ring = null
+    for (const [hole, count] of counts) if (count * 2 >= samples.length && (ring === null || count > counts.get(ring))) ring = hole
+    return {
+      list,
+      id: branch.id,
+      points,
+      length: branch.length / size,
+      weight: branch.radius / weight,
+      ring,
+      closed: branch.closed,
+      terminal: [Boolean(branch.terminalStart), Boolean(branch.terminalEnd)],
+      nodes: [null, null]
+    }
+  })
+  for (const edge of edges) {
+    const samples = edge.list.samples
+    const last = samples.length - 1
+    if (last < 1) continue
+    const reach = Math.max(1, Math.min(last, Math.round((edge.list.branch.radius * 2) / Math.max(samples[1].s - samples[0].s, 1e-9))))
+    for (const end of [0, 1]) {
+      if (edge.terminal[end]) continue
+      const sample = samples[end === 0 ? 0 : last]
+      const out = samples[end === 0 ? reach : last - reach]
+      const direction = { x: out.point.x - sample.point.x, y: out.point.y - sample.point.y }
+      let node = nodes.find((candidate) => Math.hypot(candidate.point.x - sample.point.x, candidate.point.y - sample.point.y) < (candidate.r + sample.r) * 0.75 + 1)
+      if (!node) {
+        node = { point: sample.point, r: sample.r, ends: [] }
+        nodes.push(node)
+      }
+      // Which way round its counter a stroke round one leaves the junction.
+      let sense = 0
+      const centre = edge.ring !== null ? glyph.ringFrames?.get(edge.ring) : null
+      if (centre) sense = (node.point.x - centre.cx) * direction.y - (node.point.y - centre.cy) * direction.x >= 0 ? 1 : -1
+      node.ends.push({ edge, end, list: edge.list, start: end === 0, angle: Math.atan2(direction.y, direction.x), sense })
+      edge.nodes[end] = node
+    }
+  }
+  for (const node of nodes) node.ends.sort((a, b) => a.angle - b.angle)
+  // Strokes assigned one by one: not round a paired counter, not closed, and
+  // not a short link between two forks of what is one junction.
+  for (const edge of edges) edge.open = edge.ring === null && !edge.closed && !(edge.nodes[0] && edge.nodes[0] === edge.nodes[1])
+  return { edges, nodes }
+}
+
+function strokePairCost(a, b, same) {
+  let apart = 0
+  let shape = 0
+  const centre = (points) => points.reduce((sum, point) => ({ x: sum.x + point.x / points.length, y: sum.y + point.y / points.length }), { x: 0, y: 0 })
+  const ca = centre(a.points)
+  const cb = centre(b.points)
+  for (let index = 0; index < GRAPH_POINTS; index += 1) {
+    const p = a.points[index]
+    const q = b.points[same ? index : GRAPH_POINTS - 1 - index]
+    apart += Math.hypot(p.x - q.x, p.y - q.y) / GRAPH_POINTS
+    shape += Math.hypot(p.x - ca.x - (q.x - cb.x), p.y - ca.y - (q.y - cb.y)) / GRAPH_POINTS
+  }
+  // Which way each runs, end to end, as far as it runs straight at all (a
+  // stroke that curls back on itself has no way it runs).
+  const chord = (edge, flip) => {
+    const first = edge.points[flip ? GRAPH_POINTS - 1 : 0]
+    const last = edge.points[flip ? 0 : GRAPH_POINTS - 1]
+    let path = 0
+    for (let index = 1; index < GRAPH_POINTS; index += 1) path += Math.hypot(edge.points[index].x - edge.points[index - 1].x, edge.points[index].y - edge.points[index - 1].y)
+    const length = Math.hypot(last.x - first.x, last.y - first.y)
+    return { x: last.x - first.x, y: last.y - first.y, length, straight: path > 0 ? Math.min(1, length / path) : 0 }
+  }
+  const da = chord(a, false)
+  const db = chord(b, !same)
+  const turn = da.length > 0 && db.length > 0 ? 1 - (da.x * db.x + da.y * db.y) / (da.length * db.length) : 0
+  let cost = apart + Math.max(0, apart - FAR) * 2 + shape * 0.5 + turn * DIRECTION * Math.min(da.straight, db.straight) +
+    Math.abs(Math.min(1, a.length) - Math.min(1, b.length)) * LENGTH
+  for (const end of [0, 1]) if (a.terminal[end] !== b.terminal[same ? end : 1 - end]) cost += END_MISMATCH
+  return cost + Math.min(0.1, Math.abs(Math.log(a.weight / b.weight)) * 0.1)
+}
+
+// Whether the ends round two junctions that go to each other stand in the
+// same order. tokensA / tokensB: per end (in order of angle) what it is in
+// terms of the second glyph, or null.
+function sameOrder(nodeA, tokensA, nodeB, tokensB) {
+  const common = new Set(tokensA.filter((token) => token !== null && tokensB.includes(token)))
+  if (common.size < 3) return true
+  const pick = (node, tokens) => node.ends.map((end, index) => ({ token: tokens[index], angle: end.angle })).filter((entry) => common.has(entry.token))
+  const variants = (entries) => {
+    const count = entries.length
+    const loose = []
+    for (let index = 0; index < count; index += 1) {
+      let gap = entries[(index + 1) % count].angle - entries[index].angle
+      if (gap < 0) gap += Math.PI * 2
+      if (gap < ORDER_SLACK) loose.push(index)
+    }
+    const result = []
+    for (let mask = 0; mask < 1 << loose.length; mask += 1) {
+      const order = entries.map((entry) => entry.token)
+      loose.forEach((index, bit) => {
+        if (mask & (1 << bit)) [order[index], order[(index + 1) % count]] = [order[(index + 1) % count], order[index]]
+      })
+      result.push(order)
+    }
+    return result
+  }
+  const listA = variants(pick(nodeA, tokensA))
+  const listB = variants(pick(nodeB, tokensB))
+  return listA.some((a) => listB.some((b) => {
+    const shift = b.indexOf(a[0])
+    return a.every((token, index) => b[(shift + index) % b.length] === token)
+  }))
+}
+
+// A stroke as the pairing takes it: one edge, or two that meet at a junction
+// taken as one (a stroke that runs through a junction in one glyph, where a
+// spur leaves it, and is one stroke in the other).
+function strokeUnit(first, second = null, node = null) {
+  if (!second) {
+    return { edges: [first], points: first.points, length: first.length, weight: first.weight, terminal: first.terminal, nodes: first.nodes, ends: [`${first.id}:0`, `${first.id}:1`], middle: null }
+  }
+  // From the far end of the first, through the junction, to the far end of
+  // the second.
+  const nearFirst = first.nodes[0] === node ? 0 : 1
+  const nearSecond = second.nodes[0] === node ? 0 : 1
+  const a = nearFirst === 1 ? first.list.samples : [...first.list.samples].reverse()
+  const b = nearSecond === 0 ? second.list.samples : [...second.list.samples].reverse()
+  const samples = [...a, ...b]
+  const points = []
+  for (let index = 0; index < GRAPH_POINTS; index += 1) points.push(samples[Math.round(((samples.length - 1) * (index + 0.5)) / GRAPH_POINTS)].own)
+  return {
+    edges: [first, second],
+    points,
+    length: first.length + second.length,
+    weight: (first.weight + second.weight) / 2,
+    terminal: [first.terminal[1 - nearFirst], second.terminal[1 - nearSecond]],
+    nodes: [first.nodes[1 - nearFirst], second.nodes[1 - nearSecond]],
+    ends: [`${first.id}:${1 - nearFirst}`, `${second.id}:${1 - nearSecond}`],
+    middle: node
+  }
+}
+
+// The stroke pairing of two glyphs (see above):
+// { pairs: [[from id, to id]], partners: { from: Map(id -> Set of to ids),
+//   to: Map(id -> Set of from ids) },
+//   junctions: [{ ends: [[fromEnd, toEnd]], complete }] }
+// A junction is complete when every stroke that meets there has its
+// counterpart at the other.
+function matchStrokeGraphs(fromGlyph, toGlyph, fromLists, toLists, holeMap) {
+  const A = strokeGraph(fromGlyph, fromLists, new Set(holeMap.keys()))
+  const B = strokeGraph(toGlyph, toLists, new Set(holeMap.values()))
+  const openA = A.edges.filter((edge) => edge.open).sort((a, b) => b.length - a.length)
+  const openB = B.edges.filter((edge) => edge.open)
+  const unpaired = (edge) => UNPAIRED.base + UNPAIRED.length * Math.min(1, edge.length)
+  const unitsOf = (graph) => {
+    const units = graph.edges.filter((edge) => edge.open).map((edge) => strokeUnit(edge))
+    for (const node of graph.nodes) {
+      // (Both of them strokes in their own right: a stem and the serif it
+      // ends in are a stroke and its end.)
+      const edges = [...new Set(node.ends.map((end) => end.edge).filter((edge) => edge.open && edge.length >= TAIL_MINIMUM))]
+      for (let i = 0; i < edges.length; i += 1) {
+        for (let j = i + 1; j < edges.length; j += 1) {
+          // (Not two strokes that meet at both ends.)
+          const unit = strokeUnit(edges[i], edges[j], node)
+          if (unit.nodes[0] !== node && unit.nodes[1] !== node && !(unit.nodes[0] && unit.nodes[0] === unit.nodes[1])) units.push(unit)
+        }
+      }
+    }
+    return units
+  }
+  const unitsA = unitsOf(A)
+  const unitsB = unitsOf(B)
+  const rank = new Map(openA.map((edge, index) => [edge, index]))
+  // Per stroke of the first glyph (the first of its unit in order): what it
+  // can be paired with, and what that saves over leaving all of them alone.
+  const options = openA.map(() => [])
+  for (const a of unitsA) {
+    for (const b of unitsB) {
+      // One stroke against one, or two taken as one against one.
+      if (a.edges.length > 1 && b.edges.length > 1) continue
+      const alone = [...a.edges, ...b.edges].reduce((sum, edge) => sum + unpaired(edge), 0)
+      for (const same of [true, false]) {
+        const cost = strokePairCost(a, b, same) + (a.edges.length + b.edges.length > 2 ? THROUGH : 0)
+        if (cost < alone) options[Math.min(...a.edges.map((edge) => rank.get(edge)))].push({ a, b, same, gain: cost - alone })
+      }
+    }
+  }
+  for (const list of options) list.sort((x, y) => x.gain - y.gain)
+
+  // What an end is in terms of the second glyph (see sameOrder).
+  const tokenA = (end, ends) => {
+    if (end.edge.ring !== null) return holeMap.has(end.edge.ring) ? `r:${holeMap.get(end.edge.ring)}:${end.sense}` : null
+    const other = ends.get(`${end.edge.id}:${end.end}`)
+    return other ? `e:${other}` : null
+  }
+  const tokenB = (end, reached) => {
+    if (end.edge.ring !== null) return `r:${end.edge.ring}:${end.sense}`
+    return reached.has(`${end.edge.id}:${end.end}`) ? `e:${end.edge.id}:${end.end}` : null
+  }
+  const allAlone = openA.reduce((sum, edge) => sum + unpaired(edge), 0) + openB.reduce((sum, edge) => sum + unpaired(edge), 0)
+  let best = { cost: allAlone, chosen: [], nodes: new Map(), ends: new Map() }
+  const chosen = []
+  const usedA = new Set()
+  const usedB = new Set()
+  const ends = new Map()
+  const reached = new Set()
+  const nodeAB = new Map()
+  const nodeBA = new Map()
+  const through = new Map()
+  const endsAt = new Map()
+  let budget = 60000
+  const finish = (cost) => {
+    for (const [nodeA, nodeB] of nodeAB) {
+      const tokensA = nodeA.ends.map((end) => tokenA(end, ends))
+      const tokensB = nodeB.ends.map((end) => tokenB(end, reached))
+      if (!sameOrder(nodeA, tokensA, nodeB, tokensB)) return
+    }
+    best = { cost, chosen: [...chosen], nodes: new Map(nodeAB), ends: new Map(ends) }
+  }
+  // The most the strokes from `index` on can still save.
+  const saving = new Array(openA.length + 1).fill(0)
+  for (let index = openA.length - 1; index >= 0; index -= 1) {
+    saving[index] = saving[index + 1] + options[index].reduce((least, option) => Math.min(least, option.gain), 0)
+  }
+  const search = (index, cost) => {
+    if (budget-- <= 0 || cost + saving[index] >= best.cost) return
+    if (index === openA.length) {
+      finish(cost)
+      return
+    }
+    if (!usedA.has(openA[index])) {
+      for (const option of options[index]) {
+        const { a, b, same } = option
+        if (a.edges.some((edge) => usedA.has(edge)) || b.edges.some((edge) => usedB.has(edge))) continue
+        // A junction a stroke runs through goes to no junction; junctions at
+        // the ends go to each other, one to one.
+        // Nor does any stroke with a counterpart end at it: what leaves a
+        // stroke on its way is a spur or a tail of that stroke.
+        if ((a.middle && endsAt.get(a.middle)) || (b.middle && endsAt.get(b.middle))) continue
+        if ([...a.nodes, ...b.nodes].some((node) => node && through.get(node))) continue
+        const bound = []
+        let fits = true
+        for (const end of [0, 1]) {
+          const nodeA = a.nodes[end]
+          const nodeB = b.nodes[same ? end : 1 - end]
+          if (!nodeA || !nodeB) continue
+          const seenA = nodeAB.get(nodeA)
+          const seenB = nodeBA.get(nodeB)
+          if ((seenA && seenA !== nodeB) || (seenB && seenB !== nodeA)) {
+            fits = false
+            break
+          }
+          if (!seenA) {
+            nodeAB.set(nodeA, nodeB)
+            nodeBA.set(nodeB, nodeA)
+            bound.push([nodeA, nodeB])
+          }
+        }
+        if (fits) {
+          for (const edge of a.edges) usedA.add(edge)
+          for (const edge of b.edges) usedB.add(edge)
+          for (const unit of [a, b]) if (unit.middle) through.set(unit.middle, (through.get(unit.middle) ?? 0) + 1)
+          for (const node of [...a.nodes, ...b.nodes]) if (node) endsAt.set(node, (endsAt.get(node) ?? 0) + 1)
+          for (const end of [0, 1]) {
+            ends.set(a.ends[end], b.ends[same ? end : 1 - end])
+            reached.add(b.ends[same ? end : 1 - end])
+          }
+          chosen.push(option)
+          search(index + 1, cost + option.gain)
+          chosen.pop()
+          for (const end of [0, 1]) {
+            ends.delete(a.ends[end])
+            reached.delete(b.ends[same ? end : 1 - end])
+          }
+          for (const unit of [a, b]) if (unit.middle) through.set(unit.middle, through.get(unit.middle) - 1)
+          for (const node of [...a.nodes, ...b.nodes]) if (node) endsAt.set(node, endsAt.get(node) - 1)
+          for (const edge of a.edges) usedA.delete(edge)
+          for (const edge of b.edges) usedB.delete(edge)
+        }
+        for (const [nodeA, nodeB] of bound) {
+          nodeAB.delete(nodeA)
+          nodeBA.delete(nodeB)
+        }
+      }
+    }
+    search(index + 1, cost)
+  }
+  search(0, allAlone)
+
+  const pairs = []
+  const partners = { from: new Map(), to: new Map() }
+  for (const { a, b } of best.chosen) {
+    for (const first of a.edges) {
+      for (const second of b.edges) {
+        pairs.push([first.id, second.id])
+        partners.from.set(first.id, (partners.from.get(first.id) ?? new Set()).add(second.id))
+        partners.to.set(second.id, (partners.to.get(second.id) ?? new Set()).add(first.id))
+      }
+    }
+  }
+  const reachedB = new Set(best.ends.values())
+  const junctions = []
+  for (const [nodeA, nodeB] of best.nodes) {
+    const tokensA = nodeA.ends.map((end) => tokenA(end, best.ends))
+    const tokensB = nodeB.ends.map((end) => tokenB(end, reachedB))
+    const ends = []
+    nodeA.ends.forEach((end, index) => {
+      if (end.edge.ring !== null || tokensA[index] === null) return
+      const other = nodeB.ends[tokensB.indexOf(tokensA[index])]
+      if (other) ends.push([end, other])
+    })
+    const complete = nodeA.ends.length === nodeB.ends.length && tokensA.every((token) => token !== null && tokensB.includes(token)) &&
+      new Set(tokensA).size === tokensA.length
+    junctions.push({ ends, complete })
+  }
+  return { pairs, partners, junctions }
+}
+
+// ---------------------------------------------------------------------------
 // Stroke matching
 // ---------------------------------------------------------------------------
 
 // For every sample of `own`, the sample of `other` it lies on (or null), then
 // cleaned into runs: [{ branch, first, last, otherBranch, otherFirst, otherLast }]
 // per own branch, plus the unmatched runs.
-function coverRuns(own, other, ownLists, otherLists, holeMap) {
+function coverRuns(own, other, ownLists, otherLists, holeMap, partnerOf) {
   const result = []
   const partners = new Set(holeMap.values())
   // A stretch of stroke round a counter only lies on the stroke round that
   // counter's partner; strokes round no paired counter only on each other.
   const compatibleWith = (sample) => {
     const ownPaired = sample.rings.filter((hole) => holeMap.has(hole))
+    // A stroke with a counterpart lies on that stroke (or the two it is in
+    // the other glyph) and no other.
+    const partner = partnerOf.get(sample.branch)
     return (candidate) => {
+      if (partner !== undefined && !partner.has(candidate.branch)) return false
       if (!ownPaired.length && !candidate.rings.some((hole) => partners.has(hole))) return true
       return ownPaired.some((hole) => candidate.rings.includes(holeMap.get(hole)))
     }
@@ -485,8 +858,11 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = [], cuts = {}) {
   labelRings(toGlyph, toLists)
   const forward = new Map(holePairs)
   const backward = new Map(holePairs.map(([a, b]) => [b, a]))
-  const from = coverRuns(fromGlyph, toGlyph, fromLists, toLists, forward)
-  const to = coverRuns(toGlyph, fromGlyph, toLists, fromLists, backward)
+  // Stroke to stroke first; the place pairing then only lays a stroke on
+  // its counterpart (strokes without one may lie on any).
+  const graph = matchStrokeGraphs(fromGlyph, toGlyph, fromLists, toLists, forward)
+  const from = coverRuns(fromGlyph, toGlyph, fromLists, toLists, forward, graph.partners.from)
+  const to = coverRuns(toGlyph, fromGlyph, toLists, fromLists, backward, graph.partners.to)
   // Strokes that poke into a paired counter (the inner end of the tail of a
   // "Q" that crosses its bowl) where the partner counter is empty.
   const pokingInto = (ownLists, otherLists, map) => {
@@ -502,6 +878,7 @@ export function matchStrokes(fromGlyph, toGlyph, holePairs = [], cuts = {}) {
   return {
     fromLists,
     toLists,
+    graph,
     from,
     to,
     cuts: { from: cuts.from ?? [], to: cuts.to ?? [] },
@@ -915,6 +1292,19 @@ function endAnchors(fromGlyph, toGlyph, match) {
   // stroke it grows from, and a stroke that lies along one (an arm of an "x"
   // along half the slab that ends the other glyph's arm) is not matched to it.
   const serifs = { from: serifBranches(fromGlyph), to: serifBranches(toGlyph) }
+  // Unless the other glyph has a stroke for it (the stroke pairing): the
+  // crossbar of a "t" whose stem stops at it is the same crossbar as that of
+  // a "t" whose stem goes on through, not the slab its stem ends in. Such a
+  // spur is a stroke, and the stroke it leaves does not end there.
+  const strokes = { from: new Set(), to: new Set() }
+  for (const [fromId, toId] of match.graph.pairs) {
+    if (serifs.from.has(fromId) === serifs.to.has(toId)) continue
+    strokes.from.add(fromId)
+    strokes.to.add(toId)
+    serifs.from.delete(fromId)
+    serifs.to.delete(toId)
+  }
+  const goesOn = (side, branch, toward) => (spursAt(glyphs[side], branch, toward < 0) ?? []).some((spur) => strokes[side].has(spur.id))
   // Every pair of ends that lie beyond the same matched stretch.
   const candidates = []
   const visit = (coverage, ownSide) => {
@@ -936,6 +1326,7 @@ function endAnchors(fromGlyph, toGlyph, match) {
         // Not the ends a loop cut open has: those are laid on the stroke the
         // cut mirrors (loopOpeningAnchors) or retract (tailsOf).
         if (atCut(list, toward, match.cuts[ownSide]) || atCut(other, same ? toward : -toward, match.cuts[otherSide])) continue
+        if (goesOn(ownSide, list.branch, toward) || goesOn(otherSide, other.branch, same ? toward : -toward)) continue
         const own = endStation(glyphs[ownSide], lists[ownSide], list, ownIndex, toward)
         if (!own) continue
         const theirs = endStation(glyphs[otherSide], lists[otherSide], other, partner.index, same ? toward : -toward)
@@ -998,142 +1389,15 @@ function neckOf(lists, entry, start) {
   return null
 }
 
-// Which stroke of one glyph is which stroke of the other, stroke by stroke:
-// Map(from branch id -> { to, same }) (same: the two run the same way, start
-// to start). The place pairing votes with the length of its matched
-// stretches, either way round, and two strokes that are each other's first
-// choice are a pair. (A last stroke at a junction whose other strokes are all
-// paired with those of one junction of the other glyph goes with the one
-// left over there: see pairedJunctions.)
-function pairStrokes(fromGlyph, toGlyph, match) {
-  const votes = new Map()
-  const vote = (fromId, toId, weight, forward) => {
-    const key = `${fromId}:${toId}`
-    const entry = votes.get(key) ?? { from: fromId, to: toId, weight: 0, forward: 0 }
-    entry.weight += weight
-    entry.forward += forward ? weight : -weight
-    votes.set(key, entry)
-  }
-  const cast = (coverage, size, own) => {
-    for (const { list, runs } of coverage) {
-      for (const run of runs) {
-        const weight = (list.samples[run.last].s - list.samples[run.first].s) / size
-        const forward = run.otherLast >= run.otherFirst
-        if (own === 'from') vote(list.branch.id, run.otherBranch, weight, forward)
-        else vote(run.otherBranch, list.branch.id, weight, forward)
-      }
-    }
-  }
-  cast(match.from, fromGlyph.size || 1, 'from')
-  cast(match.to, toGlyph.size || 1, 'to')
-  const bestFrom = new Map()
-  const bestTo = new Map()
-  for (const entry of votes.values()) {
-    if (!(entry.weight > (bestFrom.get(entry.from)?.weight ?? 0))) continue
-    bestFrom.set(entry.from, entry)
-  }
-  for (const entry of votes.values()) {
-    if (!(entry.weight > (bestTo.get(entry.to)?.weight ?? 0))) continue
-    bestTo.set(entry.to, entry)
-  }
-  const pairs = new Map()
-  const taken = new Set()
-  for (const [fromId, entry] of bestFrom) {
-    if (bestTo.get(entry.to) !== entry) continue
-    pairs.set(fromId, { to: entry.to, same: entry.forward >= 0 })
-    taken.add(entry.to)
-  }
-  return pairs
-}
-
-// The junctions of a glyph: [{ point, ends: [{ list, start, angle }] }], the
-// stroke ends that meet there in order round it.
-function junctionsOf(lists) {
-  const nodes = []
-  for (const list of lists) {
-    const branch = list.branch
-    const last = list.samples.length - 1
-    if (last < 1) continue
-    for (const start of [true, false]) {
-      if (start ? branch.terminalStart : branch.terminalEnd) continue
-      const sample = list.samples[start ? 0 : last]
-      const reach = Math.max(1, Math.min(last, Math.round((branch.radius * 2) / Math.max(list.samples[1].s - list.samples[0].s, 1e-9))))
-      const out = list.samples[start ? reach : last - reach]
-      const end = { list, start, angle: Math.atan2(out.point.y - sample.point.y, out.point.x - sample.point.x) }
-      const node = nodes.find((candidate) => Math.hypot(candidate.point.x - sample.point.x, candidate.point.y - sample.point.y) < (candidate.r + sample.r) * 0.75 + 1)
-      if (node) node.ends.push(end)
-      else nodes.push({ point: sample.point, r: sample.r, ends: [end] })
-    }
-  }
-  for (const node of nodes) node.ends.sort((a, b) => a.angle - b.angle)
-  return nodes.filter((node) => node.ends.length >= 3)
-}
-
-// Junctions both glyphs have: the same strokes meet there, stroke for stroke
-// and in the same order round it. [{ ends: [[fromEnd, toEnd]] }]
-function pairedJunctions(match, pairs, graph, sizes) {
-  const fromNodes = junctionsOf(match.fromLists)
-  const toNodes = junctionsOf(match.toLists)
-  const result = []
-  const used = new Set()
-  // The order of the ends of `candidate` that the ends of `node` go to, with
-  // closed strokes (both ends at the junction) taken the way round `flip`
-  // says, or null when they do not all pair off in the same order round it.
-  const placesOf = (node, candidate, flip) => {
-    const count = node.ends.length
-    let places = node.ends.map((end) => {
-      const pair = pairs.get(end.list.branch.id)
-      if (!pair) return -1
-      const same = end.list.branch.closed ? !flip : pair.same
-      return candidate.ends.findIndex((other) => other.list.branch.id === pair.to && (other.start === end.start) === same)
-    })
-    // One stroke left over on either side goes with the other.
-    if (places.filter((place) => place < 0).length === 1) {
-      const free = candidate.ends.findIndex((other, index) => !places.includes(index))
-      const lone = node.ends[places.indexOf(-1)]
-      const other = candidate.ends[free]
-      const taken = [...pairs.values()].some((pair) => pair.to === other.list.branch.id)
-      // (Never a stroke that retracts: the other glyph does not have it. And
-      // never against the shape of the centre-line graph, where that pairs
-      // either of the two with another stroke.)
-      const retracts = match.tails.from.some((tail) => tail.branch.id === lone.list.branch.id) || match.tails.to.some((tail) => tail.branch.id === other.list.branch.id)
-      const alike = (lone.start ? lone.list.branch.terminalEnd : lone.list.branch.terminalStart) === (other.start ? other.list.branch.terminalEnd : other.list.branch.terminalStart)
-      const claimed = [...graph.values()].includes(other.list.branch.id)
-      const agreed = graph.has(lone.list.branch.id) ? graph.get(lone.list.branch.id) === other.list.branch.id : !claimed
-      // Nor two stubs, short in both glyphs: a serif or a spur and whatever
-      // sits in its place (TAIL_MINIMUM, as for tails).
-      const whole = lone.list.branch.length >= sizes.from * TAIL_MINIMUM || other.list.branch.length >= sizes.to * TAIL_MINIMUM
-      if (!pairs.has(lone.list.branch.id) && !taken && !retracts && alike && whole && agreed && !lone.list.branch.closed && !other.list.branch.closed) {
-        places = places.map((place) => (place < 0 ? free : place))
-      }
-    }
-    if (places.some((place) => place < 0) || new Set(places).size !== count) return null
-    // The same order round the junction (a turn of it, not a mirror image).
-    return places.every((place, index) => (place - places[0] + count) % count === index) ? places : null
-  }
-  for (const node of fromNodes) {
-    for (const candidate of toNodes) {
-      if (used.has(candidate) || candidate.ends.length !== node.ends.length) continue
-      const places = placesOf(node, candidate, false) ?? placesOf(node, candidate, true)
-      if (!places) continue
-      used.add(candidate)
-      result.push({ ends: node.ends.map((end, index) => [end, candidate.ends[places[index]]]) })
-      break
-    }
-  }
-  return result
-}
-
-// Anchors round a junction both glyphs have (pairedJunctions): every stroke
+// Anchors round a junction both glyphs have (matchStrokeGraphs): every stroke
 // leaves it between the same two neighbours in both, so both sides of every
 // stroke are tied to the sides of its counterpart just clear of the junction.
 // The outline between two neighbouring strokes (the crotch) then goes to the
 // crotch between their counterparts wherever it sits, instead of to the
 // corner that happens to lie nearest, which is what makes the strokes of a
 // "y" sweep through each other when the bowl of one is the arm of the other.
-function crotchAnchors(fromGlyph, toGlyph, match, pairs) {
+function crotchAnchors(fromGlyph, toGlyph, match) {
   const anchors = []
-  const graph = matchBranches(fromGlyph.skeleton, toGlyph.skeleton)
   const station = (entry, start, reach) => {
     const margin = entry.branch.radius * reach
     const samples = entry.samples
@@ -1161,7 +1425,8 @@ function crotchAnchors(fromGlyph, toGlyph, match, pairs) {
     const length = Math.hypot(b.x - a.x, b.y - a.y) || 1
     return { x: (b.x - a.x) / length, y: (b.y - a.y) / length }
   }
-  for (const junction of pairedJunctions(match, pairs, graph, { from: fromGlyph.size || 1, to: toGlyph.size || 1 })) {
+  for (const junction of match.graph.junctions) {
+    if (!junction.complete) continue
     // Strokes the place pairing lays on each other all the way into the
     // junction keep the corner matching, which is right there. This is for
     // the junction whose strokes lie differently in the two glyphs: one of
@@ -1230,17 +1495,10 @@ function crotchAnchors(fromGlyph, toGlyph, match, pairs) {
 // is free to tie the crotch of one to a corner far down the other's loop
 // (the bowl of one glyph then bulges into the neck of the other). Both sides
 // of the two strokes are paired just clear of the junction they leave.
-function junctionAnchors(fromGlyph, toGlyph, match, pairs) {
+function junctionAnchors(fromGlyph, toGlyph, match) {
   const anchors = []
   const done = new Set()
   // Strokes that correspond by the shape of the centre-line graph too.
-  // Strokes that correspond by the shape of the centre-line graph too, as
-  // far as the stroke pairing has not paired them otherwise.
-  const branchMap = matchBranches(fromGlyph.skeleton, toGlyph.skeleton)
-  for (const [fromId, pair] of pairs) {
-    for (const [key, value] of branchMap) if (value === pair.to) branchMap.delete(key)
-    branchMap.set(fromId, pair.to)
-  }
   const listOf = { from: new Map(match.fromLists.map((list) => [list.branch.id, list])), to: new Map(match.toLists.map((list) => [list.branch.id, list])) }
   const visit = (coverage, ownSide) => {
     const otherSide = ownSide === 'from' ? 'to' : 'from'
@@ -1268,8 +1526,8 @@ function junctionAnchors(fromGlyph, toGlyph, match, pairs) {
         const fromId = ownSide === 'from' ? branch.id : other.branch.id
         const toId = ownSide === 'from' ? other.branch.id : branch.id
         // (or left unpaired by it on both sides).
-        const mapped = branchMap.has(fromId) || [...branchMap.values()].includes(toId)
-        if (mapped ? branchMap.get(fromId) !== toId : false) continue
+        const mapped = match.graph.partners.from.has(fromId) || match.graph.partners.to.has(toId)
+        if (mapped && !match.graph.partners.from.get(fromId)?.has(toId)) continue
         // The junction is on a counter in both glyphs (the neck leaves a
         // bowl), or a short neck of its own leads from it to one (a closed
         // lower loop hangs from its neck at a junction of its own).
@@ -1707,11 +1965,10 @@ export function strokeAnchors(fromGlyph, toGlyph, match, contourPairs = []) {
   const backward = new Map(contourPairs.map(([a, b]) => [b, a]))
   if (!match) return { anchors: [], stretches: { from: [], to: [] } }
   const spacing = (fromGlyph.size || 1) / 14
-  const pairs = pairStrokes(fromGlyph, toGlyph, match)
   const anchors = [
     ...sideAnchors(fromGlyph, toGlyph, match, spacing),
-    ...junctionAnchors(fromGlyph, toGlyph, match, pairs),
-    ...crotchAnchors(fromGlyph, toGlyph, match, pairs),
+    ...junctionAnchors(fromGlyph, toGlyph, match),
+    ...crotchAnchors(fromGlyph, toGlyph, match),
     ...endAnchors(fromGlyph, toGlyph, match)
   ]
   const stretches = { from: [], to: [] }

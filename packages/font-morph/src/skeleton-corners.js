@@ -1729,9 +1729,17 @@ function cutAtJunction(glyph, other, hole, best, candidates, tips, gap) {
     if (where.branch !== branch) continue
     const ahead = Math.abs(branch.along[where.index] - branch.along[at.index])
     if ((where.index > at.index) !== forward || ahead > room) continue
-    if (!moved || ahead > moved.ahead) moved = { ahead, candidate: { ...candidate, b: across, thickness: Math.hypot(across.x - candidate.a.x, across.y - candidate.a.y) } }
+    if (!moved || ahead > moved.ahead) moved = { ahead, index: where.index, candidate: { ...candidate, b: across, thickness: Math.hypot(across.x - candidate.a.x, across.y - candidate.a.y) } }
   }
-  return moved ? { ...best, ...moved.candidate } : best
+  if (!moved) return best
+  // Which way the stroke runs into the cut where it now is (round the loop
+  // from where it was, the way the other glyph's stroke end heads there): the
+  // lip of the cut that ends that stroke is told by this, not by the heading
+  // of a stroke end the loop has since turned away from.
+  const from = branch.points[Math.max(0, Math.min(last, moved.index + (forward ? -4 : 4)))]
+  const to = branch.points[moved.index]
+  const run = Math.hypot(to.x - from.x, to.y - from.y)
+  return { ...best, ...moved.candidate, heading: run > 0 ? { x: (to.x - from.x) / run, y: (to.y - from.y) / run } : null }
 }
 
 // A counter with no partner: does the other glyph have a free stroke end
@@ -1800,6 +1808,7 @@ function planUnmatchedHole(side, glyph, other, hole) {
       b: { x: best.b.x, y: best.b.y },
       gap,
       tip: { point: best.tip.point, direction: best.tip.direction, radius: best.tip.radius },
+      heading: best.heading ?? null,
       center: hole.center
     }
   }
@@ -2044,7 +2053,8 @@ export function loopOpeningAnchors(openedContour, op, otherGlyph) {
   const points = openedContour.points
   const before = points[(a1.index - 1 + points.length) % points.length]
   const heading = { x: a1.point.x - before.x, y: a1.point.y - before.y }
-  const forward = heading.x * op.tip.direction.x + heading.y * op.tip.direction.y > 0
+  const toward = op.heading ?? op.tip.direction
+  const forward = heading.x * toward.x + heading.y * toward.y > 0
   const cap = forward ? [a1, b1] : [b2, a2]
 
   let best = null

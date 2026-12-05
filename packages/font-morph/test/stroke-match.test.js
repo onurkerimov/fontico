@@ -258,7 +258,7 @@ function strokePairing(first, second) {
     const { point } = samples[samples.length >> 1]
     return `${Math.round(point.x / 20) * 20},${Math.round(point.y / 20) * 20}`
   }
-  const pairs = [...match.graph.pairs].map(([id, pair]) => [middle(match.fromLists, id), middle(match.toLists, pair.to)])
+  const pairs = match.graph.pairs.map(([fromId, toId]) => [middle(match.fromLists, fromId), middle(match.toLists, toId)])
   return { from, to, match, pairs }
 }
 
